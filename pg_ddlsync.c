@@ -1,0 +1,3405 @@
+/*-------------------------------------------------------------------------
+ *
+ * pg_ddlsync.c
+ *	  Explicitly registered table DDL tracking and replay over native
+ *	  PostgreSQL logical replication.
+ *
+ *-------------------------------------------------------------------------
+ */
+#include "postgres.h"
+
+#include "access/genam.h"
+#include "access/htup_details.h"
+#include "access/relation.h"
+#include "access/table.h"
+#include "access/tableam.h"
+#include "access/transam.h"
+#include "access/xact.h"
+#include "catalog/index.h"
+#include "catalog/namespace.h"
+#include "catalog/objectaddress.h"
+#include "catalog/pg_am_d.h"
+#include "catalog/pg_collation_d.h"
+#include "catalog/pg_constraint.h"
+#include "catalog/pg_depend.h"
+#include "catalog/pg_extension.h"
+#include "catalog/pg_inherits.h"
+#include "catalog/pg_namespace_d.h"
+#include "catalog/pg_proc.h"
+#include "catalog/pg_publication.h"
+#include "catalog/pg_publication_rel.h"
+#include "catalog/pg_subscription.h"
+#include "catalog/pg_subscription_rel.h"
+#include "commands/comment.h"
+#include "commands/defrem.h"
+#include "commands/extension.h"
+#include "commands/subscriptioncmds.h"
+#include "executor/spi.h"
+#include "executor/tuptable.h"
+#include "fmgr.h"
+#include "miscadmin.h"
+#include "nodes/makefuncs.h"
+#include "nodes/parsenodes.h"
+#include "nodes/primnodes.h"
+#include "parser/parser.h"
+#include "replication/slot.h"
+#include "replication/walsender.h"
+#include "replication/walsender_private.h"
+#include "replication/worker_internal.h"
+#include "storage/lmgr.h"
+#include "storage/lwlock.h"
+#include "storage/proc.h"
+#include "storage/procarray.h"
+#include "storage/spin.h"
+#include "tcop/utility.h"
+#include "utils/acl.h"
+#include "utils/array.h"
+#include "utils/builtins.h"
+#include "utils/fmgroids.h"
+#include "utils/fmgrprotos.h"
+#include "utils/guc.h"
+#include "utils/lsyscache.h"
+#include "utils/memutils.h"
+#include "utils/rel.h"
+#include "utils/ruleutils.h"
+#include "utils/snapmgr.h"
+#include "utils/syscache.h"
+#include "utils/timestamp.h"
+#include "utils/uuid.h"
+#include "utils/varlena.h"
+
+PG_MODULE_MAGIC_EXT(
+					.name = "pg_ddlsync",
+					.version = PG_VERSION
+);
+
+PG_FUNCTION_INFO_V1(ddlsync_tableam_handler);
+PG_FUNCTION_INFO_V1(ddlsync_register_table);
+PG_FUNCTION_INFO_V1(ddlsync_unregister_table);
+
+#define DDLSYNC_SCHEMA			"ddlsync"
+#define DDLSYNC_CHANNEL			"ddl_channel"
+#define DDLSYNC_REGISTRY		"managed_tables"
+#define DDLSYNC_PUBLICATION		"p_ddl"
+#define DDLSYNC_PROTOCOL		1
+#define DDLSYNC_SEARCH_PATH		"pg_catalog"
+
+typedef enum DDLOperation
+{
+	DDL_UNSUPPORTED = 0,
+	DDL_REGISTER_TABLE,
+	DDL_UNREGISTER_TABLE,
+	DDL_DROP_TABLE,
+	DDL_EXEC
+} DDLOperation;
+
+static const char *const ddl_operation_names[] = {
+	[DDL_REGISTER_TABLE] = "register_table",
+	[DDL_UNREGISTER_TABLE] = "unregister_table",
+	[DDL_DROP_TABLE] = "drop_table",
+	[DDL_EXEC] = "ddl"
+};
+
+typedef enum ChannelField
+{
+	CHANNEL_VERSION,
+	CHANNEL_ORIGIN,
+	CHANNEL_EVENT,
+	CHANNEL_OPERATION,
+	CHANNEL_SCHEMA,
+	CHANNEL_TABLE,
+	CHANNEL_PUBLICATIONS,
+	CHANNEL_SQL,
+	CHANNEL_STORED_AT,
+	CHANNEL_NFIELDS
+} ChannelField;
+
+static const struct
+{
+	const char *name;
+	Oid			type;
+}			channel_fields[CHANNEL_NFIELDS] = {
+	[CHANNEL_VERSION] = {"protocol_version", INT2OID},
+	[CHANNEL_ORIGIN] = {"origin_node", TEXTOID},
+	[CHANNEL_EVENT] = {"event_id", UUIDOID},
+	[CHANNEL_OPERATION] = {"op_type", TEXTOID},
+	[CHANNEL_SCHEMA] = {"schema_name", TEXTOID},
+	[CHANNEL_TABLE] = {"table_name", TEXTOID},
+	[CHANNEL_PUBLICATIONS] = {"pub_names", TEXTARRAYOID},
+	[CHANNEL_SQL] = {"ddl_sql", TEXTOID},
+	[CHANNEL_STORED_AT] = {"stored_at", TIMESTAMPTZOID}
+};
+
+typedef struct DDLEvent
+{
+	const char *origin;
+	pg_uuid_t  *id;
+	DDLOperation op;
+	const char *schema;
+	const char *table;
+	const char *sql;
+} DDLEvent;
+
+typedef struct AlterTablePreInfo
+{
+	List	   *colnames;
+	List	   *gen_colnames;
+	List	   *ident_colnames;
+	List	   *connames;
+} AlterTablePreInfo;
+
+static bool ddlsync_enabled = true;
+static bool ddlsync_require_ready_slot = true;
+static bool ddlsync_allow_subscriber_ddl = false;
+static bool ddlsync_internal = false;
+static ProcessUtility_hook_type prev_ProcessUtility_hook = NULL;
+
+/* -------------------------------------------------------------------------
+ * Identity & Core Extension Object Lookups
+ * -------------------------------------------------------------------------
+ */
+static Oid
+ddlsync_ext_nspoid(void)
+{
+	if (!IsTransactionState() ||
+		!OidIsValid(get_extension_oid("pg_ddlsync", true)))
+		return InvalidOid;
+
+	return get_namespace_oid(DDLSYNC_SCHEMA, true);
+}
+
+static char *
+local_origin_node(void)
+{
+	Oid			nsp = ddlsync_ext_nspoid();
+
+	if (OidIsValid(nsp))
+	{
+		oidvector  *noargs = buildoidvector(NULL, 0);
+		Oid			fnoid = GetSysCacheOid3(PROCNAMEARGSNSP,
+											Anum_pg_proc_oid,
+											CStringGetDatum("local_node_id"),
+											PointerGetDatum(noargs),
+											ObjectIdGetDatum(nsp));
+
+		pfree(noargs);
+		if (OidIsValid(fnoid))
+			return TextDatumGetCString(OidFunctionCall0(fnoid));
+	}
+	return psprintf(UINT64_FORMAT ":%u", GetSystemIdentifier(), MyDatabaseId);
+}
+
+static Oid
+ddlsync_channel_oid(void)
+{
+	Oid			nsp = ddlsync_ext_nspoid();
+
+	return OidIsValid(nsp) ? get_relname_relid(DDLSYNC_CHANNEL, nsp) : InvalidOid;
+}
+
+static Oid
+ddlsync_registry_oid(void)
+{
+	Oid			nsp = ddlsync_ext_nspoid();
+
+	return OidIsValid(nsp) ? get_relname_relid(DDLSYNC_REGISTRY, nsp) : InvalidOid;
+}
+
+static void
+check_schema_allowed(const char *schema)
+{
+	if (schema == NULL || schema[0] == '\0' ||
+		strcmp(schema, DDLSYNC_SCHEMA) == 0 ||
+		strncmp(schema, "pg_", 3) == 0 ||
+		strcmp(schema, "information_schema") == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("schema \"%s\" cannot be managed by pg_ddlsync",
+						schema ? schema : "")));
+}
+
+static List *
+relation_all_puboids(Oid relid)
+{
+	List	   *allpubs;
+	List	   *pubs;
+
+	if (!OidIsValid(relid))
+		return NIL;
+
+	allpubs = list_difference_oid(GetAllTablesPublications(),
+								  GetRelationExcludedPublications(relid));
+	pubs = GetRelationIncludedPublications(relid);
+	pubs = list_concat_unique_oid(pubs,
+								  GetSchemaPublications(get_rel_namespace(relid)));
+	return list_concat_unique_oid(pubs, allpubs);
+}
+
+static List *
+puboids_to_names(List *puboids)
+{
+	List	   *names = NIL;
+	ListCell   *lc;
+
+	foreach(lc, puboids)
+	{
+		Publication *pub = GetPublication(lfirst_oid(lc));
+
+		if (strcmp(pub->name, DDLSYNC_PUBLICATION) != 0)
+			names = lappend(names, pstrdup(pub->name));
+	}
+	return names;
+}
+
+static void
+check_channel(Relation rel)
+{
+	TupleDesc	desc = RelationGetDescr(rel);
+	int			i;
+
+	if (RelationGetForm(rel)->relkind != RELKIND_RELATION ||
+		RelationGetForm(rel)->relpersistence != RELPERSISTENCE_PERMANENT ||
+		RelationGetForm(rel)->relam != get_table_am_oid("ddlsync_am", false) ||
+		desc->natts != CHANNEL_NFIELDS)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("invalid pg_ddlsync channel definition")));
+
+	if (RelationGetIndexList(rel) != NIL || rel->trigdesc != NULL ||
+		RelationGetForm(rel)->relhasrules ||
+		RelationGetForm(rel)->relrowsecurity)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("indexes, triggers, rules, and RLS are not supported on ddlsync.ddl_channel")));
+
+	for (i = 0; i < CHANNEL_NFIELDS; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(desc, i);
+
+		if (att->attisdropped || att->atttypid != channel_fields[i].type ||
+			strcmp(NameStr(att->attname), channel_fields[i].name) != 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("invalid pg_ddlsync channel column layout")));
+	}
+}
+
+static void
+check_core_objects(Oid channel, Oid registry)
+{
+	Relation	chanrel;
+	Relation	regrel;
+	List	   *pubs;
+	Publication *pub;
+	List	   *rels;
+	HeapTuple	tuple;
+	bool		no_filter;
+	bool		no_collist;
+
+	if (!OidIsValid(channel) || !OidIsValid(registry))
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("pg_ddlsync internal tables are missing")));
+
+	chanrel = table_open(channel, AccessShareLock);
+	check_channel(chanrel);
+	table_close(chanrel, AccessShareLock);
+
+	regrel = table_open(registry, AccessShareLock);
+	if (RelationGetForm(regrel)->relkind != RELKIND_RELATION ||
+		RelationGetForm(regrel)->relpersistence != RELPERSISTENCE_PERMANENT ||
+		RelationGetForm(regrel)->relam != HEAP_TABLE_AM_OID ||
+		regrel->trigdesc != NULL ||
+		RelationGetDescr(regrel)->natts != 2 ||
+		TupleDescAttr(RelationGetDescr(regrel), 0)->atttypid != OIDOID)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("invalid ddlsync.managed_tables definition")));
+	table_close(regrel, AccessShareLock);
+
+	if (relation_all_puboids(registry) != NIL)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+				 errmsg("ddlsync.managed_tables must not be published")));
+
+	pubs = relation_all_puboids(channel);
+	if (list_length(pubs) != 1)
+		goto bad_pub;
+
+	pub = GetPublication(linitial_oid(pubs));
+	if (strcmp(pub->name, DDLSYNC_PUBLICATION) != 0 ||
+		pub->alltables || pub->allsequences ||
+		!pub->pubactions.pubinsert || pub->pubactions.pubupdate ||
+		pub->pubactions.pubdelete || pub->pubactions.pubtruncate ||
+		GetPublicationSchemas(pub->oid) != NIL)
+		goto bad_pub;
+
+	rels = GetIncludedPublicationRelations(pub->oid, PUBLICATION_PART_ROOT);
+	if (list_length(rels) != 1 || linitial_oid(rels) != channel)
+		goto bad_pub;
+
+	tuple = SearchSysCache2(PUBLICATIONRELMAP,
+							ObjectIdGetDatum(channel),
+							ObjectIdGetDatum(pub->oid));
+	if (!HeapTupleIsValid(tuple))
+		goto bad_pub;
+	(void) SysCacheGetAttr(PUBLICATIONRELMAP, tuple,
+						   Anum_pg_publication_rel_prqual, &no_filter);
+	(void) SysCacheGetAttr(PUBLICATIONRELMAP, tuple,
+						   Anum_pg_publication_rel_prattrs, &no_collist);
+	ReleaseSysCache(tuple);
+	if (no_filter && no_collist)
+		return;
+
+bad_pub:
+	ereport(ERROR,
+			(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+			 errmsg("invalid pg_ddlsync channel publication"),
+			 errhint("Keep ddlsync.ddl_channel published exclusively in p_ddl with publish = 'insert' and no filters or column list.")));
+}
+
+/* -------------------------------------------------------------------------
+ * Registry (ddlsync.managed_tables) & Subscription Helpers
+ * -------------------------------------------------------------------------
+ */
+static List *
+read_managed_relids(Oid registry)
+{
+	Relation	rel;
+	Snapshot	snap;
+	TableScanDesc scan;
+	TupleTableSlot *slot;
+	List	   *relids = NIL;
+
+	rel = table_open(registry, AccessShareLock);
+	snap = RegisterSnapshot(GetTransactionSnapshot());
+	scan = table_beginscan(rel, snap, 0, NULL, SO_NONE);
+	slot = table_slot_create(rel, NULL);
+
+	while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
+	{
+		bool		isnull;
+		Datum		d = slot_getattr(slot, 1, &isnull);
+
+		if (!isnull)
+			relids = list_append_unique_oid(relids, DatumGetObjectId(d));
+	}
+
+	ExecDropSingleTupleTableSlot(slot);
+	table_endscan(scan);
+	UnregisterSnapshot(snap);
+	table_close(rel, AccessShareLock);
+
+	return relids;
+}
+
+static bool
+is_managed_relid(Oid registry, Oid relid)
+{
+	if (!OidIsValid(registry) || !OidIsValid(relid))
+		return false;
+
+	return list_member_oid(read_managed_relids(registry), relid);
+}
+
+static bool
+relation_is_empty(Relation rel)
+{
+	Snapshot	snap = RegisterSnapshot(GetLatestSnapshot());
+	TableScanDesc scan = table_beginscan(rel, snap, 0, NULL, SO_NONE);
+	TupleTableSlot *slot = table_slot_create(rel, NULL);
+	bool		has_row = table_scan_getnextslot(scan, ForwardScanDirection, slot);
+
+	ExecDropSingleTupleTableSlot(slot);
+	table_endscan(scan);
+	UnregisterSnapshot(snap);
+	return !has_row;
+}
+
+static void
+exec_internal_spi_oid(const char *sql, Oid arg_oid)
+{
+	Oid			argtypes[1] = {OIDOID};
+	Datum		values[1];
+	bool		prev = ddlsync_internal;
+	int			rc;
+
+	values[0] = ObjectIdGetDatum(arg_oid);
+	ddlsync_internal = true;
+	PG_TRY();
+	{
+		if (SPI_connect() != SPI_OK_CONNECT)
+			elog(ERROR, "pg_ddlsync: SPI_connect failed");
+		rc = SPI_execute_with_args(sql, 1, argtypes, values, NULL, false, 0);
+		if (rc < 0)
+			elog(ERROR, "pg_ddlsync: internal registry SQL failed");
+		SPI_finish();
+		ddlsync_internal = prev;
+	}
+	PG_CATCH();
+	{
+		ddlsync_internal = prev;
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	CommandCounterIncrement();
+}
+
+static void
+registry_add_relid(Oid relid)
+{
+	exec_internal_spi_oid("INSERT INTO ddlsync.managed_tables (relid) "
+						  "VALUES ($1) ON CONFLICT (relid) DO NOTHING",
+						  relid);
+}
+
+static void
+registry_remove_relid(Oid relid)
+{
+	exec_internal_spi_oid("DELETE FROM ddlsync.managed_tables WHERE relid = $1",
+						  relid);
+}
+
+/*
+ * Return OID of the local incoming subscription that subscribes to p_ddl,
+ * or InvalidOid if this database is not a subscriber.
+ */
+static Oid
+find_incoming_ddlsync_sub(Oid ignore_subid)
+{
+	Relation	rel;
+	SysScanDesc scan;
+	ScanKeyData key;
+	HeapTuple	tuple;
+	Oid			found_oid = InvalidOid;
+
+	rel = table_open(SubscriptionRelationId, AccessShareLock);
+	ScanKeyInit(&key, Anum_pg_subscription_subdbid, BTEqualStrategyNumber,
+				F_OIDEQ, ObjectIdGetDatum(MyDatabaseId));
+	scan = systable_beginscan(rel, SubscriptionNameIndexId, true, NULL, 1, &key);
+
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		Form_pg_subscription form = (Form_pg_subscription) GETSTRUCT(tuple);
+		Subscription *sub;
+		ListCell   *lc;
+
+		if (form->oid == ignore_subid)
+			continue;
+
+		sub = GetSubscription(form->oid, true);
+		if (sub == NULL)
+			continue;
+
+		foreach(lc, sub->publications)
+		{
+			if (strcmp(strVal(lfirst(lc)), DDLSYNC_PUBLICATION) == 0)
+			{
+				found_oid = form->oid;
+				break;
+			}
+		}
+		MemoryContextDelete(sub->cxt);
+		if (OidIsValid(found_oid))
+			break;
+	}
+
+	systable_endscan(scan);
+	table_close(rel, AccessShareLock);
+	return found_oid;
+}
+
+/* -------------------------------------------------------------------------
+ * Business Table Validation & Canonical SQL Synthesis
+ * -------------------------------------------------------------------------
+ */
+static bool
+has_owned_sequence(Oid relid, AttrNumber attnum)
+{
+	Relation	depRel;
+	ScanKeyData key[3];
+	SysScanDesc scan;
+	HeapTuple	tup;
+	bool		found = false;
+
+	depRel = table_open(DependRelationId, AccessShareLock);
+	ScanKeyInit(&key[0], Anum_pg_depend_refclassid, BTEqualStrategyNumber,
+				F_OIDEQ, ObjectIdGetDatum(RelationRelationId));
+	ScanKeyInit(&key[1], Anum_pg_depend_refobjid, BTEqualStrategyNumber,
+				F_OIDEQ, ObjectIdGetDatum(relid));
+	ScanKeyInit(&key[2], Anum_pg_depend_refobjsubid, BTEqualStrategyNumber,
+				F_INT4EQ, Int32GetDatum(attnum));
+
+	scan = systable_beginscan(depRel, DependReferenceIndexId, true, NULL, 3, key);
+	while (HeapTupleIsValid(tup = systable_getnext(scan)))
+	{
+		Form_pg_depend dep = (Form_pg_depend) GETSTRUCT(tup);
+
+		if (dep->classid == RelationRelationId &&
+			dep->objsubid == 0 &&
+			(dep->deptype == DEPENDENCY_AUTO ||
+			 dep->deptype == DEPENDENCY_INTERNAL) &&
+			get_rel_relkind(dep->objid) == RELKIND_SEQUENCE)
+		{
+			found = true;
+			break;
+		}
+	}
+	systable_endscan(scan);
+	table_close(depRel, AccessShareLock);
+	return found;
+}
+
+static const char *
+find_attr_adbin(TupleDesc desc, AttrNumber attnum)
+{
+	int			i;
+
+	if (desc->constr == NULL)
+		return NULL;
+
+	for (i = 0; i < desc->constr->num_defval; i++)
+	{
+		if (desc->constr->defval[i].adnum == attnum)
+			return desc->constr->defval[i].adbin;
+	}
+	return NULL;
+}
+
+static int
+push_ddlsync_search_path(void)
+{
+	int			nestlevel = NewGUCNestLevel();
+
+	(void) set_config_option("search_path", DDLSYNC_SEARCH_PATH,
+							 PGC_USERSET, PGC_S_SESSION,
+							 GUC_ACTION_SAVE, true, 0, false);
+	return nestlevel;
+}
+
+static char *
+format_type_safe(Oid typid, int32 typmod)
+{
+	int			nestlevel = push_ddlsync_search_path();
+	char	   *res = NULL;
+
+	PG_TRY();
+	{
+		res = format_type_with_typemod(typid, typmod);
+	}
+	PG_FINALLY();
+	{
+		AtEOXact_GUC(false, nestlevel);
+	}
+	PG_END_TRY();
+	return res;
+}
+
+static char *
+deparse_catalog_expr(Node *expr, Relation rel)
+{
+	int			nestlevel = push_ddlsync_search_path();
+	char	   *res = NULL;
+
+	PG_TRY();
+	{
+		List	   *dpctx = (rel != NULL)
+			? deparse_context_for(RelationGetRelationName(rel), RelationGetRelid(rel))
+			: NIL;
+
+		res = deparse_expression(expr, dpctx, false, false);
+	}
+	PG_FINALLY();
+	{
+		AtEOXact_GUC(false, nestlevel);
+	}
+	PG_END_TRY();
+	return res;
+}
+
+static char *
+deparse_constraintdef_safe(Oid conoid)
+{
+	int			nestlevel = push_ddlsync_search_path();
+	char	   *condef = NULL;
+
+	PG_TRY();
+	{
+		condef = TextDatumGetCString(DirectFunctionCall1(pg_get_constraintdef,
+														 ObjectIdGetDatum(conoid)));
+	}
+	PG_FINALLY();
+	{
+		AtEOXact_GUC(false, nestlevel);
+	}
+	PG_END_TRY();
+	return condef;
+}
+
+static char *
+deparse_indexdef_safe(Oid idxoid)
+{
+	int			nestlevel = push_ddlsync_search_path();
+	char	   *idxdef = NULL;
+
+	PG_TRY();
+	{
+		idxdef = pg_get_indexdef_string(idxoid);
+	}
+	PG_FINALLY();
+	{
+		AtEOXact_GUC(false, nestlevel);
+	}
+	PG_END_TRY();
+	return idxdef;
+}
+
+static char *
+build_replica_identity_sql(Relation rel, const char *schema, const char *table)
+{
+	char		ri = RelationGetForm(rel)->relreplident;
+
+	switch (ri)
+	{
+		case REPLICA_IDENTITY_DEFAULT:
+			return psprintf("ALTER TABLE ONLY %s.%s REPLICA IDENTITY DEFAULT",
+							quote_identifier(schema), quote_identifier(table));
+		case REPLICA_IDENTITY_FULL:
+			return psprintf("ALTER TABLE ONLY %s.%s REPLICA IDENTITY FULL",
+							quote_identifier(schema), quote_identifier(table));
+		case REPLICA_IDENTITY_NOTHING:
+			return psprintf("ALTER TABLE ONLY %s.%s REPLICA IDENTITY NOTHING",
+							quote_identifier(schema), quote_identifier(table));
+		case REPLICA_IDENTITY_INDEX:
+			{
+				Oid			idxoid = RelationGetReplicaIndex(rel);
+
+				if (!OidIsValid(idxoid))
+					ereport(ERROR,
+							(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+							 errmsg("missing replica identity index on table \"%s.%s\"",
+									schema, table)));
+				return psprintf("ALTER TABLE ONLY %s.%s REPLICA IDENTITY USING INDEX %s",
+								quote_identifier(schema),
+								quote_identifier(table),
+								quote_identifier(get_rel_name(idxoid)));
+			}
+		default:
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("unsupported replica identity mode '%c'", ri)));
+	}
+	return NULL;
+}
+
+static void
+append_nondefault_collation(Form_pg_attribute att, StringInfo buf)
+{
+	if (OidIsValid(att->attcollation) &&
+		att->attcollation != DEFAULT_COLLATION_OID &&
+		att->attcollation != get_typcollation(att->atttypid))
+	{
+		int			nestlevel = push_ddlsync_search_path();
+
+		PG_TRY();
+		{
+			appendStringInfo(buf, " COLLATE %s",
+							 generate_collation_name(att->attcollation));
+		}
+		PG_FINALLY();
+		{
+			AtEOXact_GUC(false, nestlevel);
+		}
+		PG_END_TRY();
+	}
+}
+
+/*
+ * Format canonical SQL column definition for CREATE TABLE or ADD COLUMN.
+ */
+static void
+format_column_def(Relation rel, Form_pg_attribute att, bool for_create_table,
+				  StringInfo buf)
+{
+	Oid			relid = RelationGetRelid(rel);
+	TupleDesc	desc = RelationGetDescr(rel);
+	bool		owned_seq = has_owned_sequence(relid, att->attnum);
+
+	if (owned_seq || att->attidentity != '\0')
+	{
+		if (!for_create_table)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("adding serial or IDENTITY column \"%s\" via ALTER TABLE is not supported by pg_ddlsync",
+							NameStr(att->attname))));
+
+		if (att->attidentity != '\0')
+		{
+			appendStringInfo(buf, "%s %s%s GENERATED %s AS IDENTITY",
+							 quote_identifier(NameStr(att->attname)),
+							 format_type_safe(att->atttypid, att->atttypmod),
+							 att->attnotnull ? " NOT NULL" : "",
+							 att->attidentity == ATTRIBUTE_IDENTITY_ALWAYS ? "ALWAYS" : "BY DEFAULT");
+			return;
+		}
+
+		if (att->atttypid == INT2OID || att->atttypid == INT4OID ||
+			att->atttypid == INT8OID)
+		{
+			const char *sertype = (att->atttypid == INT2OID) ? "smallserial"
+				: (att->atttypid == INT4OID) ? "serial" : "bigserial";
+
+			appendStringInfo(buf, "%s %s",
+							 quote_identifier(NameStr(att->attname)),
+							 sertype);
+			return;
+		}
+	}
+
+	appendStringInfo(buf, "%s %s",
+					 quote_identifier(NameStr(att->attname)),
+					 format_type_safe(att->atttypid, att->atttypmod));
+
+	append_nondefault_collation(att, buf);
+
+	if (att->attgenerated != '\0')
+	{
+		const char *adbin = find_attr_adbin(desc, att->attnum);
+		char	   *genstr;
+
+		if (adbin == NULL)
+			elog(ERROR, "missing generation expression for attribute %d", att->attnum);
+		genstr = deparse_catalog_expr(stringToNode(adbin), rel);
+		appendStringInfo(buf, " GENERATED ALWAYS AS (%s) %s",
+						 genstr,
+						 att->attgenerated == ATTRIBUTE_GENERATED_STORED ? "STORED" : "VIRTUAL");
+	}
+	else if (att->atthasdef)
+	{
+		const char *adbin = find_attr_adbin(desc, att->attnum);
+		char	   *defstr;
+
+		if (adbin == NULL)
+			elog(ERROR, "missing default entry for attribute %d", att->attnum);
+		defstr = deparse_catalog_expr(stringToNode(adbin), NULL);
+		appendStringInfo(buf, " DEFAULT %s", defstr);
+	}
+
+	if (att->attnotnull)
+		appendStringInfoString(buf, " NOT NULL");
+}
+
+/*
+ * Build a deterministic column layout signature ("name:type:notnull:gen;...")
+ * to verify publisher and subscriber table columns match upon registration.
+ */
+static char *
+build_column_signature(Relation rel)
+{
+	TupleDesc	desc = RelationGetDescr(rel);
+	StringInfoData sig;
+	int			i;
+
+	initStringInfo(&sig);
+	for (i = 0; i < desc->natts; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(desc, i);
+
+		if (att->attisdropped)
+			continue;
+		appendStringInfo(&sig, "%s:%s:%d:%c;",
+						 NameStr(att->attname),
+						 format_type_safe(att->atttypid, att->atttypmod),
+						 att->attnotnull ? 1 : 0,
+						 att->attgenerated ? att->attgenerated : '-');
+	}
+	return sig.data;
+}
+
+/*
+ * Synthesize the registration payload ("EMPTY=<0|1>;SIGLEN=<n>;<sig><ddl>")
+ * so subscribers can either verify an existing synced table or automatically
+ * create an empty newly-registered table and attach it to pg_subscription_rel.
+ */
+static char *
+build_register_payload(Relation rel, const char *schema, const char *table)
+{
+	Oid			relid = RelationGetRelid(rel);
+	TupleDesc	desc = RelationGetDescr(rel);
+	bool		is_empty = relation_is_empty(rel);
+	char	   *col_sig = build_column_signature(rel);
+	Relation	conRel;
+	ScanKeyData key;
+	SysScanDesc scan;
+	HeapTuple	tup;
+	List	   *con_indexes = NIL;
+	List	   *sec_indexes = NIL;
+	ListCell   *lc;
+	char	   *cmt;
+	StringInfoData ddl;
+	StringInfoData out;
+	bool		first_col = true;
+	int			i;
+
+	initStringInfo(&ddl);
+	appendStringInfo(&ddl, "CREATE SCHEMA IF NOT EXISTS %s; CREATE TABLE %s.%s (",
+					 quote_identifier(schema),
+					 quote_identifier(schema),
+					 quote_identifier(table));
+
+	for (i = 0; i < desc->natts; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(desc, i);
+
+		if (att->attisdropped)
+			continue;
+		if (!first_col)
+			appendStringInfoString(&ddl, ", ");
+		first_col = false;
+		format_column_def(rel, att, true, &ddl);
+	}
+	appendStringInfoChar(&ddl, ')');
+
+	/* Drop implicit NOT NULL if a serial/identity column was made nullable */
+	for (i = 0; i < desc->natts; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(desc, i);
+
+		if (!att->attisdropped && !att->attnotnull &&
+			(att->attidentity != '\0' || has_owned_sequence(relid, att->attnum)))
+			appendStringInfo(&ddl, "; ALTER TABLE ONLY %s.%s ALTER COLUMN %s DROP NOT NULL",
+							 quote_identifier(schema),
+							 quote_identifier(table),
+							 quote_identifier(NameStr(att->attname)));
+	}
+
+	conRel = table_open(ConstraintRelationId, AccessShareLock);
+	ScanKeyInit(&key, Anum_pg_constraint_conrelid, BTEqualStrategyNumber,
+				F_OIDEQ, ObjectIdGetDatum(relid));
+	scan = systable_beginscan(conRel, ConstraintRelidTypidNameIndexId, true,
+							  NULL, 1, &key);
+	while (HeapTupleIsValid(tup = systable_getnext(scan)))
+	{
+		Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(tup);
+
+		if (con->contype == CONSTRAINT_NOTNULL)
+			continue;
+
+		appendStringInfo(&ddl, "; ALTER TABLE ONLY %s.%s ADD CONSTRAINT %s %s",
+						 quote_identifier(schema),
+						 quote_identifier(table),
+						 quote_identifier(NameStr(con->conname)),
+						 deparse_constraintdef_safe(con->oid));
+		if (OidIsValid(con->conindid))
+			con_indexes = lappend_oid(con_indexes, con->conindid);
+
+		cmt = GetComment(con->oid, ConstraintRelationId, 0);
+		if (cmt != NULL)
+			appendStringInfo(&ddl, "; COMMENT ON CONSTRAINT %s ON %s.%s IS %s",
+							 quote_identifier(NameStr(con->conname)),
+							 quote_identifier(schema),
+							 quote_identifier(table),
+							 quote_literal_cstr(cmt));
+	}
+	systable_endscan(scan);
+	table_close(conRel, AccessShareLock);
+
+	sec_indexes = list_difference_oid(RelationGetIndexList(rel), con_indexes);
+	foreach(lc, sec_indexes)
+	{
+		Oid			idxoid = lfirst_oid(lc);
+
+		appendStringInfo(&ddl, "; %s", deparse_indexdef_safe(idxoid));
+		cmt = GetComment(idxoid, RelationRelationId, 0);
+		if (cmt != NULL)
+			appendStringInfo(&ddl, "; COMMENT ON INDEX %s.%s IS %s",
+							 quote_identifier(schema),
+							 quote_identifier(get_rel_name(idxoid)),
+							 quote_literal_cstr(cmt));
+	}
+
+	if (RelationGetForm(rel)->relreplident != REPLICA_IDENTITY_DEFAULT)
+		appendStringInfo(&ddl, "; %s",
+						 build_replica_identity_sql(rel, schema, table));
+
+	cmt = GetComment(relid, RelationRelationId, 0);
+	if (cmt != NULL)
+		appendStringInfo(&ddl, "; COMMENT ON TABLE %s.%s IS %s",
+						 quote_identifier(schema),
+						 quote_identifier(table),
+						 quote_literal_cstr(cmt));
+
+	for (i = 0; i < desc->natts; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(desc, i);
+
+		if (att->attisdropped)
+			continue;
+		cmt = GetComment(relid, RelationRelationId, att->attnum);
+		if (cmt != NULL)
+			appendStringInfo(&ddl, "; COMMENT ON COLUMN %s.%s.%s IS %s",
+							 quote_identifier(schema),
+							 quote_identifier(table),
+							 quote_identifier(NameStr(att->attname)),
+							 quote_literal_cstr(cmt));
+	}
+
+	initStringInfo(&out);
+	appendStringInfo(&out, "EMPTY=%d;SIGLEN=%zu;%s%s",
+					 is_empty ? 1 : 0, strlen(col_sig), col_sig, ddl.data);
+	return out.data;
+}
+
+static void
+check_table_pub_filters(Oid relid, const char *schema, const char *table)
+{
+	ListCell   *lc;
+
+	foreach(lc, relation_all_puboids(relid))
+	{
+		Oid			puboid = lfirst_oid(lc);
+		Publication *pub = GetPublication(puboid);
+		HeapTuple	ptup;
+
+		if (strcmp(pub->name, DDLSYNC_PUBLICATION) == 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("publication \"%s\" is reserved for the pg_ddlsync channel",
+							DDLSYNC_PUBLICATION)));
+
+		ptup = SearchSysCache2(PUBLICATIONRELMAP,
+							   ObjectIdGetDatum(relid),
+							   ObjectIdGetDatum(puboid));
+		if (HeapTupleIsValid(ptup))
+		{
+			bool		qual_null;
+			bool		attrs_null;
+
+			(void) SysCacheGetAttr(PUBLICATIONRELMAP, ptup,
+								   Anum_pg_publication_rel_prqual, &qual_null);
+			(void) SysCacheGetAttr(PUBLICATIONRELMAP, ptup,
+								   Anum_pg_publication_rel_prattrs, &attrs_null);
+			ReleaseSysCache(ptup);
+
+			if (!qual_null || !attrs_null)
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("publication \"%s\" has a row filter or column list on table \"%s.%s\", which is not supported by pg_ddlsync",
+								pub->name, schema, table)));
+		}
+	}
+}
+
+/*
+ * Verify basic table-level prerequisites at registration time.
+ */
+static void
+validate_managed_table(Relation rel)
+{
+	Oid			relid = RelationGetRelid(rel);
+	Form_pg_class relform = RelationGetForm(rel);
+	TupleDesc	desc = RelationGetDescr(rel);
+	const char *schema = get_namespace_name(RelationGetNamespace(rel));
+	const char *table = RelationGetRelationName(rel);
+	Relation	conRel;
+	ScanKeyData key;
+	SysScanDesc scan;
+	HeapTuple	tup;
+	int			ncols = 0;
+	int			i;
+
+	check_schema_allowed(schema);
+
+	if (relform->relkind != RELKIND_RELATION ||
+		relform->relpersistence != RELPERSISTENCE_PERMANENT ||
+		relform->relam != HEAP_TABLE_AM_OID ||
+		relform->relispartition ||
+		has_superclass(relid) || has_subclass(relid))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("pg_ddlsync requires an ordinary permanent heap table without inheritance or partitioning")));
+
+	for (i = 0; i < desc->natts; i++)
+	{
+		if (!TupleDescAttr(desc, i)->attisdropped)
+			ncols++;
+	}
+	if (ncols == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("zero-column tables are not supported by pg_ddlsync")));
+
+	conRel = table_open(ConstraintRelationId, AccessShareLock);
+	ScanKeyInit(&key, Anum_pg_constraint_conrelid, BTEqualStrategyNumber,
+				F_OIDEQ, ObjectIdGetDatum(relid));
+	scan = systable_beginscan(conRel, ConstraintRelidTypidNameIndexId, true,
+							  NULL, 1, &key);
+	while (HeapTupleIsValid(tup = systable_getnext(scan)))
+	{
+		Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(tup);
+
+		if (con->contype == CONSTRAINT_FOREIGN ||
+			con->contype == CONSTRAINT_EXCLUSION ||
+			con->condeferrable)
+		{
+			char	   *cname = pstrdup(NameStr(con->conname));
+
+			systable_endscan(scan);
+			table_close(conRel, AccessShareLock);
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("constraint \"%s\" on table \"%s\" is not supported by pg_ddlsync",
+							cname, table),
+					 errhint("Foreign keys, exclusion constraints, and deferrable constraints are not supported.")));
+		}
+	}
+	systable_endscan(scan);
+	table_close(conRel, AccessShareLock);
+
+	check_table_pub_filters(relid, schema, table);
+}
+
+static bool
+str_list_member(List *list, const char *str)
+{
+	ListCell   *lc;
+
+	foreach(lc, list)
+	{
+		if (strcmp((const char *) lfirst(lc), str) == 0)
+			return true;
+	}
+	return false;
+}
+
+static List *
+collect_table_connames(Oid relid)
+{
+	Relation	conRel;
+	ScanKeyData key;
+	SysScanDesc scan;
+	HeapTuple	tup;
+	List	   *names = NIL;
+
+	conRel = table_open(ConstraintRelationId, AccessShareLock);
+	ScanKeyInit(&key, Anum_pg_constraint_conrelid, BTEqualStrategyNumber,
+				F_OIDEQ, ObjectIdGetDatum(relid));
+	scan = systable_beginscan(conRel, ConstraintRelidTypidNameIndexId, true,
+							  NULL, 1, &key);
+	while (HeapTupleIsValid(tup = systable_getnext(scan)))
+	{
+		Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(tup);
+
+		if (con->contype != CONSTRAINT_NOTNULL)
+			names = lappend(names, pstrdup(NameStr(con->conname)));
+	}
+	systable_endscan(scan);
+	table_close(conRel, AccessShareLock);
+	return names;
+}
+
+/* -------------------------------------------------------------------------
+ * Channel Event Writing & Subscriber Replay (ddlsync_am)
+ * -------------------------------------------------------------------------
+ */
+static void
+write_event(Relation channel, const DDLEvent *event, List *pubs,
+			TupleTableSlot *input)
+{
+	TupleTableSlot *slot;
+	Datum	   *names;
+	ListCell   *lc;
+	bool		push_snapshot = !ActiveSnapshotSet();
+	const TableAmRoutine *saved_am;
+	int			i = 0;
+
+	if (pubs == NIL)
+		return;
+
+	names = palloc_array(Datum, list_length(pubs));
+	foreach(lc, pubs)
+		names[i++] = CStringGetTextDatum((const char *) lfirst(lc));
+
+	slot = table_slot_create(channel, NULL);
+	slot->tts_values[CHANNEL_VERSION] = Int16GetDatum(DDLSYNC_PROTOCOL);
+	slot->tts_values[CHANNEL_ORIGIN] = CStringGetTextDatum(event->origin);
+	slot->tts_values[CHANNEL_EVENT] = UUIDPGetDatum(event->id);
+	slot->tts_values[CHANNEL_OPERATION] = CStringGetTextDatum(ddl_operation_names[event->op]);
+	slot->tts_values[CHANNEL_SCHEMA] = CStringGetTextDatum(event->schema);
+	slot->tts_values[CHANNEL_TABLE] = CStringGetTextDatum(event->table);
+	slot->tts_values[CHANNEL_PUBLICATIONS] =
+		PointerGetDatum(construct_array_builtin(names, i, TEXTOID));
+	slot->tts_values[CHANNEL_SQL] = CStringGetTextDatum(event->sql ? event->sql : "");
+	slot->tts_values[CHANNEL_STORED_AT] = TimestampTzGetDatum(GetCurrentTimestamp());
+
+	memset(slot->tts_isnull, false, CHANNEL_NFIELDS * sizeof(bool));
+	ExecStoreVirtualTuple(slot);
+
+	if (push_snapshot)
+		PushActiveSnapshot(GetTransactionSnapshot());
+	saved_am = channel->rd_tableam;
+	PG_TRY();
+	{
+		channel->rd_tableam = GetHeapamTableAmRoutine();
+		GetHeapamTableAmRoutine()->tuple_insert(channel, slot,
+												GetCurrentCommandId(true),
+												0, NULL);
+	}
+	PG_FINALLY();
+	{
+		channel->rd_tableam = saved_am;
+		if (push_snapshot)
+			PopActiveSnapshot();
+	}
+	PG_END_TRY();
+
+	if (input != NULL)
+		input->tts_tid = slot->tts_tid;
+	ExecDropSingleTupleTableSlot(slot);
+}
+
+static void
+emit_event(Oid channel_oid, DDLOperation op, const char *schema,
+		   const char *table, List *pubs, const char *sql)
+{
+	Relation	chanrel;
+	DDLEvent	ev = {0};
+
+	if (pubs == NIL)
+		return;
+
+	ev.origin = local_origin_node();
+	ev.id = DatumGetUUIDP(DirectFunctionCall1(gen_random_uuid, (Datum) 0));
+	ev.op = op;
+	ev.schema = schema;
+	ev.table = table;
+	ev.sql = sql ? sql : "";
+
+	chanrel = table_open(channel_oid, RowExclusiveLock);
+	write_event(chanrel, &ev, pubs, NULL);
+	table_close(chanrel, NoLock);
+	CommandCounterIncrement();
+}
+
+static char *
+format_comment_sql_Target(const char *kind_sql, const char *comment)
+{
+	if (comment == NULL)
+		return psprintf("COMMENT ON %s IS NULL", kind_sql);
+	return psprintf("COMMENT ON %s IS %s",
+					kind_sql, quote_literal_cstr(comment));
+}
+
+static void
+run_replay_ddl(RawStmt *raw, const char *sql)
+{
+	PlannedStmt *pstmt = makeNode(PlannedStmt);
+
+	pstmt->commandType = CMD_UTILITY;
+	pstmt->utilityStmt = raw->stmt;
+	pstmt->stmt_location = raw->stmt_location;
+	pstmt->stmt_len = raw->stmt_len;
+
+	ProcessUtility(pstmt, sql, false, PROCESS_UTILITY_QUERY,
+				   NULL, NULL, None_Receiver, NULL);
+	CommandCounterIncrement();
+}
+
+static DDLOperation
+lookup_ddl_operation(const char *op_name)
+{
+	int			i;
+
+	for (i = 1; i < (int) lengthof(ddl_operation_names); i++)
+	{
+		if (ddl_operation_names[i] != NULL &&
+			strcmp(op_name, ddl_operation_names[i]) == 0)
+			return (DDLOperation) i;
+	}
+	return DDL_UNSUPPORTED;
+}
+
+static void
+apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
+			const char *op_name)
+{
+	Oid			registry = ddlsync_registry_oid();
+	List	   *forward_pubs = NIL;
+
+	check_schema_allowed(event->schema);
+	event->op = lookup_ddl_operation(op_name);
+	if (event->op == DDL_UNSUPPORTED)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("unknown pg_ddlsync operation \"%s\"", op_name)));
+
+	if (event->op == DDL_REGISTER_TABLE)
+	{
+		const char *p = event->sql;
+		char	   *endp = NULL;
+		long		siglen;
+		bool		pub_is_empty;
+		char	   *col_sig;
+		const char *bootstrap_sql;
+		Oid			nspoid;
+		Oid			relid;
+		XLogRecPtr	lsn;
+
+		if (strncmp(p, "EMPTY=", 6) != 0 ||
+			(p[6] != '0' && p[6] != '1') ||
+			strncmp(p + 7, ";SIGLEN=", 8) != 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("malformed pg_ddlsync register_table payload")));
+
+		pub_is_empty = (p[6] == '1');
+		siglen = strtol(p + 15, &endp, 10);
+		if (endp == p + 15 || *endp != ';' || siglen < 0 ||
+			(size_t) siglen > strlen(endp + 1))
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("malformed pg_ddlsync register_table payload")));
+
+		col_sig = pnstrdup(endp + 1, siglen);
+		bootstrap_sql = endp + 1 + siglen;
+
+		nspoid = get_namespace_oid(event->schema, true);
+		relid = OidIsValid(nspoid)
+			? get_relname_relid(event->table, nspoid) : InvalidOid;
+
+		if (!OidIsValid(relid))
+		{
+			List	   *stmts;
+			ListCell   *lc;
+
+			if (!pub_is_empty)
+				ereport(ERROR,
+						(errcode(ERRCODE_UNDEFINED_TABLE),
+						 errmsg("registered table \"%s.%s\" does not exist on subscriber",
+								event->schema, event->table),
+						 errdetail("Table \"%s.%s\" already contains rows on publisher.",
+								   event->schema, event->table),
+						 errhint("Either register the table while empty so pg_ddlsync creates it automatically on subscribers, or create the table and run ALTER SUBSCRIPTION ... REFRESH PUBLICATION first.")));
+
+			stmts = raw_parser(bootstrap_sql, RAW_PARSE_DEFAULT);
+			foreach(lc, stmts)
+				run_replay_ddl(lfirst_node(RawStmt, lc), bootstrap_sql);
+
+			nspoid = get_namespace_oid(event->schema, false);
+			relid = get_relname_relid(event->table, nspoid);
+			if (!OidIsValid(relid))
+				elog(ERROR, "auto-created table \"%s.%s\" not found",
+					 event->schema, event->table);
+
+			LockRelationOid(relid, AccessShareLock);
+			AddSubscriptionRelState(MySubscription->oid, relid,
+									SUBREL_STATE_READY, InvalidXLogRecPtr,
+									false);
+			CommandCounterIncrement();
+		}
+		else
+		{
+			Relation	subrel;
+			char		srstate;
+
+			LockRelationOid(relid, AccessShareLock);
+			subrel = table_open(relid, NoLock);
+			validate_managed_table(subrel);
+			if (strcmp(build_column_signature(subrel), col_sig) != 0)
+			{
+				table_close(subrel, NoLock);
+				ereport(ERROR,
+						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						 errmsg("subscriber table \"%s.%s\" column layout does not match publisher",
+								event->schema, event->table)));
+			}
+
+			srstate = GetSubscriptionRelState(MySubscription->oid, relid, &lsn);
+			if (srstate == SUBREL_STATE_UNKNOWN && pub_is_empty &&
+				relation_is_empty(subrel))
+			{
+				AddSubscriptionRelState(MySubscription->oid, relid,
+										SUBREL_STATE_READY, InvalidXLogRecPtr,
+										false);
+				CommandCounterIncrement();
+			}
+			else if (srstate != SUBREL_STATE_READY)
+			{
+				table_close(subrel, NoLock);
+				ereport(ERROR,
+						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						 errmsg("table \"%s.%s\" is not in READY state on subscriber",
+								event->schema, event->table),
+						 errhint("Refresh the subscription and wait for initial table sync to finish before calling ddlsync.register_table().")));
+			}
+			table_close(subrel, NoLock);
+		}
+
+		registry_add_relid(relid);
+		forward_pubs = puboids_to_names(relation_all_puboids(relid));
+		if (forward_pubs != NIL)
+			write_event(channel, event, forward_pubs, slot);
+		return;
+	}
+
+	if (event->op == DDL_UNREGISTER_TABLE)
+	{
+		Oid			nspoid = get_namespace_oid(event->schema, true);
+		Oid			relid = OidIsValid(nspoid)
+			? get_relname_relid(event->table, nspoid) : InvalidOid;
+
+		if (OidIsValid(relid) && is_managed_relid(registry, relid))
+		{
+			forward_pubs = puboids_to_names(relation_all_puboids(relid));
+			registry_remove_relid(relid);
+		}
+
+		if (forward_pubs != NIL)
+			write_event(channel, event, forward_pubs, slot);
+		return;
+	}
+
+	/* Replay DDL_DROP_TABLE or DDL_EXEC */
+	{
+		List	   *stmts = raw_parser(event->sql, RAW_PARSE_DEFAULT);
+		RawStmt    *raw;
+		Oid			nspoid = get_namespace_oid(event->schema, false);
+		Oid			relid = get_relname_relid(event->table, nspoid);
+		XLogRecPtr	lsn;
+
+		if (list_length(stmts) != 1)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("pg_ddlsync event must contain exactly one DDL command")));
+
+		if (!OidIsValid(relid))
+			ereport(ERROR,
+					(errcode(ERRCODE_UNDEFINED_TABLE),
+					 errmsg("table \"%s.%s\" does not exist on subscriber",
+							event->schema, event->table)));
+
+		LockRelationOid(relid, AccessExclusiveLock);
+		if (!is_managed_relid(registry, relid))
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("table \"%s.%s\" is not registered in pg_ddlsync on subscriber",
+							event->schema, event->table)));
+
+		if (GetSubscriptionRelState(MySubscription->oid, relid, &lsn) != SUBREL_STATE_READY)
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("table \"%s.%s\" is not in READY state on subscriber",
+							event->schema, event->table)));
+
+		forward_pubs = puboids_to_names(relation_all_puboids(relid));
+		raw = linitial_node(RawStmt, stmts);
+		run_replay_ddl(raw, event->sql);
+
+		if (event->op == DDL_DROP_TABLE)
+			registry_remove_relid(relid);
+
+		if (forward_pubs != NIL)
+			write_event(channel, event, forward_pubs, slot);
+	}
+}
+
+static Datum
+read_field(TupleTableSlot *slot, ChannelField field)
+{
+	bool		isnull;
+	Datum		value = slot_getattr(slot, field + 1, &isnull);
+
+	if (isnull)
+		ereport(ERROR,
+				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+				 errmsg("null value in pg_ddlsync event field \"%s\"",
+						channel_fields[field].name)));
+	return value;
+}
+
+static bool
+subscription_matches(const ArrayType *array)
+{
+	Datum	   *values;
+	int			count;
+	int			i;
+	ListCell   *lc;
+
+	if (array_contains_nulls(array))
+		ereport(ERROR,
+				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+				 errmsg("pg_ddlsync event field \"%s\" must not contain null elements",
+						channel_fields[CHANNEL_PUBLICATIONS].name)));
+
+	deconstruct_array_builtin(array, TEXTOID, &values, NULL, &count);
+	for (i = 0; i < count; i++)
+	{
+		char	   *name = TextDatumGetCString(values[i]);
+
+		foreach(lc, MySubscription->publications)
+		{
+			if (strcmp(name, DDLSYNC_PUBLICATION) != 0 &&
+				strcmp(name, strVal(lfirst(lc))) == 0)
+				return true;
+		}
+	}
+	return false;
+}
+
+static void
+channel_insert(Relation rel, TupleTableSlot *slot, CommandId cid,
+			   uint32 options, BulkInsertStateData *bistate)
+{
+	DDLEvent	event = {0};
+	ArrayType  *publications;
+	int			nestlevel;
+	char	   *op;
+
+	if (RelationGetRelid(rel) != ddlsync_channel_oid() ||
+		MyLogicalRepWorker == NULL || am_tablesync_worker() ||
+		MySubscription == NULL ||
+		!list_member(MySubscription->publications, makeString(DDLSYNC_PUBLICATION)))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("ddlsync.ddl_channel accepts only incremental logical replication inserts")));
+
+	check_channel(rel);
+	if (DatumGetInt16(read_field(slot, CHANNEL_VERSION)) != DDLSYNC_PROTOCOL)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("unsupported pg_ddlsync protocol version")));
+
+	publications = DatumGetArrayTypeP(read_field(slot, CHANNEL_PUBLICATIONS));
+	slot->tts_tableOid = RelationGetRelid(rel);
+	ItemPointerSetInvalid(&slot->tts_tid);
+
+	if (!ddlsync_enabled || !subscription_matches(publications))
+		return;
+
+	event.origin = TextDatumGetCString(read_field(slot, CHANNEL_ORIGIN));
+	event.id = DatumGetUUIDP(read_field(slot, CHANNEL_EVENT));
+	if (strcmp(event.origin, local_origin_node()) == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("pg_ddlsync event returned to its origin node \"%s\"",
+						event.origin)));
+
+	op = TextDatumGetCString(read_field(slot, CHANNEL_OPERATION));
+	event.schema = TextDatumGetCString(read_field(slot, CHANNEL_SCHEMA));
+	event.table = TextDatumGetCString(read_field(slot, CHANNEL_TABLE));
+	event.sql = TextDatumGetCString(read_field(slot, CHANNEL_SQL));
+
+	nestlevel = push_ddlsync_search_path();
+	PG_TRY();
+	{
+		apply_event(rel, slot, &event, op);
+	}
+	PG_FINALLY();
+	{
+		AtEOXact_GUC(false, nestlevel);
+	}
+	PG_END_TRY();
+}
+
+static void
+channel_multi_insert(Relation rel, TupleTableSlot **slots, int nslots,
+					 CommandId cid, uint32 options, BulkInsertStateData *bistate)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("COPY into ddlsync.ddl_channel is not supported")));
+}
+
+static void
+channel_speculative_insert(Relation rel, TupleTableSlot *slot, CommandId cid,
+						   uint32 options, BulkInsertStateData *bistate,
+						   uint32 specToken)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("speculative insert is not supported on ddlsync.ddl_channel")));
+}
+
+static TM_Result
+channel_update(Relation rel, ItemPointer tid, TupleTableSlot *slot,
+			   CommandId cid, uint32 options, Snapshot snapshot,
+			   Snapshot crosscheck, bool wait, TM_FailureData *tmfd,
+			   LockTupleMode *lockmode, TU_UpdateIndexes *update_indexes)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("UPDATE is not supported on ddlsync.ddl_channel")));
+	pg_unreachable();
+}
+
+static TM_Result
+channel_delete(Relation rel, ItemPointer tid, CommandId cid, uint32 options,
+			   Snapshot snapshot, Snapshot crosscheck, bool wait,
+			   TM_FailureData *tmfd)
+{
+	const TableAmRoutine *saved_am;
+	TM_Result	res;
+
+	if (MyLogicalRepWorker != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("replicated DELETE is not supported on ddlsync.ddl_channel")));
+
+	saved_am = rel->rd_tableam;
+	PG_TRY();
+	{
+		rel->rd_tableam = GetHeapamTableAmRoutine();
+		res = GetHeapamTableAmRoutine()->tuple_delete(rel, tid, cid,
+													  options | TABLE_DELETE_NO_LOGICAL,
+													  snapshot, crosscheck, wait, tmfd);
+	}
+	PG_FINALLY();
+	{
+		rel->rd_tableam = saved_am;
+	}
+	PG_END_TRY();
+	return res;
+}
+
+static Oid
+channel_toast_am(Relation rel)
+{
+	return HEAP_TABLE_AM_OID;
+}
+
+Datum
+ddlsync_tableam_handler(PG_FUNCTION_ARGS)
+{
+	static TableAmRoutine am;
+
+	if (am.type == T_Invalid)
+	{
+		am = *GetHeapamTableAmRoutine();
+		am.tuple_insert = channel_insert;
+		am.tuple_insert_speculative = channel_speculative_insert;
+		am.multi_insert = channel_multi_insert;
+		am.tuple_update = channel_update;
+		am.tuple_delete = channel_delete;
+		am.relation_toast_am = channel_toast_am;
+	}
+	PG_RETURN_POINTER(&am);
+}
+
+/* -------------------------------------------------------------------------
+ * Explicit Table Registration & Unregistration SQL Functions
+ * -------------------------------------------------------------------------
+ */
+
+static bool
+find_walsnd_state_by_pid(pid_t target_pid, WalSndState *state_out)
+{
+	int			i;
+
+	if (target_pid <= 0)
+		return false;
+
+	for (i = 0; i < max_wal_senders; i++)
+	{
+		WalSnd	   *walsnd = &WalSndCtl->walsnds[i];
+		pid_t		pid;
+		WalSndState state;
+
+		SpinLockAcquire(&walsnd->mutex);
+		pid = walsnd->pid;
+		state = walsnd->state;
+		SpinLockRelease(&walsnd->mutex);
+
+		if (pid == target_pid)
+		{
+			*state_out = state;
+			return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * Verify that all pgoutput logical replication slots in the current database
+ * are persistent, active, and streaming, and no new logical walsender in the
+ * current database is in the pre-slot startup window.
+ */
+static void
+ensure_replication_slots_ready(void)
+{
+	int			ready_slots = 0;
+	bool		has_unready_walsnd = false;
+	char		unready_slot[NAMEDATALEN] = {0};
+	int			i;
+
+	if (!ddlsync_require_ready_slot)
+		return;
+
+	LWLockAcquire(ReplicationSlotControlLock, LW_SHARED);
+	for (i = 0; i < max_replication_slots; i++)
+	{
+		ReplicationSlot *s = &ReplicationSlotCtl->replication_slots[i];
+		Oid			dbid;
+		ProcNumber	active_proc;
+		ReplicationSlotPersistency persistency;
+		char		plugin[NAMEDATALEN];
+		char		sname[NAMEDATALEN];
+		WalSndState ws_state;
+
+		if (!s->in_use)
+			continue;
+
+		SpinLockAcquire(&s->mutex);
+		dbid = s->data.database;
+		active_proc = s->active_proc;
+		persistency = s->data.persistency;
+		strlcpy(plugin, NameStr(s->data.plugin), sizeof(plugin));
+		strlcpy(sname, NameStr(s->data.name), sizeof(sname));
+		SpinLockRelease(&s->mutex);
+
+		if (dbid != MyDatabaseId || strcmp(plugin, "pgoutput") != 0)
+			continue;
+
+		if (persistency != RS_PERSISTENT || active_proc == INVALID_PROC_NUMBER)
+		{
+			strlcpy(unready_slot, sname, sizeof(unready_slot));
+			break;
+		}
+
+		if (!find_walsnd_state_by_pid(GetPGProcByNumber(active_proc)->pid,
+									  &ws_state) ||
+			ws_state != WALSNDSTATE_STREAMING)
+		{
+			has_unready_walsnd = true;
+			break;
+		}
+		ready_slots++;
+	}
+	LWLockRelease(ReplicationSlotControlLock);
+
+	if (unready_slot[0] != '\0')
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("logical replication slot \"%s\" is not ready",
+						unready_slot),
+				 errhint("Wait until all subscriptions are enabled, synced, and streaming before calling ddlsync.register_table().")));
+
+	if (ready_slots == 0 && !has_unready_walsnd)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("no ready logical replication slot found in database \"%s\"",
+						get_database_name(MyDatabaseId)),
+				 errhint("Create the subscription and wait until it is streaming before calling ddlsync.register_table().")));
+
+	if (!has_unready_walsnd)
+	{
+		for (i = 0; i < max_wal_senders; i++)
+		{
+			WalSnd	   *walsnd = &WalSndCtl->walsnds[i];
+			pid_t		pid;
+			WalSndState state;
+			ReplicationKind kind;
+			PGPROC	   *proc;
+
+			SpinLockAcquire(&walsnd->mutex);
+			pid = walsnd->pid;
+			state = walsnd->state;
+			kind = walsnd->kind;
+			SpinLockRelease(&walsnd->mutex);
+
+			if (pid == 0 || kind != REPLICATION_KIND_LOGICAL ||
+				state != WALSNDSTATE_STARTUP)
+				continue;
+
+			proc = BackendPidGetProc(pid);
+			if (proc != NULL && proc->databaseId == MyDatabaseId)
+			{
+				has_unready_walsnd = true;
+				break;
+			}
+		}
+	}
+
+	if (has_unready_walsnd)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("a logical replication subscriber connection in database \"%s\" is not yet in streaming state",
+						get_database_name(MyDatabaseId)),
+				 errhint("Wait until subscription setup and initial table sync finish streaming before calling ddlsync.register_table().")));
+}
+
+static Relation
+open_table_for_reg_op(Oid relid, const char *fnname,
+					  Oid *channel_out, Oid *registry_out)
+{
+	Relation	rel;
+
+	if (!superuser())
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("only a superuser can call %s", fnname)));
+
+	*channel_out = ddlsync_channel_oid();
+	*registry_out = ddlsync_registry_oid();
+	check_core_objects(*channel_out, *registry_out);
+
+	if (OidIsValid(find_incoming_ddlsync_sub(InvalidOid)))
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("cannot call %s on a subscriber database", fnname)));
+
+	LockRelationOid(*channel_out, ShareUpdateExclusiveLock);
+	rel = table_open(relid, AccessExclusiveLock);
+
+	if (relid == *channel_out || relid == *registry_out)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("cannot manage pg_ddlsync internal tables")));
+
+	return rel;
+}
+
+Datum
+ddlsync_register_table(PG_FUNCTION_ARGS)
+{
+	Oid			relid = PG_GETARG_OID(0);
+	Oid			channel;
+	Oid			registry;
+	Relation	rel;
+	char	   *schema;
+	char	   *table;
+	List	   *pubs;
+	char	   *col_sig;
+
+	rel = open_table_for_reg_op(relid, "ddlsync.register_table",
+								&channel, &registry);
+	schema = get_namespace_name(RelationGetNamespace(rel));
+	table = pstrdup(RelationGetRelationName(rel));
+
+	if (is_managed_relid(registry, relid))
+		ereport(ERROR,
+				(errcode(ERRCODE_DUPLICATE_OBJECT),
+				 errmsg("table \"%s.%s\" is already registered in pg_ddlsync",
+						schema, table)));
+
+	/* Step 1: Verify the table is already published */
+	pubs = puboids_to_names(relation_all_puboids(relid));
+	if (pubs == NIL)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("table \"%s.%s\" is not published in any publication",
+						schema, table),
+				 errhint("Add the table to a publication and ensure subscribers are ready before calling ddlsync.register_table().")));
+
+	/* Step 2: Verify replication slots and walsenders are ready & streaming */
+	ensure_replication_slots_ready();
+
+	/* Step 3: Validate basic table kind and emit registration event */
+	validate_managed_table(rel);
+	col_sig = build_register_payload(rel, schema, table);
+
+	registry_add_relid(relid);
+	emit_event(channel, DDL_REGISTER_TABLE, schema, table, pubs, col_sig);
+
+	table_close(rel, NoLock);
+	PG_RETURN_VOID();
+}
+
+Datum
+ddlsync_unregister_table(PG_FUNCTION_ARGS)
+{
+	Oid			relid = PG_GETARG_OID(0);
+	Oid			channel;
+	Oid			registry;
+	Relation	rel;
+	char	   *schema;
+	char	   *table;
+	List	   *pubs;
+
+	rel = open_table_for_reg_op(relid, "ddlsync.unregister_table",
+								&channel, &registry);
+	schema = get_namespace_name(RelationGetNamespace(rel));
+	table = pstrdup(RelationGetRelationName(rel));
+
+	if (!is_managed_relid(registry, relid))
+		ereport(ERROR,
+				(errcode(ERRCODE_UNDEFINED_OBJECT),
+				 errmsg("table \"%s.%s\" is not registered in pg_ddlsync",
+						schema, table)));
+
+	pubs = puboids_to_names(relation_all_puboids(relid));
+	registry_remove_relid(relid);
+	emit_event(channel, DDL_UNREGISTER_TABLE, schema, table, pubs, "");
+
+	table_close(rel, NoLock);
+	PG_RETURN_VOID();
+}
+
+/* -------------------------------------------------------------------------
+ * Subscription Validation & ProcessUtility Hook
+ * -------------------------------------------------------------------------
+ */
+static bool
+pub_list_has_channel_pub(List *publications)
+{
+	ListCell   *lc;
+
+	foreach(lc, publications)
+	{
+		if (strcmp(strVal(lfirst(lc)), DDLSYNC_PUBLICATION) == 0)
+			return true;
+	}
+	return false;
+}
+
+static DefElem *
+find_defelem(List *options, const char *name)
+{
+	ListCell   *lc;
+
+	foreach(lc, options)
+	{
+		DefElem    *d = lfirst_node(DefElem, lc);
+
+		if (strcmp(d->defname, name) == 0)
+			return d;
+	}
+	return NULL;
+}
+
+static void
+check_subscription_pre(Node *stmt, Oid channel, Oid registry)
+{
+	if (IsA(stmt, CreateSubscriptionStmt))
+	{
+		CreateSubscriptionStmt *cs = castNode(CreateSubscriptionStmt, stmt);
+		DefElem    *twophase;
+		DefElem    *streaming;
+
+		if (!pub_list_has_channel_pub(cs->publication))
+			return;
+
+		if (!superuser())
+			ereport(ERROR,
+					(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+					 errmsg("only a superuser can create a pg_ddlsync subscription")));
+
+		check_core_objects(channel, registry);
+		LockRelationOid(channel, ShareUpdateExclusiveLock);
+
+		if (OidIsValid(find_incoming_ddlsync_sub(InvalidOid)))
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("only one incoming pg_ddlsync subscription is supported per database")));
+
+		twophase = find_defelem(cs->options, "two_phase");
+		if (twophase != NULL && defGetBoolean(twophase))
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("two_phase = true is not supported on a pg_ddlsync subscription")));
+
+		streaming = find_defelem(cs->options, "streaming");
+		if (streaming == NULL)
+			cs->options = lappend(cs->options,
+								  makeDefElem("streaming",
+											  (Node *) makeString("off"), -1));
+		else if (defGetStreamingMode(streaming) != LOGICALREP_STREAM_OFF)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("streaming must be off on a pg_ddlsync subscription"),
+					 errhint("Omit streaming or specify WITH (streaming = off) when subscribing to p_ddl.")));
+	}
+	else if (IsA(stmt, AlterSubscriptionStmt))
+	{
+		AlterSubscriptionStmt *as = castNode(AlterSubscriptionStmt, stmt);
+		Oid			subid;
+		Subscription *sub;
+		bool		managed;
+		char		substream;
+		char		subtwophase;
+
+		subid = GetSysCacheOid2(SUBSCRIPTIONNAME, Anum_pg_subscription_oid,
+								ObjectIdGetDatum(MyDatabaseId),
+								CStringGetDatum(as->subname));
+		if (!OidIsValid(subid))
+			return;
+
+		sub = GetSubscription(subid, true);
+		if (sub == NULL)
+			return;
+
+		managed = pub_list_has_channel_pub(sub->publications);
+		substream = sub->stream;
+		subtwophase = sub->twophasestate;
+		MemoryContextDelete(sub->cxt);
+
+		/*
+		 * Allow attaching p_ddl to an existing running native subscription
+		 * via ADD PUBLICATION or SET PUBLICATION, provided safety invariants
+		 * hold (single managed subscription, streaming = off, two_phase = off).
+		 */
+		if (!managed &&
+			(as->kind == ALTER_SUBSCRIPTION_ADD_PUBLICATION ||
+			 as->kind == ALTER_SUBSCRIPTION_SET_PUBLICATION) &&
+			pub_list_has_channel_pub(as->publication))
+		{
+			if (!superuser())
+				ereport(ERROR,
+						(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+						 errmsg("only a superuser can attach p_ddl to a subscription")));
+
+			check_core_objects(channel, registry);
+			LockRelationOid(channel, ShareUpdateExclusiveLock);
+
+			if (OidIsValid(find_incoming_ddlsync_sub(subid)))
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("only one incoming pg_ddlsync subscription is supported per database")));
+
+			if (subtwophase != LOGICALREP_TWOPHASE_STATE_DISABLED)
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("two_phase = true is not supported on a pg_ddlsync subscription")));
+
+			if (substream != LOGICALREP_STREAM_OFF)
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("streaming must be off before attaching p_ddl to subscription \"%s\"",
+								as->subname),
+						 errhint("Run ALTER SUBSCRIPTION %s SET (streaming = off) first.",
+								 quote_identifier(as->subname))));
+			return;
+		}
+
+		if (!managed)
+			return;
+
+		/* Protect options on an active pg_ddlsync subscription */
+		if (as->kind == ALTER_SUBSCRIPTION_OPTIONS)
+		{
+			DefElem    *twophase = find_defelem(as->options, "two_phase");
+			DefElem    *streaming = find_defelem(as->options, "streaming");
+
+			if (twophase != NULL && defGetBoolean(twophase))
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("two_phase = true is not supported on a pg_ddlsync subscription")));
+
+			if (streaming != NULL &&
+				defGetStreamingMode(streaming) != LOGICALREP_STREAM_OFF)
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("streaming must remain off on a pg_ddlsync subscription")));
+		}
+
+		/*
+		 * Block detaching p_ddl while tables are still registered on this
+		 * subscriber; allow clean detachment once managed_tables is empty.
+		 */
+		if (((as->kind == ALTER_SUBSCRIPTION_DROP_PUBLICATION &&
+			  pub_list_has_channel_pub(as->publication)) ||
+			 (as->kind == ALTER_SUBSCRIPTION_SET_PUBLICATION &&
+			  !pub_list_has_channel_pub(as->publication))) &&
+			read_managed_relids(registry) != NIL)
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("cannot detach p_ddl from subscription \"%s\" while tables are registered in pg_ddlsync",
+							as->subname),
+					 errhint("Unregister or drop managed tables before detaching p_ddl.")));
+	}
+}
+
+static void
+sync_subscription_post(Node *stmt, Oid channel)
+{
+	const char *subname = NULL;
+	Oid			subid;
+	XLogRecPtr	lsn;
+
+	if (IsA(stmt, CreateSubscriptionStmt))
+		subname = castNode(CreateSubscriptionStmt, stmt)->subname;
+	else if (IsA(stmt, AlterSubscriptionStmt))
+		subname = castNode(AlterSubscriptionStmt, stmt)->subname;
+	else
+		return;
+
+	CommandCounterIncrement();
+	subid = GetSysCacheOid2(SUBSCRIPTIONNAME, Anum_pg_subscription_oid,
+							ObjectIdGetDatum(MyDatabaseId),
+							CStringGetDatum(subname));
+	if (!OidIsValid(subid))
+		return;
+
+	if (find_incoming_ddlsync_sub(InvalidOid) != subid)
+		return;
+
+	/* Mark ddl_channel immediately READY so no tablesync COPY runs on it */
+	if (GetSubscriptionRelState(subid, channel, &lsn) == SUBREL_STATE_INIT)
+	{
+		UpdateSubscriptionRelState(subid, channel, SUBREL_STATE_READY,
+								   InvalidXLogRecPtr, false);
+		CommandCounterIncrement();
+	}
+}
+
+static void
+append_except_table_if_missing(List **pubobjects, Oid target_relid,
+							   const char *relname)
+{
+	ListCell   *lc;
+	PublicationTable *pt;
+	PublicationObjSpec *spec;
+
+	foreach(lc, *pubobjects)
+	{
+		PublicationObjSpec *s = lfirst_node(PublicationObjSpec, lc);
+
+		if (s->pubobjtype == PUBLICATIONOBJ_EXCEPT_TABLE &&
+			s->pubtable != NULL && s->pubtable->relation != NULL &&
+			RangeVarGetRelid(s->pubtable->relation, NoLock, true) == target_relid)
+			return;
+	}
+
+	pt = makeNode(PublicationTable);
+	pt->relation = makeRangeVar(pstrdup(DDLSYNC_SCHEMA), pstrdup(relname), -1);
+	pt->except = true;
+
+	spec = makeNode(PublicationObjSpec);
+	spec->pubobjtype = PUBLICATIONOBJ_EXCEPT_TABLE;
+	spec->pubtable = pt;
+	spec->location = -1;
+
+	*pubobjects = lappend(*pubobjects, spec);
+}
+
+static void
+call_standard_utility(PlannedStmt *pstmt, const char *queryString,
+					  bool readOnlyTree, ProcessUtilityContext context,
+					  ParamListInfo params, QueryEnvironment *queryEnv,
+					  DestReceiver *dest, QueryCompletion *qc)
+{
+	if (prev_ProcessUtility_hook != NULL)
+		prev_ProcessUtility_hook(pstmt, queryString, readOnlyTree, context,
+								 params, queryEnv, dest, qc);
+	else
+		standard_ProcessUtility(pstmt, queryString, readOnlyTree, context,
+								params, queryEnv, dest, qc);
+}
+
+static void
+ereport_unsupported_managed_ddl(Oid relid)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("unsupported DDL modification on pg_ddlsync registered table \"%s.%s\"",
+					get_namespace_name(get_rel_namespace(relid)),
+					get_rel_name(relid))));
+}
+
+static bool
+check_managed_target_allowed(Oid relid, Oid channel, Oid registry,
+							 bool is_subscriber)
+{
+	if (relid == channel || relid == registry)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot alter or drop pg_ddlsync internal tables")));
+
+	if (is_subscriber)
+	{
+		if (!ddlsync_allow_subscriber_ddl)
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("cannot locally modify replicated pg_ddlsync table \"%s.%s\" on subscriber",
+							get_namespace_name(get_rel_namespace(relid)),
+							get_rel_name(relid)),
+					 errdetail("Manual DDL changes on a subscriber may cause synchronization failures and prevent logical replication from advancing."),
+					 errhint("To force a local modification on subscriber, set pg_ddlsync.allow_subscriber_ddl = on.")));
+		return true;
+	}
+	return false;
+}
+
+static void
+prune_dropped_managed_relids(List *managed_relids)
+{
+	ListCell   *lc;
+
+	foreach(lc, managed_relids)
+	{
+		Oid			mrelid = lfirst_oid(lc);
+
+		if (!SearchSysCacheExists1(RELOID, ObjectIdGetDatum(mrelid)))
+			registry_remove_relid(mrelid);
+	}
+}
+
+static Oid
+find_managed_rel_in_schema(List *managed_relids, Oid nspoid)
+{
+	ListCell   *lc;
+
+	if (!OidIsValid(nspoid))
+		return InvalidOid;
+
+	foreach(lc, managed_relids)
+	{
+		Oid			mrelid = lfirst_oid(lc);
+
+		if (SearchSysCacheExists1(RELOID, ObjectIdGetDatum(mrelid)) &&
+			get_rel_namespace(mrelid) == nspoid)
+			return mrelid;
+	}
+	return InvalidOid;
+}
+
+/*
+ * Classify ALTER TABLE subcommands under the A / B / C model:
+ * - Set B (structural changes): validated and synchronized to subscribers
+ *   (returns true via has_sync_cmd).
+ * - Set C (blacklist): breaks logical replication or single-table invariants
+ *   (rejected before execution).
+ * - Set A (all remaining operational subcommands: reloptions/autovacuum,
+ *   SET STATISTICS/STORAGE/COMPRESSION, OWNER TO, triggers/RLS toggles, etc.):
+ *   allowed locally on publisher without emitting channel events.
+ */
+static bool
+validate_alter_table_cmds_pre(AlterTableStmt *alter, Oid relid)
+{
+	List	   *added_cols = NIL;
+	List	   *dropped_cols = NIL;
+	List	   *type_cols = NIL;
+	List	   *dropdef_cols = NIL;
+	List	   *setdef_cols = NIL;
+	List	   *nn_cols = NIL;
+	List	   *expr_cols = NIL;
+	List	   *ident_cols = NIL;
+	List	   *dropped_cons = NIL;
+	bool		has_ri = false;
+	bool		has_sync_cmd = false;
+	ListCell   *lc;
+
+	if (alter->objtype != OBJECT_TABLE)
+		return false;
+
+	foreach(lc, alter->cmds)
+	{
+		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
+
+		switch (cmd->subtype)
+		{
+			/* ---- Set B: Synchronized structural subcommands ---- */
+			case AT_AddColumn:
+				{
+					ColumnDef  *coldef;
+					const char *cname;
+					ListCell   *clc;
+
+					if (cmd->def == NULL || !IsA(cmd->def, ColumnDef))
+						ereport_unsupported_managed_ddl(relid);
+					coldef = castNode(ColumnDef, cmd->def);
+					cname = coldef->colname;
+					if (str_list_member(added_cols, cname) ||
+						str_list_member(dropped_cols, cname))
+						ereport_unsupported_managed_ddl(relid);
+
+					foreach(clc, coldef->constraints)
+					{
+						Constraint *c = lfirst_node(Constraint, clc);
+
+						if (c->contype == CONSTR_IDENTITY)
+							ereport(ERROR,
+									(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+									 errmsg("adding serial or IDENTITY column \"%s\" via ALTER TABLE is not supported by pg_ddlsync",
+											cname)));
+						if (c->contype == CONSTR_FOREIGN ||
+							c->contype == CONSTR_EXCLUSION ||
+							c->deferrable)
+							ereport_unsupported_managed_ddl(relid);
+					}
+					added_cols = lappend(added_cols, pstrdup(cname));
+					has_sync_cmd = true;
+					break;
+				}
+
+			case AT_DropColumn:
+				if (cmd->behavior != DROP_RESTRICT || cmd->name == NULL ||
+					str_list_member(dropped_cols, cmd->name) ||
+					str_list_member(added_cols, cmd->name))
+					ereport_unsupported_managed_ddl(relid);
+				dropped_cols = lappend(dropped_cols, pstrdup(cmd->name));
+				has_sync_cmd = true;
+				break;
+
+			case AT_AlterColumnType:
+				if (cmd->def == NULL || !IsA(cmd->def, ColumnDef) ||
+					cmd->name == NULL)
+					ereport_unsupported_managed_ddl(relid);
+				if (castNode(ColumnDef, cmd->def)->raw_default != NULL)
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("ALTER COLUMN ... TYPE ... USING is not supported on pg_ddlsync registered tables")));
+				if (str_list_member(type_cols, cmd->name))
+					ereport_unsupported_managed_ddl(relid);
+				type_cols = lappend(type_cols, pstrdup(cmd->name));
+				has_sync_cmd = true;
+				break;
+
+			case AT_ColumnDefault:
+				if (cmd->name == NULL)
+					ereport_unsupported_managed_ddl(relid);
+				if (cmd->def == NULL)
+				{
+					if (str_list_member(dropdef_cols, cmd->name))
+						ereport_unsupported_managed_ddl(relid);
+					dropdef_cols = lappend(dropdef_cols, pstrdup(cmd->name));
+				}
+				else
+				{
+					if (str_list_member(setdef_cols, cmd->name))
+						ereport_unsupported_managed_ddl(relid);
+					setdef_cols = lappend(setdef_cols, pstrdup(cmd->name));
+				}
+				has_sync_cmd = true;
+				break;
+
+			case AT_SetNotNull:
+			case AT_DropNotNull:
+				if (cmd->name == NULL || str_list_member(nn_cols, cmd->name))
+					ereport_unsupported_managed_ddl(relid);
+				nn_cols = lappend(nn_cols, pstrdup(cmd->name));
+				has_sync_cmd = true;
+				break;
+
+			case AT_SetExpression:
+			case AT_DropExpression:
+				if (cmd->name == NULL ||
+					(cmd->subtype == AT_DropExpression && cmd->behavior != DROP_RESTRICT) ||
+					str_list_member(expr_cols, cmd->name))
+					ereport_unsupported_managed_ddl(relid);
+				expr_cols = lappend(expr_cols, pstrdup(cmd->name));
+				has_sync_cmd = true;
+				break;
+
+			case AT_AddIdentity:
+			case AT_DropIdentity:
+				if (cmd->name == NULL ||
+					(cmd->subtype == AT_DropIdentity && cmd->behavior != DROP_RESTRICT) ||
+					str_list_member(ident_cols, cmd->name))
+					ereport_unsupported_managed_ddl(relid);
+				ident_cols = lappend(ident_cols, pstrdup(cmd->name));
+				has_sync_cmd = true;
+				break;
+
+			case AT_SetIdentity:
+				if (cmd->name != NULL && cmd->def != NULL &&
+					IsA(cmd->def, List) &&
+					find_defelem((List *) cmd->def, "generated") != NULL)
+				{
+					if (str_list_member(ident_cols, cmd->name))
+						ereport_unsupported_managed_ddl(relid);
+					ident_cols = lappend(ident_cols, pstrdup(cmd->name));
+					has_sync_cmd = true;
+				}
+				break;
+
+			case AT_AddConstraint:
+				if (cmd->def == NULL || !IsA(cmd->def, Constraint))
+					ereport_unsupported_managed_ddl(relid);
+				{
+					Constraint *con = castNode(Constraint, cmd->def);
+
+					if ((con->contype != CONSTR_PRIMARY &&
+						 con->contype != CONSTR_UNIQUE &&
+						 con->contype != CONSTR_CHECK) ||
+						con->deferrable)
+						ereport_unsupported_managed_ddl(relid);
+				}
+				has_sync_cmd = true;
+				break;
+
+			case AT_ValidateConstraint:
+				if (cmd->name == NULL)
+					ereport_unsupported_managed_ddl(relid);
+				has_sync_cmd = true;
+				break;
+
+			case AT_DropConstraint:
+				if (cmd->name == NULL || cmd->behavior != DROP_RESTRICT ||
+					str_list_member(dropped_cons, cmd->name))
+					ereport_unsupported_managed_ddl(relid);
+				dropped_cons = lappend(dropped_cons, pstrdup(cmd->name));
+				has_sync_cmd = true;
+				break;
+
+			case AT_ReplicaIdentity:
+				if (has_ri)
+					ereport_unsupported_managed_ddl(relid);
+				has_ri = true;
+				has_sync_cmd = true;
+				break;
+
+			/* ---- Set C: Blacklist breaking replication invariants ---- */
+			case AT_SetUnLogged:
+			case AT_SetAccessMethod:
+			case AT_AddInherit:
+			case AT_DropInherit:
+			case AT_AddOf:
+			case AT_DropOf:
+			case AT_AttachPartition:
+			case AT_DetachPartition:
+			case AT_DetachPartitionFinalize:
+			case AT_AddIndexConstraint:
+			case AT_AlterConstraint:
+				ereport_unsupported_managed_ddl(relid);
+				break;
+
+			/* ---- Set A: Operational / local metadata pass-through ---- */
+			default:
+				break;
+		}
+	}
+
+	foreach(lc, alter->cmds)
+	{
+		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
+
+		if ((cmd->subtype == AT_AlterColumnType ||
+			 cmd->subtype == AT_ColumnDefault ||
+			 cmd->subtype == AT_SetNotNull ||
+			 cmd->subtype == AT_DropNotNull ||
+			 cmd->subtype == AT_SetExpression ||
+			 cmd->subtype == AT_DropExpression ||
+			 cmd->subtype == AT_AddIdentity ||
+			 cmd->subtype == AT_SetIdentity ||
+			 cmd->subtype == AT_DropIdentity) &&
+			cmd->name != NULL)
+		{
+			if (str_list_member(added_cols, cmd->name) ||
+				str_list_member(dropped_cols, cmd->name))
+				ereport_unsupported_managed_ddl(relid);
+		}
+	}
+
+	return has_sync_cmd;
+}
+
+static AlterTablePreInfo *
+capture_alter_pre_info(Oid relid)
+{
+	AlterTablePreInfo *info = palloc0(sizeof(AlterTablePreInfo));
+	Relation	rel = table_open(relid, AccessShareLock);
+	TupleDesc	desc = RelationGetDescr(rel);
+	int			i;
+
+	for (i = 0; i < desc->natts; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(desc, i);
+
+		if (att->attisdropped)
+			continue;
+		info->colnames = lappend(info->colnames, pstrdup(NameStr(att->attname)));
+		if (att->attgenerated != '\0')
+			info->gen_colnames = lappend(info->gen_colnames, pstrdup(NameStr(att->attname)));
+		if (att->attidentity != '\0')
+			info->ident_colnames = lappend(info->ident_colnames, pstrdup(NameStr(att->attname)));
+	}
+	info->connames = collect_table_connames(relid);
+	table_close(rel, AccessShareLock);
+	return info;
+}
+
+static void
+emit_alter_table_events(Oid channel, AlterTableStmt *alter,
+						AlterTablePreInfo *pre, Relation rel,
+						const char *schema, const char *table, List *pubnames)
+{
+	Oid			relid = RelationGetRelid(rel);
+	TupleDesc	desc = RelationGetDescr(rel);
+	List	   *dropped_cons = NIL;
+	bool		has_ri = false;
+	ListCell   *lc;
+	Relation	conRel;
+	ScanKeyData key;
+	SysScanDesc scan;
+	HeapTuple	tup;
+	int			ncols = 0;
+	int			i;
+
+	for (i = 0; i < desc->natts; i++)
+	{
+		if (!TupleDescAttr(desc, i)->attisdropped)
+			ncols++;
+	}
+	if (ncols == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("zero-column tables are not supported by pg_ddlsync")));
+
+	/* Phase 1: Explicit constraint drops */
+	foreach(lc, alter->cmds)
+	{
+		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
+
+		if (cmd->subtype == AT_DropConstraint)
+		{
+			dropped_cons = lappend(dropped_cons, pstrdup(cmd->name));
+			if (str_list_member(pre->connames, cmd->name))
+			{
+				char	   *sql = psprintf("ALTER TABLE ONLY %s.%s DROP CONSTRAINT %s RESTRICT",
+										   quote_identifier(schema),
+										   quote_identifier(table),
+										   quote_identifier(cmd->name));
+
+				emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+			}
+		}
+		else if (cmd->subtype == AT_ReplicaIdentity)
+			has_ri = true;
+	}
+
+	/* Phase 2: Pre-type-change drops (DROP COLUMN, DROP EXPRESSION, DROP IDENTITY, DROP DEFAULT, DROP NOT NULL) */
+	foreach(lc, alter->cmds)
+	{
+		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
+
+		if (cmd->subtype == AT_DropColumn &&
+			str_list_member(pre->colnames, cmd->name))
+		{
+			char	   *sql = psprintf("ALTER TABLE ONLY %s.%s DROP COLUMN %s RESTRICT",
+									   quote_identifier(schema),
+									   quote_identifier(table),
+									   quote_identifier(cmd->name));
+
+			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+		}
+		else if (cmd->subtype == AT_DropExpression &&
+				 str_list_member(pre->gen_colnames, cmd->name))
+		{
+			char	   *sql = psprintf("ALTER TABLE ONLY %s.%s ALTER COLUMN %s DROP EXPRESSION",
+									   quote_identifier(schema),
+									   quote_identifier(table),
+									   quote_identifier(cmd->name));
+
+			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+		}
+		else if (cmd->subtype == AT_DropIdentity &&
+				 str_list_member(pre->ident_colnames, cmd->name))
+		{
+			char	   *sql = psprintf("ALTER TABLE ONLY %s.%s ALTER COLUMN %s DROP IDENTITY",
+									   quote_identifier(schema),
+									   quote_identifier(table),
+									   quote_identifier(cmd->name));
+
+			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+		}
+		else if (cmd->subtype == AT_ColumnDefault && cmd->def == NULL)
+		{
+			char	   *sql = psprintf("ALTER TABLE ONLY %s.%s ALTER COLUMN %s DROP DEFAULT",
+									   quote_identifier(schema),
+									   quote_identifier(table),
+									   quote_identifier(cmd->name));
+
+			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+		}
+		else if (cmd->subtype == AT_DropNotNull)
+		{
+			char	   *sql = psprintf("ALTER TABLE ONLY %s.%s ALTER COLUMN %s DROP NOT NULL",
+									   quote_identifier(schema),
+									   quote_identifier(table),
+									   quote_identifier(cmd->name));
+
+			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+		}
+	}
+
+	/* Phase 3: ADD COLUMN and ALTER COLUMN TYPE */
+	foreach(lc, alter->cmds)
+	{
+		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
+
+		if (cmd->subtype == AT_AddColumn)
+		{
+			const char *cname = castNode(ColumnDef, cmd->def)->colname;
+			AttrNumber	attnum;
+			Form_pg_attribute att;
+			StringInfoData sql;
+
+			if (str_list_member(pre->colnames, cname))
+				continue;
+
+			attnum = get_attnum(relid, cname);
+			if (!AttributeNumberIsValid(attnum))
+				elog(ERROR, "newly added column \"%s\" not found", cname);
+			att = TupleDescAttr(desc, attnum - 1);
+
+			initStringInfo(&sql);
+			appendStringInfo(&sql, "ALTER TABLE ONLY %s.%s ADD COLUMN ",
+							 quote_identifier(schema),
+							 quote_identifier(table));
+			format_column_def(rel, att, false, &sql);
+			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql.data);
+		}
+		else if (cmd->subtype == AT_AlterColumnType)
+		{
+			AttrNumber	attnum = get_attnum(relid, cmd->name);
+			Form_pg_attribute att;
+			StringInfoData sql;
+
+			if (!AttributeNumberIsValid(attnum))
+				elog(ERROR, "altered column \"%s\" not found", cmd->name);
+			att = TupleDescAttr(desc, attnum - 1);
+			initStringInfo(&sql);
+			appendStringInfo(&sql, "ALTER TABLE ONLY %s.%s ALTER COLUMN %s TYPE %s",
+							 quote_identifier(schema),
+							 quote_identifier(table),
+							 quote_identifier(cmd->name),
+							 format_type_safe(att->atttypid, att->atttypmod));
+			append_nondefault_collation(att, &sql);
+			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql.data);
+		}
+	}
+
+	/* Phase 4: SET EXPRESSION, SET DEFAULT, SET NOT NULL, ADD/SET IDENTITY */
+	foreach(lc, alter->cmds)
+	{
+		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
+
+		if (cmd->subtype == AT_SetExpression)
+		{
+			AttrNumber	attnum = get_attnum(relid, cmd->name);
+			const char *adbin = find_attr_adbin(desc, attnum);
+			char	   *exprstr;
+			char	   *sql;
+
+			if (adbin == NULL)
+				elog(ERROR, "missing generation expression for \"%s\"", cmd->name);
+			exprstr = deparse_catalog_expr(stringToNode(adbin), rel);
+			sql = psprintf("ALTER TABLE ONLY %s.%s ALTER COLUMN %s SET EXPRESSION AS (%s)",
+						   quote_identifier(schema),
+						   quote_identifier(table),
+						   quote_identifier(cmd->name),
+						   exprstr);
+			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+		}
+		else if (cmd->subtype == AT_ColumnDefault && cmd->def != NULL)
+		{
+			AttrNumber	attnum = get_attnum(relid, cmd->name);
+			const char *adbin = find_attr_adbin(desc, attnum);
+			char	   *defstr;
+			char	   *sql;
+
+			if (adbin == NULL)
+				elog(ERROR, "missing default expression for \"%s\"", cmd->name);
+			defstr = deparse_catalog_expr(stringToNode(adbin), NULL);
+			sql = psprintf("ALTER TABLE ONLY %s.%s ALTER COLUMN %s SET DEFAULT %s",
+						   quote_identifier(schema),
+						   quote_identifier(table),
+						   quote_identifier(cmd->name),
+						   defstr);
+			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+		}
+		else if (cmd->subtype == AT_SetNotNull)
+		{
+			char	   *sql = psprintf("ALTER TABLE ONLY %s.%s ALTER COLUMN %s SET NOT NULL",
+									   quote_identifier(schema),
+									   quote_identifier(table),
+									   quote_identifier(cmd->name));
+
+			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+		}
+		else if (cmd->subtype == AT_AddIdentity &&
+				 !str_list_member(pre->ident_colnames, cmd->name))
+		{
+			AttrNumber	attnum = get_attnum(relid, cmd->name);
+			Form_pg_attribute att = TupleDescAttr(desc, attnum - 1);
+			char	   *sql = psprintf("ALTER TABLE ONLY %s.%s ALTER COLUMN %s ADD GENERATED %s AS IDENTITY",
+									   quote_identifier(schema),
+									   quote_identifier(table),
+									   quote_identifier(cmd->name),
+									   att->attidentity == ATTRIBUTE_IDENTITY_ALWAYS ? "ALWAYS" : "BY DEFAULT");
+
+			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+		}
+		else if (cmd->subtype == AT_SetIdentity &&
+				 cmd->def != NULL && IsA(cmd->def, List) &&
+				 find_defelem((List *) cmd->def, "generated") != NULL)
+		{
+			AttrNumber	attnum = get_attnum(relid, cmd->name);
+			Form_pg_attribute att = TupleDescAttr(desc, attnum - 1);
+			char	   *sql = psprintf("ALTER TABLE ONLY %s.%s ALTER COLUMN %s SET GENERATED %s",
+									   quote_identifier(schema),
+									   quote_identifier(table),
+									   quote_identifier(cmd->name),
+									   att->attidentity == ATTRIBUTE_IDENTITY_ALWAYS ? "ALWAYS" : "BY DEFAULT");
+
+			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+		}
+	}
+
+	/* Phase 5: Emit newly added constraints & VALIDATE CONSTRAINT */
+	conRel = table_open(ConstraintRelationId, AccessShareLock);
+	ScanKeyInit(&key, Anum_pg_constraint_conrelid, BTEqualStrategyNumber,
+				F_OIDEQ, ObjectIdGetDatum(relid));
+	scan = systable_beginscan(conRel, ConstraintRelidTypidNameIndexId, true,
+							  NULL, 1, &key);
+	while (HeapTupleIsValid(tup = systable_getnext(scan)))
+	{
+		Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(tup);
+		const char *conname;
+		char	   *condef;
+		char	   *sql;
+
+		if (con->contype == CONSTRAINT_NOTNULL)
+			continue;
+
+		conname = NameStr(con->conname);
+		if (str_list_member(pre->connames, conname) &&
+			!str_list_member(dropped_cons, conname))
+			continue;
+
+		condef = deparse_constraintdef_safe(con->oid);
+		sql = psprintf("ALTER TABLE ONLY %s.%s ADD CONSTRAINT %s %s",
+					   quote_identifier(schema),
+					   quote_identifier(table),
+					   quote_identifier(conname),
+					   condef);
+		emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+	}
+	systable_endscan(scan);
+	table_close(conRel, AccessShareLock);
+
+	foreach(lc, alter->cmds)
+	{
+		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
+
+		if (cmd->subtype == AT_ValidateConstraint &&
+			str_list_member(pre->connames, cmd->name) &&
+			!str_list_member(dropped_cons, cmd->name))
+		{
+			char	   *sql = psprintf("ALTER TABLE ONLY %s.%s VALIDATE CONSTRAINT %s",
+									   quote_identifier(schema),
+									   quote_identifier(table),
+									   quote_identifier(cmd->name));
+
+			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+		}
+	}
+
+	/* Phase 6: REPLICA IDENTITY */
+	if (has_ri)
+	{
+		char	   *sql = build_replica_identity_sql(rel, schema, table);
+
+		emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+	}
+}
+
+static void
+ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
+					   bool readOnlyTree, ProcessUtilityContext context,
+					   ParamListInfo params, QueryEnvironment *queryEnv,
+					   DestReceiver *dest, QueryCompletion *qc)
+{
+	Node	   *stmt = pstmt->utilityStmt;
+	Oid			channel;
+	Oid			registry;
+	bool		is_sub_cmd;
+	bool		is_subscriber;
+	List	   *managed_relids;
+	ListCell   *lc;
+
+	if (!ddlsync_enabled || stmt == NULL || creating_extension ||
+		ddlsync_internal || MyLogicalRepWorker != NULL ||
+		context == PROCESS_UTILITY_SUBCOMMAND)
+	{
+		call_standard_utility(pstmt, queryString, readOnlyTree, context,
+							  params, queryEnv, dest, qc);
+		return;
+	}
+
+	/* Zero catalog lookups for non-DDL commands (DML, SET, BEGIN/COMMIT, VACUUM, etc.) */
+	is_sub_cmd = IsA(stmt, CreateSubscriptionStmt) || IsA(stmt, AlterSubscriptionStmt);
+	if (!is_sub_cmd && !IsA(stmt, TruncateStmt) &&
+		GetCommandLogLevel(stmt) != LOGSTMT_DDL)
+	{
+		call_standard_utility(pstmt, queryString, readOnlyTree, context,
+							  params, queryEnv, dest, qc);
+		return;
+	}
+
+	channel = ddlsync_channel_oid();
+	registry = ddlsync_registry_oid();
+	if (!OidIsValid(channel) || !OidIsValid(registry))
+	{
+		call_standard_utility(pstmt, queryString, readOnlyTree, context,
+							  params, queryEnv, dest, qc);
+		return;
+	}
+
+	if (is_sub_cmd)
+	{
+		if (readOnlyTree && IsA(stmt, CreateSubscriptionStmt))
+		{
+			pstmt = copyObject(pstmt);
+			stmt = pstmt->utilityStmt;
+			readOnlyTree = false;
+		}
+		check_subscription_pre(stmt, channel, registry);
+		call_standard_utility(pstmt, queryString, readOnlyTree, context,
+							  params, queryEnv, dest, qc);
+		sync_subscription_post(stmt, channel);
+		return;
+	}
+
+	if (IsA(stmt, TruncateStmt))
+	{
+		foreach(lc, castNode(TruncateStmt, stmt)->relations)
+		{
+			Oid			rid = RangeVarGetRelid(lfirst_node(RangeVar, lc), NoLock, true);
+
+			if (rid == channel || rid == registry)
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("cannot truncate pg_ddlsync internal tables")));
+		}
+		call_standard_utility(pstmt, queryString, readOnlyTree, context,
+							  params, queryEnv, dest, qc);
+		return;
+	}
+
+	/* Pre-check DDL statement by AST before calling standard_ProcessUtility */
+	managed_relids = read_managed_relids(registry);
+	is_subscriber = OidIsValid(find_incoming_ddlsync_sub(InvalidOid));
+
+	switch (nodeTag(stmt))
+	{
+		case T_AlterTableStmt:
+			{
+				AlterTableStmt *alter = castNode(AlterTableStmt, stmt);
+				Oid			objid = (alter->relation != NULL)
+					? RangeVarGetRelid(alter->relation, NoLock, true) : InvalidOid;
+				Oid			relid = (alter->objtype == OBJECT_INDEX && OidIsValid(objid))
+					? IndexGetRelation(objid, true) : objid;
+				AlterTablePreInfo *pre_info;
+				char	   *schema;
+				char	   *table;
+				List	   *pubnames;
+				Relation	rel;
+
+				if (!OidIsValid(relid) ||
+					(relid != channel && relid != registry &&
+					 !list_member_oid(managed_relids, relid)))
+					break;
+
+				if (check_managed_target_allowed(relid, channel, registry, is_subscriber))
+					break;
+
+				/* Pass through Set A operational commands with zero channel overhead */
+				if (!validate_alter_table_cmds_pre(alter, relid))
+					break;
+
+				LockRelationOid(channel, ShareUpdateExclusiveLock);
+
+				pre_info = capture_alter_pre_info(relid);
+				pubnames = puboids_to_names(relation_all_puboids(relid));
+
+				call_standard_utility(pstmt, queryString, readOnlyTree, context,
+									  params, queryEnv, dest, qc);
+				CommandCounterIncrement();
+
+				rel = table_open(relid, AccessShareLock);
+				schema = get_namespace_name(RelationGetNamespace(rel));
+				table = pstrdup(RelationGetRelationName(rel));
+				emit_alter_table_events(channel, alter, pre_info, rel,
+										schema, table, pubnames);
+				table_close(rel, AccessShareLock);
+				return;
+			}
+
+		case T_IndexStmt:
+			{
+				IndexStmt  *istmt = castNode(IndexStmt, stmt);
+				Oid			relid = (istmt->relation != NULL)
+					? RangeVarGetRelid(istmt->relation, NoLock, true) : InvalidOid;
+				Relation	rel;
+				List	   *before_idxs;
+				List	   *new_idxs;
+				List	   *pubnames;
+				char	   *schema;
+				char	   *table;
+
+				if (!OidIsValid(relid) ||
+					(relid != channel && relid != registry &&
+					 !list_member_oid(managed_relids, relid)))
+					break;
+
+				if (check_managed_target_allowed(relid, channel, registry, is_subscriber))
+					break;
+
+				if (istmt->concurrent)
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("CREATE INDEX CONCURRENTLY is not supported on pg_ddlsync tables")));
+
+				if (istmt->isconstraint || istmt->tableSpace != NULL)
+					ereport_unsupported_managed_ddl(relid);
+
+				LockRelationOid(channel, ShareUpdateExclusiveLock);
+				rel = table_open(relid, AccessShareLock);
+				before_idxs = RelationGetIndexList(rel);
+				schema = get_namespace_name(RelationGetNamespace(rel));
+				table = pstrdup(RelationGetRelationName(rel));
+				table_close(rel, AccessShareLock);
+				pubnames = puboids_to_names(relation_all_puboids(relid));
+
+				call_standard_utility(pstmt, queryString, readOnlyTree, context,
+									  params, queryEnv, dest, qc);
+				CommandCounterIncrement();
+
+				rel = table_open(relid, AccessShareLock);
+				new_idxs = list_difference_oid(RelationGetIndexList(rel), before_idxs);
+				table_close(rel, AccessShareLock);
+
+				if (new_idxs != NIL)
+					emit_event(channel, DDL_EXEC, schema, table, pubnames,
+							   deparse_indexdef_safe(linitial_oid(new_idxs)));
+				return;
+			}
+
+		case T_RenameStmt:
+			{
+				RenameStmt *r = castNode(RenameStmt, stmt);
+				Oid			relid = InvalidOid;
+				char	   *old_idxname = NULL;
+
+				if (r->renameType == OBJECT_SCHEMA)
+				{
+					Oid			nspoid = get_namespace_oid(r->subname, true);
+					Oid			hit;
+
+					if (strcmp(r->subname, DDLSYNC_SCHEMA) == 0)
+						ereport(ERROR,
+								(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+								 errmsg("cannot rename schema \"%s\"", DDLSYNC_SCHEMA)));
+					hit = find_managed_rel_in_schema(managed_relids, nspoid);
+					if (OidIsValid(hit) &&
+						!check_managed_target_allowed(hit, channel, registry, is_subscriber))
+						ereport_unsupported_managed_ddl(hit);
+					break;
+				}
+
+				if (r->renameType == OBJECT_PUBLICATION)
+				{
+					const char *pubname = strVal((Node *) r->object);
+
+					if (strcmp(pubname, DDLSYNC_PUBLICATION) == 0)
+						ereport(ERROR,
+								(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+								 errmsg("cannot rename publication \"%s\"", DDLSYNC_PUBLICATION)));
+					break;
+				}
+
+				if (r->relation != NULL)
+				{
+					if (r->renameType == OBJECT_INDEX)
+					{
+						Oid			idxoid = RangeVarGetRelid(r->relation, NoLock, true);
+
+						if (OidIsValid(idxoid))
+						{
+							relid = IndexGetRelation(idxoid, true);
+							old_idxname = get_rel_name(idxoid);
+						}
+					}
+					else
+						relid = RangeVarGetRelid(r->relation, NoLock, true);
+				}
+
+				if (!OidIsValid(relid) ||
+					(relid != channel && relid != registry &&
+					 !list_member_oid(managed_relids, relid)))
+					break;
+
+				if (check_managed_target_allowed(relid, channel, registry, is_subscriber))
+					break;
+				if (r->renameType != OBJECT_TABLE &&
+					!(r->renameType == OBJECT_COLUMN && r->relationType == OBJECT_TABLE) &&
+					r->renameType != OBJECT_TABCONSTRAINT &&
+					r->renameType != OBJECT_INDEX)
+					ereport_unsupported_managed_ddl(relid);
+
+				{
+					char	   *schema = get_namespace_name(get_rel_namespace(relid));
+					char	   *table = get_rel_name(relid);
+					List	   *pubnames = puboids_to_names(relation_all_puboids(relid));
+					char	   *sql;
+
+					LockRelationOid(channel, ShareUpdateExclusiveLock);
+					call_standard_utility(pstmt, queryString, readOnlyTree, context,
+										  params, queryEnv, dest, qc);
+					CommandCounterIncrement();
+
+					if (r->renameType == OBJECT_TABLE)
+						sql = psprintf("ALTER TABLE ONLY %s.%s RENAME TO %s",
+									   quote_identifier(schema),
+									   quote_identifier(table),
+									   quote_identifier(r->newname));
+					else if (r->renameType == OBJECT_COLUMN)
+						sql = psprintf("ALTER TABLE ONLY %s.%s RENAME COLUMN %s TO %s",
+									   quote_identifier(schema),
+									   quote_identifier(table),
+									   quote_identifier(r->subname),
+									   quote_identifier(r->newname));
+					else if (r->renameType == OBJECT_TABCONSTRAINT)
+						sql = psprintf("ALTER TABLE ONLY %s.%s RENAME CONSTRAINT %s TO %s",
+									   quote_identifier(schema),
+									   quote_identifier(table),
+									   quote_identifier(r->subname),
+									   quote_identifier(r->newname));
+					else
+						sql = psprintf("ALTER INDEX %s.%s RENAME TO %s",
+									   quote_identifier(schema),
+									   quote_identifier(old_idxname),
+									   quote_identifier(r->newname));
+
+					emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+					return;
+				}
+			}
+
+		case T_DropStmt:
+			{
+				DropStmt   *drop = castNode(DropStmt, stmt);
+
+				if (drop->removeType == OBJECT_SCHEMA)
+				{
+					bool		sub_override = false;
+
+					foreach(lc, drop->objects)
+					{
+						Relation	drel = NULL;
+						ObjectAddress addr = get_object_address(OBJECT_SCHEMA,
+																lfirst(lc), &drel,
+																AccessShareLock, true);
+						Oid			hit;
+
+						if (addr.objectId == ddlsync_ext_nspoid())
+							ereport(ERROR,
+									(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+									 errmsg("cannot drop schema \"%s\" while pg_ddlsync is installed",
+											DDLSYNC_SCHEMA)));
+						hit = find_managed_rel_in_schema(managed_relids, addr.objectId);
+						if (OidIsValid(hit))
+						{
+							if (check_managed_target_allowed(hit, channel, registry, is_subscriber))
+								sub_override = true;
+							else
+								ereport_unsupported_managed_ddl(hit);
+						}
+					}
+
+					if (sub_override)
+					{
+						call_standard_utility(pstmt, queryString, readOnlyTree, context,
+											  params, queryEnv, dest, qc);
+						CommandCounterIncrement();
+						prune_dropped_managed_relids(managed_relids);
+						return;
+					}
+					break;
+				}
+
+				if (drop->removeType == OBJECT_PUBLICATION)
+				{
+					foreach(lc, drop->objects)
+					{
+						Relation	drel = NULL;
+						ObjectAddress addr = get_object_address(OBJECT_PUBLICATION,
+																lfirst(lc), &drel,
+																AccessShareLock, true);
+
+						if (OidIsValid(addr.objectId) &&
+							addr.objectId == get_publication_oid(DDLSYNC_PUBLICATION, true))
+							ereport(ERROR,
+									(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+									 errmsg("cannot drop publication \"%s\" while pg_ddlsync is installed",
+											DDLSYNC_PUBLICATION)));
+					}
+					break;
+				}
+
+				if (drop->removeType == OBJECT_TABLE ||
+					drop->removeType == OBJECT_INDEX)
+				{
+					Oid			hit_relid = InvalidOid;
+					char	   *old_idxname = NULL;
+					bool		sub_override = false;
+
+					foreach(lc, drop->objects)
+					{
+						RangeVar   *rv = makeRangeVarFromNameList(lfirst(lc));
+						Oid			objid = RangeVarGetRelid(rv, NoLock, true);
+						Oid			rid = (drop->removeType == OBJECT_INDEX && OidIsValid(objid))
+							? IndexGetRelation(objid, true) : objid;
+
+						if (!OidIsValid(rid))
+							continue;
+
+						if (rid == channel || rid == registry)
+							ereport(ERROR,
+									(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+									 errmsg("cannot alter or drop pg_ddlsync internal tables")));
+
+						if (list_member_oid(managed_relids, rid))
+						{
+							if (check_managed_target_allowed(rid, channel, registry, is_subscriber))
+							{
+								sub_override = true;
+								continue;
+							}
+							if (drop->concurrent)
+								ereport(ERROR,
+										(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+										 errmsg("DROP INDEX CONCURRENTLY is not supported on pg_ddlsync tables")));
+							if (drop->behavior != DROP_RESTRICT ||
+								list_length(drop->objects) != 1)
+								ereport_unsupported_managed_ddl(rid);
+							hit_relid = rid;
+							if (drop->removeType == OBJECT_INDEX)
+								old_idxname = get_rel_name(objid);
+						}
+					}
+
+					if (sub_override)
+					{
+						call_standard_utility(pstmt, queryString, readOnlyTree, context,
+											  params, queryEnv, dest, qc);
+						if (drop->removeType == OBJECT_TABLE)
+						{
+							CommandCounterIncrement();
+							prune_dropped_managed_relids(managed_relids);
+						}
+						return;
+					}
+
+					if (!OidIsValid(hit_relid))
+						break;
+
+					{
+						char	   *schema = get_namespace_name(get_rel_namespace(hit_relid));
+						char	   *table = get_rel_name(hit_relid);
+						List	   *pubnames = puboids_to_names(relation_all_puboids(hit_relid));
+						char	   *sql;
+
+						LockRelationOid(channel, ShareUpdateExclusiveLock);
+						call_standard_utility(pstmt, queryString, readOnlyTree, context,
+											  params, queryEnv, dest, qc);
+						CommandCounterIncrement();
+
+						if (drop->removeType == OBJECT_TABLE)
+						{
+							registry_remove_relid(hit_relid);
+							sql = psprintf("DROP TABLE %s.%s RESTRICT",
+										   quote_identifier(schema),
+										   quote_identifier(table));
+							emit_event(channel, DDL_DROP_TABLE, schema, table, pubnames, sql);
+						}
+						else
+						{
+							sql = psprintf("DROP INDEX %s.%s RESTRICT",
+										   quote_identifier(schema),
+										   quote_identifier(old_idxname));
+							emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+						}
+						return;
+					}
+				}
+				break;
+			}
+
+		case T_CommentStmt:
+			{
+				CommentStmt *cstmt = castNode(CommentStmt, stmt);
+
+				if (cstmt->objtype == OBJECT_TABLE ||
+					cstmt->objtype == OBJECT_COLUMN ||
+					cstmt->objtype == OBJECT_INDEX ||
+					cstmt->objtype == OBJECT_TABCONSTRAINT)
+				{
+					Relation	crel = NULL;
+					ObjectAddress addr;
+					Oid			relid = InvalidOid;
+					char	   *sub_name = NULL;
+					char	   *schema;
+					char	   *table;
+					char	   *target_sql;
+					List	   *pubnames;
+
+					addr = get_object_address(cstmt->objtype, cstmt->object,
+											  &crel, AccessShareLock, true);
+					if (crel != NULL)
+					{
+						if (cstmt->objtype == OBJECT_INDEX)
+						{
+							relid = IndexGetRelation(RelationGetRelid(crel), true);
+							sub_name = pstrdup(RelationGetRelationName(crel));
+						}
+						else
+						{
+							relid = RelationGetRelid(crel);
+							if (cstmt->objtype == OBJECT_COLUMN && addr.objectSubId > 0)
+							{
+								Form_pg_attribute att = TupleDescAttr(RelationGetDescr(crel),
+																	  addr.objectSubId - 1);
+
+								sub_name = pstrdup(NameStr(att->attname));
+							}
+							else if (cstmt->objtype == OBJECT_TABCONSTRAINT &&
+									 OidIsValid(addr.objectId))
+							{
+								HeapTuple	ctup = SearchSysCache1(CONSTROID,
+																   ObjectIdGetDatum(addr.objectId));
+
+								if (HeapTupleIsValid(ctup))
+								{
+									sub_name = pstrdup(NameStr(((Form_pg_constraint) GETSTRUCT(ctup))->conname));
+									ReleaseSysCache(ctup);
+								}
+							}
+						}
+						relation_close(crel, AccessShareLock);
+					}
+
+					if (!OidIsValid(relid) ||
+						(relid != channel && relid != registry &&
+						 !list_member_oid(managed_relids, relid)))
+						break;
+
+					if (check_managed_target_allowed(relid, channel, registry, is_subscriber))
+						break;
+					schema = get_namespace_name(get_rel_namespace(relid));
+					table = get_rel_name(relid);
+					pubnames = puboids_to_names(relation_all_puboids(relid));
+
+					LockRelationOid(channel, ShareUpdateExclusiveLock);
+					call_standard_utility(pstmt, queryString, readOnlyTree, context,
+										  params, queryEnv, dest, qc);
+					CommandCounterIncrement();
+
+					if (cstmt->objtype == OBJECT_TABLE)
+						target_sql = psprintf("TABLE %s.%s",
+											  quote_identifier(schema),
+											  quote_identifier(table));
+					else if (cstmt->objtype == OBJECT_COLUMN)
+						target_sql = psprintf("COLUMN %s.%s.%s",
+											  quote_identifier(schema),
+											  quote_identifier(table),
+											  quote_identifier(sub_name));
+					else if (cstmt->objtype == OBJECT_INDEX)
+						target_sql = psprintf("INDEX %s.%s",
+											  quote_identifier(schema),
+											  quote_identifier(sub_name));
+					else
+						target_sql = psprintf("CONSTRAINT %s ON %s.%s",
+											  quote_identifier(sub_name),
+											  quote_identifier(schema),
+											  quote_identifier(table));
+
+					emit_event(channel, DDL_EXEC, schema, table, pubnames,
+							   format_comment_sql_Target(target_sql, cstmt->comment));
+					return;
+				}
+				break;
+			}
+
+		case T_AlterObjectSchemaStmt:
+			{
+				AlterObjectSchemaStmt *aos = castNode(AlterObjectSchemaStmt, stmt);
+
+				if ((aos->objectType == OBJECT_TABLE || aos->objectType == OBJECT_INDEX) &&
+					aos->relation != NULL)
+				{
+					Oid			objid = RangeVarGetRelid(aos->relation, NoLock, true);
+					Oid			rid = (aos->objectType == OBJECT_INDEX && OidIsValid(objid))
+						? IndexGetRelation(objid, true) : objid;
+
+					if (rid == channel || rid == registry || list_member_oid(managed_relids, rid))
+					{
+						if (!check_managed_target_allowed(rid, channel, registry, is_subscriber))
+							ereport_unsupported_managed_ddl(rid);
+					}
+				}
+				break;
+			}
+
+		case T_CreateTrigStmt:
+			{
+				Oid			rid = RangeVarGetRelid(castNode(CreateTrigStmt, stmt)->relation,
+												   NoLock, true);
+
+				if (rid == channel || rid == registry ||
+					(is_subscriber && list_member_oid(managed_relids, rid)))
+					(void) check_managed_target_allowed(rid, channel, registry, is_subscriber);
+				break;
+			}
+
+		case T_RuleStmt:
+			{
+				Oid			rid = RangeVarGetRelid(castNode(RuleStmt, stmt)->relation,
+												   NoLock, true);
+
+				if (rid == channel || rid == registry ||
+					(is_subscriber && list_member_oid(managed_relids, rid)))
+					(void) check_managed_target_allowed(rid, channel, registry, is_subscriber);
+				break;
+			}
+
+		case T_CreatePolicyStmt:
+			{
+				Oid			rid = RangeVarGetRelid(castNode(CreatePolicyStmt, stmt)->table,
+												   NoLock, true);
+
+				if (rid == channel || rid == registry ||
+					(is_subscriber && list_member_oid(managed_relids, rid)))
+					(void) check_managed_target_allowed(rid, channel, registry, is_subscriber);
+				break;
+			}
+
+		case T_DropOwnedStmt:
+			{
+				DropOwnedStmt *dos = castNode(DropOwnedStmt, stmt);
+				bool		sub_override = false;
+				ListCell   *rlc;
+
+				foreach(rlc, dos->roles)
+				{
+					Oid			roleid = get_rolespec_oid(lfirst_node(RoleSpec, rlc), true);
+
+					if (!OidIsValid(roleid))
+						continue;
+
+					foreach(lc, managed_relids)
+					{
+						Oid			mrelid = lfirst_oid(lc);
+						HeapTuple	rtup = SearchSysCache1(RELOID, ObjectIdGetDatum(mrelid));
+
+						if (HeapTupleIsValid(rtup))
+						{
+							Oid			owner = ((Form_pg_class) GETSTRUCT(rtup))->relowner;
+
+							ReleaseSysCache(rtup);
+							if (owner == roleid)
+							{
+								if (check_managed_target_allowed(mrelid, channel,
+																 registry, is_subscriber))
+									sub_override = true;
+								else
+									ereport_unsupported_managed_ddl(mrelid);
+							}
+						}
+					}
+				}
+
+				if (sub_override)
+				{
+					call_standard_utility(pstmt, queryString, readOnlyTree, context,
+										  params, queryEnv, dest, qc);
+					CommandCounterIncrement();
+					prune_dropped_managed_relids(managed_relids);
+					return;
+				}
+				break;
+			}
+
+		case T_CreatePublicationStmt:
+			{
+				CreatePublicationStmt *cp = castNode(CreatePublicationStmt, stmt);
+
+				if (cp->for_all_tables)
+				{
+					if (readOnlyTree)
+					{
+						pstmt = copyObject(pstmt);
+						stmt = pstmt->utilityStmt;
+						cp = castNode(CreatePublicationStmt, stmt);
+						readOnlyTree = false;
+					}
+					append_except_table_if_missing(&cp->pubobjects, channel,
+												   DDLSYNC_CHANNEL);
+					append_except_table_if_missing(&cp->pubobjects, registry,
+												   DDLSYNC_REGISTRY);
+				}
+
+				call_standard_utility(pstmt, queryString, readOnlyTree, context,
+									  params, queryEnv, dest, qc);
+				CommandCounterIncrement();
+				check_core_objects(channel, registry);
+				return;
+			}
+
+		case T_AlterPublicationStmt:
+			{
+				AlterPublicationStmt *ap = castNode(AlterPublicationStmt, stmt);
+
+				if (strcmp(ap->pubname, DDLSYNC_PUBLICATION) == 0)
+					ereport(ERROR,
+							(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+							 errmsg("invalid pg_ddlsync channel publication")));
+
+				if (ap->for_all_tables)
+				{
+					if (readOnlyTree)
+					{
+						pstmt = copyObject(pstmt);
+						stmt = pstmt->utilityStmt;
+						ap = castNode(AlterPublicationStmt, stmt);
+						readOnlyTree = false;
+					}
+					append_except_table_if_missing(&ap->pubobjects, channel,
+												   DDLSYNC_CHANNEL);
+					append_except_table_if_missing(&ap->pubobjects, registry,
+												   DDLSYNC_REGISTRY);
+				}
+
+				call_standard_utility(pstmt, queryString, readOnlyTree, context,
+									  params, queryEnv, dest, qc);
+				CommandCounterIncrement();
+				check_core_objects(channel, registry);
+				return;
+			}
+
+		default:
+			break;
+	}
+
+	call_standard_utility(pstmt, queryString, readOnlyTree, context,
+						  params, queryEnv, dest, qc);
+}
+
+void
+_PG_init(void)
+{
+	if (!process_shared_preload_libraries_in_progress)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("pg_ddlsync must be loaded via shared_preload_libraries")));
+
+	DefineCustomBoolVariable("pg_ddlsync.enabled",
+							 "Enable pg_ddlsync DDL tracking and subscriber replay.",
+							 NULL, &ddlsync_enabled, true, PGC_SUSET, 0,
+							 NULL, NULL, NULL);
+
+	DefineCustomBoolVariable("pg_ddlsync.require_ready_slot",
+							 "Require ready streaming logical replication slots when calling ddlsync.register_table().",
+							 NULL, &ddlsync_require_ready_slot, true, PGC_SUSET, 0,
+							 NULL, NULL, NULL);
+
+	DefineCustomBoolVariable("pg_ddlsync.allow_subscriber_ddl",
+							 "Allow forced local DDL modifications on replicated pg_ddlsync tables on a subscriber.",
+							 NULL, &ddlsync_allow_subscriber_ddl, false, PGC_SUSET, 0,
+							 NULL, NULL, NULL);
+
+	MarkGUCPrefixReserved("pg_ddlsync");
+	prev_ProcessUtility_hook = ProcessUtility_hook;
+	ProcessUtility_hook = ddlsync_ProcessUtility;
+}

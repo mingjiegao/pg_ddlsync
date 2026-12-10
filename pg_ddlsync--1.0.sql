@@ -1,0 +1,70 @@
+/* contrib/pg_ddlsync/pg_ddlsync--1.0.sql */
+
+-- complain if script is sourced in psql, rather than via CREATE EXTENSION
+\echo Use "CREATE EXTENSION pg_ddlsync" to load this file. \quit
+
+CREATE FUNCTION ddlsync.ddlsync_tableam_handler(internal)
+RETURNS table_am_handler
+AS 'MODULE_PATHNAME', 'ddlsync_tableam_handler'
+LANGUAGE C STRICT;
+
+CREATE ACCESS METHOD ddlsync_am TYPE TABLE HANDLER ddlsync.ddlsync_tableam_handler;
+
+-- Transport channel table (uses ddlsync_am symmetrically on all nodes)
+CREATE TABLE ddlsync.ddl_channel (
+    protocol_version smallint    NOT NULL,
+    origin_node      text        NOT NULL,
+    event_id         uuid        NOT NULL,
+    op_type          text        NOT NULL,
+    schema_name      text        NOT NULL,
+    table_name       text        NOT NULL,
+    pub_names        text[]      NOT NULL,
+    ddl_sql          text        NOT NULL,
+    stored_at        timestamptz NOT NULL
+) USING ddlsync_am;
+
+-- Metadata registry of explicitly managed tables on this node
+CREATE TABLE ddlsync.managed_tables (
+    relid         oid         PRIMARY KEY,
+    registered_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- Persistent per-database random node identity (immune to initdb templates / basebackups)
+DO $$
+DECLARE
+    nid text := pg_catalog.gen_random_uuid()::text;
+BEGIN
+    EXECUTE pg_catalog.format(
+        'CREATE FUNCTION ddlsync.local_node_id() RETURNS text LANGUAGE sql IMMUTABLE STRICT AS %L',
+        'SELECT ' || pg_catalog.quote_literal(nid) || '::text'
+    );
+END;
+$$;
+
+-- Dedicated insert-only publication for the DDL channel (idempotent if
+-- re-installed after DROP EXTENSION, since PostgreSQL publications cannot
+-- belong to extensions).
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_publication WHERE pubname = 'p_ddl') THEN
+        CREATE PUBLICATION p_ddl FOR TABLE ddlsync.ddl_channel WITH (publish = 'insert');
+    ELSE
+        ALTER PUBLICATION p_ddl SET TABLE ddlsync.ddl_channel;
+        ALTER PUBLICATION p_ddl SET (publish = 'insert');
+    END IF;
+END;
+$$;
+
+-- Track incremental DDL changes on an already-published, ready table.
+CREATE FUNCTION ddlsync.register_table(
+    target_table regclass
+) RETURNS void
+AS 'MODULE_PATHNAME', 'ddlsync_register_table'
+LANGUAGE C STRICT;
+
+-- Stop tracking DDL changes on a managed table (leaves publications & data untouched).
+CREATE FUNCTION ddlsync.unregister_table(
+    target_table regclass
+) RETURNS void
+AS 'MODULE_PATHNAME', 'ddlsync_unregister_table'
+LANGUAGE C STRICT;

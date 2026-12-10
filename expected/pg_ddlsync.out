@@ -1,0 +1,261 @@
+-- Preloading must not affect databases without the extension.
+CREATE SCHEMA ddlsync;
+CREATE TABLE ddlsync.ddl_channel (id int);
+CREATE PUBLICATION unrelated FOR TABLE ddlsync.ddl_channel;
+DROP PUBLICATION unrelated;
+DROP TABLE ddlsync.ddl_channel;
+DROP SCHEMA ddlsync;
+CREATE EXTENSION pg_ddlsync;
+-- Verify channel TableAM, heap TOAST, metadata registry, and auto-created p_ddl
+SELECT am.amname AS channel_am, tam.amname AS toast_am
+FROM pg_class c
+JOIN pg_am am ON am.oid = c.relam
+JOIN pg_class tc ON tc.oid = c.reltoastrelid
+JOIN pg_am tam ON tam.oid = tc.relam
+WHERE c.oid = 'ddlsync.ddl_channel'::regclass;
+ channel_am | toast_am 
+------------+----------
+ ddlsync_am | heap
+(1 row)
+
+SELECT pubname, schemaname, tablename
+FROM pg_publication_tables
+WHERE pubname = 'p_ddl';
+ pubname | schemaname |  tablename  
+---------+------------+-------------
+ p_ddl   | ddlsync    | ddl_channel
+(1 row)
+
+CREATE SCHEMA app;
+CREATE SCHEMA other;
+CREATE PUBLICATION p_biz;
+-- Unregistered tables in the same schema are 100% unrestricted
+CREATE TABLE app.unregistered_ctas AS SELECT 1 AS id, 'free' AS tag;
+CREATE INDEX idx_unreg ON app.unregistered_ctas (tag);
+ALTER TABLE app.unregistered_ctas SET SCHEMA other;
+DROP TABLE other.unregistered_ctas;
+-- Validation guards on ddlsync.register_table:
+CREATE TYPE app.order_status AS ENUM ('new', 'paid', 'closed');
+CREATE TABLE app.orders (
+    id         serial PRIMARY KEY,
+    code       text UNIQUE NOT NULL,
+    balance    int DEFAULT -5,
+    note       text DEFAULT 'a\n',
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+-- 1. Reject unpublished table
+SELECT ddlsync.register_table('app.orders');
+ERROR:  table "app.orders" is not published in any publication
+HINT:  Add the table to a publication and ensure subscribers are ready before calling ddlsync.register_table().
+-- 2. FOR ALL TABLES (both CREATE and ALTER SET ALL TABLES) automatically
+--    excludes internal ddlsync tables, while explicit publication is rejected
+CREATE PUBLICATION p_all_auto FOR ALL TABLES;
+SELECT count(*) AS internal_in_pub
+FROM pg_publication_tables
+WHERE pubname = 'p_all_auto' AND schemaname = 'ddlsync';
+ internal_in_pub 
+-----------------
+               0
+(1 row)
+
+DROP PUBLICATION p_all_auto;
+CREATE PUBLICATION p_set_all;
+ALTER PUBLICATION p_set_all SET ALL TABLES;
+SELECT count(*) AS internal_in_set_all
+FROM pg_publication_tables
+WHERE pubname = 'p_set_all' AND schemaname = 'ddlsync';
+ internal_in_set_all 
+---------------------
+                   0
+(1 row)
+
+DROP PUBLICATION p_set_all;
+CREATE PUBLICATION invalid_explicit FOR TABLE ddlsync.managed_tables;
+ERROR:  ddlsync.managed_tables must not be published
+-- 3. Transactional registration rolls back cleanly on ROLLBACK
+INSERT INTO app.orders (code) VALUES ('existing_row');
+ALTER PUBLICATION p_biz ADD TABLE app.orders;
+BEGIN;
+SELECT ddlsync.register_table('app.orders');
+ register_table 
+----------------
+ 
+(1 row)
+
+SELECT count(*) AS managed_in_tx FROM ddlsync.managed_tables;
+ managed_in_tx 
+---------------
+             1
+(1 row)
+
+ROLLBACK;
+SELECT count(*) AS managed_after_rollback FROM ddlsync.managed_tables;
+ managed_after_rollback 
+------------------------
+                      0
+(1 row)
+
+-- Pre-populated published table registers cleanly (including inside DO blocks)
+DO $$
+BEGIN
+    PERFORM ddlsync.register_table('app.orders');
+END
+$$;
+SELECT relid::regclass FROM ddlsync.managed_tables;
+   relid    
+------------
+ app.orders
+(1 row)
+
+-- Reject duplicate registration
+SELECT ddlsync.register_table('app.orders');
+ERROR:  table "app.orders" is already registered in pg_ddlsync
+-- Supported tracked DDLs on registered table (including custom ENUM & DO blocks)
+ALTER TABLE app.orders
+    ADD COLUMN amount int DEFAULT 10,
+    ADD COLUMN qty int NOT NULL DEFAULT 1,
+    ADD COLUMN status app.order_status NOT NULL DEFAULT 'new',
+    ADD COLUMN line_total int GENERATED ALWAYS AS (amount * qty) STORED,
+    ADD CONSTRAINT chk_qty_pos CHECK (qty > 0);
+ALTER TABLE app.orders
+    ALTER COLUMN balance TYPE bigint,
+    ALTER COLUMN balance SET DEFAULT 20,
+    ALTER COLUMN note SET NOT NULL;
+ALTER TABLE app.orders ALTER COLUMN note DROP NOT NULL;
+ALTER TABLE app.orders ALTER COLUMN balance DROP DEFAULT;
+ALTER TABLE app.orders ALTER COLUMN line_total SET EXPRESSION AS (amount * qty * 2);
+ALTER TABLE app.orders ALTER COLUMN line_total DROP EXPRESSION;
+ALTER TABLE app.orders RENAME CONSTRAINT chk_qty_pos TO chk_qty_valid;
+ALTER TABLE app.orders DROP CONSTRAINT chk_qty_valid;
+ALTER TABLE app.orders DROP COLUMN line_total;
+CREATE INDEX idx_orders_code_lower ON app.orders (lower(code)) WHERE qty > 0;
+ALTER INDEX app.idx_orders_code_lower RENAME TO idx_orders_code_norm;
+COMMENT ON TABLE app.orders IS 'Order table';
+COMMENT ON COLUMN app.orders.code IS 'Unique order code';
+COMMENT ON INDEX app.idx_orders_code_norm IS 'Normalized code index';
+DROP INDEX app.idx_orders_code_norm;
+ALTER TABLE app.orders REPLICA IDENTITY FULL;
+ALTER TABLE app.orders REPLICA IDENTITY DEFAULT;
+DO $$
+BEGIN
+    ALTER TABLE app.orders RENAME COLUMN amount TO total;
+END
+$$;
+ALTER TABLE app.orders RENAME TO sales;
+-- Set A operational DDLs (autovacuum/fillfactor, statistics, storage, RLS)
+-- pass through locally on publisher without error or channel noise;
+-- mixed A + B in one ALTER TABLE emits only Set B!
+ALTER TABLE app.sales
+    SET (fillfactor = 85, autovacuum_vacuum_scale_factor = 0.05),
+    ALTER COLUMN code SET STATISTICS 200,
+    ALTER COLUMN note SET STORAGE EXTERNAL,
+    ENABLE ROW LEVEL SECURITY;
+ALTER TABLE app.sales RESET (fillfactor);
+-- Set C blacklist DDLs on registered table & internal schema/p_ddl guards
+ALTER TABLE app.sales SET SCHEMA other;
+ERROR:  unsupported DDL modification on pg_ddlsync registered table "app.sales"
+ALTER TABLE app.sales SET UNLOGGED;
+ERROR:  unsupported DDL modification on pg_ddlsync registered table "app.sales"
+ALTER TABLE app.sales ALTER COLUMN total TYPE int USING total::int;
+ERROR:  ALTER COLUMN ... TYPE ... USING is not supported on pg_ddlsync registered tables
+ALTER TABLE app.sales ADD COLUMN bad_fk int REFERENCES app.sales(id);
+ERROR:  unsupported DDL modification on pg_ddlsync registered table "app.sales"
+DROP SCHEMA app CASCADE;
+ERROR:  unsupported DDL modification on pg_ddlsync registered table "app.sales"
+ALTER SCHEMA ddlsync RENAME TO ddlsync_moved;
+ERROR:  cannot rename schema "ddlsync"
+DROP SCHEMA ddlsync;
+ERROR:  cannot drop schema "ddlsync" while pg_ddlsync is installed
+ALTER PUBLICATION p_ddl RENAME TO p_ddl_moved;
+ERROR:  cannot rename publication "p_ddl"
+DROP PUBLICATION p_ddl;
+ERROR:  cannot drop publication "p_ddl" while pg_ddlsync is installed
+-- Business publications remain freely manageable by the user
+ALTER PUBLICATION p_biz RENAME TO p_biz_renamed;
+ALTER PUBLICATION p_biz_renamed RENAME TO p_biz;
+CREATE TABLE app.extra (id int PRIMARY KEY);
+ALTER PUBLICATION p_biz ADD TABLE app.extra;
+SELECT ddlsync.register_table('app.extra');
+ register_table 
+----------------
+ 
+(1 row)
+
+DROP TABLE app.sales, app.extra;
+ERROR:  unsupported DDL modification on pg_ddlsync registered table "app.sales"
+-- Verify unregister_table stops DDL tracking while leaving publication intact
+SELECT ddlsync.unregister_table('app.extra');
+ unregister_table 
+------------------
+ 
+(1 row)
+
+SELECT relid::regclass FROM ddlsync.managed_tables;
+   relid   
+-----------
+ app.sales
+(1 row)
+
+-- Once unregistered, arbitrary DDL is allowed on app.extra
+ALTER TABLE app.extra SET SCHEMA other;
+DROP TABLE other.extra;
+-- Supported single-table DROP TABLE RESTRICT on registered app.sales
+DROP TABLE app.sales;
+SELECT count(*) AS remaining_managed FROM ddlsync.managed_tables;
+ remaining_managed 
+-------------------
+                 0
+(1 row)
+
+SELECT protocol_version, op_type, schema_name, table_name, pub_names, ddl_sql
+FROM ddlsync.ddl_channel
+ORDER BY ctid;
+ protocol_version |     op_type      | schema_name | table_name | pub_names |                                                                                                                                                                                                                                                 ddl_sql                                                                                                                                                                                                                                                 
+------------------+------------------+-------------+------------+-----------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                1 | register_table   | app         | orders     | {p_biz}   | EMPTY=0;SIGLEN=103;id:integer:1:-;code:text:1:-;balance:integer:0:-;note:text:0:-;created_at:timestamp with time zone:1:-;CREATE SCHEMA IF NOT EXISTS app; CREATE TABLE app.orders (id serial, code text NOT NULL, balance integer DEFAULT '-5'::integer, note text DEFAULT 'a\n'::text, created_at timestamp with time zone DEFAULT now() NOT NULL); ALTER TABLE ONLY app.orders ADD CONSTRAINT orders_code_key UNIQUE (code); ALTER TABLE ONLY app.orders ADD CONSTRAINT orders_pkey PRIMARY KEY (id)
+                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders ADD COLUMN amount integer DEFAULT 10
+                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders ADD COLUMN qty integer DEFAULT 1 NOT NULL
+                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders ADD COLUMN status app.order_status DEFAULT 'new'::app.order_status NOT NULL
+                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders ADD COLUMN line_total integer GENERATED ALWAYS AS ((amount * qty)) STORED
+                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders ADD CONSTRAINT chk_qty_pos CHECK ((qty > 0))
+                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders ALTER COLUMN balance TYPE bigint
+                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders ALTER COLUMN balance SET DEFAULT 20
+                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders ALTER COLUMN note SET NOT NULL
+                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders ALTER COLUMN note DROP NOT NULL
+                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders ALTER COLUMN balance DROP DEFAULT
+                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders ALTER COLUMN line_total SET EXPRESSION AS (((amount * qty) * 2))
+                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders ALTER COLUMN line_total DROP EXPRESSION
+                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders RENAME CONSTRAINT chk_qty_pos TO chk_qty_valid
+                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders DROP CONSTRAINT chk_qty_valid RESTRICT
+                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders DROP COLUMN line_total RESTRICT
+                1 | ddl              | app         | orders     | {p_biz}   | CREATE INDEX idx_orders_code_lower ON app.orders USING btree (lower(code)) WHERE (qty > 0)
+                1 | ddl              | app         | orders     | {p_biz}   | ALTER INDEX app.idx_orders_code_lower RENAME TO idx_orders_code_norm
+                1 | ddl              | app         | orders     | {p_biz}   | COMMENT ON TABLE app.orders IS 'Order table'
+                1 | ddl              | app         | orders     | {p_biz}   | COMMENT ON COLUMN app.orders.code IS 'Unique order code'
+                1 | ddl              | app         | orders     | {p_biz}   | COMMENT ON INDEX app.idx_orders_code_norm IS 'Normalized code index'
+                1 | ddl              | app         | orders     | {p_biz}   | DROP INDEX app.idx_orders_code_norm RESTRICT
+                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders REPLICA IDENTITY FULL
+                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders REPLICA IDENTITY DEFAULT
+                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders RENAME COLUMN amount TO total
+                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders RENAME TO sales
+                1 | register_table   | app         | extra      | {p_biz}   | EMPTY=1;SIGLEN=15;id:integer:1:-;CREATE SCHEMA IF NOT EXISTS app; CREATE TABLE app.extra (id integer NOT NULL); ALTER TABLE ONLY app.extra ADD CONSTRAINT extra_pkey PRIMARY KEY (id)
+                1 | unregister_table | app         | extra      | {p_biz}   | 
+                1 | drop_table       | app         | sales      | {p_biz}   | DROP TABLE app.sales RESTRICT
+(29 rows)
+
+DELETE FROM ddlsync.ddl_channel;
+SELECT count(*) FROM ddlsync.ddl_channel;
+ count 
+-------
+     0
+(1 row)
+
+DROP PUBLICATION p_biz;
+DROP SCHEMA app, other CASCADE;
+NOTICE:  drop cascades to type app.order_status
+DROP EXTENSION pg_ddlsync;
+-- Verify clean re-installation when p_ddl and schema ddlsync already exist
+CREATE EXTENSION pg_ddlsync;
+DROP EXTENSION pg_ddlsync;
+DROP PUBLICATION p_ddl;
+DROP SCHEMA ddlsync;

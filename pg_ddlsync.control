@@ -1,0 +1,6 @@
+# pg_ddlsync extension
+comment = 'automatic DDL synchronization over native logical replication'
+default_version = '1.0'
+module_pathname = '$libdir/pg_ddlsync'
+relocatable = false
+schema = ddlsync

@@ -1,0 +1,225 @@
+# pg_ddlsync
+
+Lightweight, zero-core-patch, trigger-free incremental DDL replication for PostgreSQL 19 logical replication.
+
+`pg_ddlsync` tracks schema changes on explicitly registered tables and replays them in exact WAL LSN order across single-subscriber (`A -> B`), selective fan-out (`A -> B1, B2`), and multi-hop cascading (`A -> B -> C`) topologies.
+
+## Why pg_ddlsync?
+
+- **Zero Core Patch & Trigger-Free**: Pure C extension (`ProcessUtility_hook` + custom `ddlsync_am` Table Access Method) over native `pgoutput` logical replication. No core patches, event triggers, or background daemons.
+- **Exact Transactional Ordering**: Interleaved `DML -> DDL -> DML` inside a single `BEGIN ... COMMIT` block is decoded and replayed in strict LSN order. `ROLLBACK` and `SAVEPOINT` aborts discard DDL events automatically with zero subscriber traffic.
+- **Zero-Touch Subscribers**: Install the extension and create one subscription once. Calling `ddlsync.register_table()` on an empty published table automatically creates missing schemas, tables, sequences, constraints, indexes, and comments on subscribers and marks `pg_subscription_rel` `READY` without `REFRESH PUBLICATION` (pre-existing synced tables are also supported).
+- **Zero-Config Cascading & Fan-Out**: Routes DDL events by publication membership (`FOR ALL TABLES`, `FOR TABLES IN SCHEMA`, `FOR TABLE`) and forwards them hop-by-hop on transit nodes automatically.
+- **Non-Intrusive Blacklist Model**: Unregistered tables run with zero overhead. Routine DBA operations on registered tables (`autovacuum`, `fillfactor`, `SET STATISTICS`, `OWNER TO`, publisher triggers/RLS) pass through locally without blocking.
+- **Built-in Guardrails**: Blocks accidental local schema edits on subscribers, detects replication loops, and supports >8 KB DDL payloads via `heap` TOAST.
+
+---
+
+## Quick Start
+
+### 1. One-Time Setup on Publisher and Subscriber
+
+```sql
+-- On Publisher:
+CREATE EXTENSION pg_ddlsync;
+CREATE PUBLICATION p_biz FOR ALL TABLES;
+
+-- On Subscriber:
+CREATE EXTENSION pg_ddlsync;
+CREATE SUBSCRIPTION sub_demo
+    CONNECTION 'host=127.0.0.1 port=5432 dbname=postgres'
+    PUBLICATION p_ddl, p_biz;
+```
+
+### 2. Create, Register, and Evolve Tables on Publisher Only
+
+```sql
+CREATE SCHEMA app;
+CREATE TABLE app.orders (
+    id     serial PRIMARY KEY,
+    item   text NOT NULL,
+    amount int DEFAULT 0
+);
+
+-- Automatically creates schema + table and marks it READY on Subscriber
+SELECT ddlsync.register_table('app.orders');
+
+-- Interleaved DML -> DDL -> DML in a single transaction
+BEGIN;
+  INSERT INTO app.orders (item, amount) VALUES ('keyboard', 100);
+  ALTER TABLE app.orders ADD COLUMN discount int NOT NULL DEFAULT 10;
+  INSERT INTO app.orders (item, amount, discount) VALUES ('monitor', 300, 50);
+COMMIT;
+
+-- Indexes, column changes, and renames replicate automatically
+CREATE INDEX idx_orders_item ON app.orders (item);
+ALTER TABLE app.orders RENAME COLUMN amount TO price;
+ALTER TABLE app.orders RENAME TO vip_orders;
+```
+
+### 3. Query Subscriber
+
+```sql
+SELECT * FROM app.vip_orders ORDER BY id;
+```
+
+```text
+ id |   item   | price | discount
+----+----------+-------+----------
+  1 | keyboard |   100 |       10
+  2 | monitor  |   300 |       50
+(2 rows)
+```
+
+---
+
+## Installation
+
+Build and install from the PostgreSQL 19 source tree:
+
+```sh
+make -C contrib/pg_ddlsync
+make -C contrib/pg_ddlsync install
+```
+
+Enable `pg_ddlsync` and logical WAL level in `postgresql.conf` on each node:
+
+```ini
+wal_level = logical
+shared_preload_libraries = 'pg_ddlsync'
+```
+
+---
+
+## SQL API & Configuration
+
+### Extension Objects & Functions
+
+| Object / Function | Description |
+| :--- | :--- |
+| `ddlsync.register_table(target_table regclass)` | Enroll an already-published table into DDL tracking. Auto-creates missing empty tables on subscribers, or attaches to pre-existing `READY` tables with matching columns. Transactional (`BEGIN...COMMIT` and `DO` loops supported). |
+| `ddlsync.unregister_table(target_table regclass)` | Stop DDL tracking for `target_table` across publisher and subscribers without altering publications or interrupting native DML replication. |
+| `ddlsync.managed_tables` | Local metadata registry `(relid oid PRIMARY KEY, registered_at timestamptz)` of tracked tables. |
+| `ddlsync.ddl_channel` | Symmetric transport table (`USING ddlsync_am`) published via auto-created `PUBLICATION p_ddl` (`publish = 'insert'`). Terminal subscribers write zero heap blocks. |
+
+### GUC Parameters (`PGC_SUSET`)
+
+| Parameter | Default | Description |
+| :--- | :---: | :--- |
+| `pg_ddlsync.enabled` | `on` | Master switch for DDL capture and replay. |
+| `pg_ddlsync.require_ready_slot` | `on` | Require active `STREAMING` `pgoutput` slot(s) during `ddlsync.register_table()` (set `off` for single-node offline testing). |
+| `pg_ddlsync.allow_subscriber_ddl` | `off` | Emergency override allowing superusers to force local DDL on a subscriber's managed table without emitting downstream events. |
+
+### Common Topologies
+
+- **Multi-Hop Cascading (`A -> B -> C`)**: Create a downstream publication on transit node `B` (e.g. `CREATE PUBLICATION p_down FOR ALL TABLES;`) and subscribe `C` to `PUBLICATION p_ddl, p_down`. Node `B` forwards matching DDL events to `C` automatically.
+- **Attaching to a Running Native Subscription Online**:
+  ```sql
+  ALTER SUBSCRIPTION existing_sub SET (streaming = off);
+  ALTER SUBSCRIPTION existing_sub ADD PUBLICATION p_ddl;
+  ```
+- **Channel Maintenance** (on publisher and transit nodes):
+  ```sql
+  DELETE FROM ddlsync.ddl_channel WHERE stored_at < now() - interval '7 days';
+  VACUUM ddlsync.ddl_channel;
+  ```
+
+---
+
+## Supported DDL Matrix
+
+| Category | Behavior | Covered Operations |
+| :--- | :--- | :--- |
+| **Set B: Synchronized** | Deparsed from `pg_catalog` into canonical SQL and replayed on subscribers | `ALTER TABLE` (`ADD/DROP COLUMN`, `ALTER TYPE [COLLATE]`, `SET/DROP DEFAULT`, `SET/DROP NOT NULL`, `SET/DROP EXPRESSION`, `ADD/SET/DROP IDENTITY`, `ADD/VALIDATE/DROP CONSTRAINT` for `PRIMARY KEY` / `UNIQUE` / `CHECK`, `REPLICA IDENTITY`, multi-subcommand `ALTER TABLE`), `CREATE/ALTER RENAME/DROP INDEX`, `RENAME TABLE/COLUMN/CONSTRAINT`, `COMMENT ON TABLE/COLUMN/INDEX/CONSTRAINT`, single-table `DROP TABLE`, `unregister_table()` |
+| **Set A: Pass-Through** | Allowed locally on publisher with zero channel overhead | `ALTER TABLE SET/RESET (...)` (`fillfactor`, `autovacuum_*`), `ALTER COLUMN SET STATISTICS/STORAGE/COMPRESSION/OPTIONS`, `OWNER TO`, `GRANT/REVOKE`, publisher triggers/rules/RLS, `CLUSTER`, `REINDEX`, `VACUUM` |
+| **Set C: Guarded** | Rejected pre-execution to preserve replication invariants | Unpublished tables, unready slots, partitioned/inherited/unlogged/temp/foreign/zero-column tables, foreign keys/exclusion/deferrable constraints, publication row/column filters, `SET SCHEMA`, `SET UNLOGGED`, `ALTER COLUMN TYPE ... USING`, `ADD COLUMN` with `serial`/`IDENTITY`, publisher `CREATE/DROP INDEX CONCURRENTLY`, `DROP ... CASCADE`, `DROP OWNED BY`, and unapproved subscriber local DDL |
+
+---
+
+## How It Works
+
+Instead of patching PostgreSQL's `ReorderBuffer` or logical wire protocol, `pg_ddlsync` writes each validated structural DDL on a registered table as a transactional tuple into `ddlsync.ddl_channel` (`USING ddlsync_am`) immediately after `standard_ProcessUtility` updates the publisher catalogs. This piggybacks directly on PostgreSQL's native WAL LSN ordering, historic snapshots, relcache invalidations, and single-stream Apply Worker:
+
+```text
+========================================================================================
+1. PUBLISHER BACKEND: Transactional Execution & WAL Generation (XID 500)
+========================================================================================
+
+  SQL Statement in Transaction               WAL Record Appended (Strictly Ordered LSN)
+  ----------------------------------------   ------------------------------------------
+  INSERT (1, 'old')                     ---> LSN 100: XLOG_HEAP_INSERT on app.customers
+                                                      (2-col tuple, cmin=0)
+  ALTER TABLE ... ADD COLUMN score ...  ---> LSN 200: Catalog updates (pg_attribute)
+    |                                                 + XLOG_HEAP_NEW_CID
+    | (standard_ProcessUtility returns)               + SharedInvalidation (customers)
+    v
+  ddlsync_ProcessUtility -> write_event ---> LSN 210: XLOG_HEAP_INSERT on ddl_channel
+    (delegates to heapam->tuple_insert)               (op='ddl', sql='ALTER...')
+  INSERT (2, 'new', 7)                  ---> LSN 300: XLOG_HEAP_INSERT on app.customers
+                                                      (3-col tuple, cmin=2)
+  COMMIT (or ROLLBACK)                  ---> LSN 400: XLOG_XACT_COMMIT (or ABORT)
+
+
+========================================================================================
+2. PUBLISHER WALSENDER: ReorderBuffer + pgoutput Decoding (After LSN 400 Commit)
+========================================================================================
+
+  [LSN 100] Historic snapshot @ cmin=0 (sees 2 cols):
+            Emits 'R' (customers: id, note) + 'I' (1, 'old')
+                 |
+                 v
+  [LSN 200] Catalog change + REORDER_BUFFER_CHANGE_INVALIDATION:
+            Advances historic snapshot to cmin=1 (sees 3 cols)
+            rel_sync_cache_relation_cb() resets customers schema_sent = false
+                 |
+                 v
+  [LSN 210] Change on ddlsync.ddl_channel (published via p_ddl):
+            Emits 'R' (ddl_channel) + 'I' (canonical 'ALTER TABLE ...' event)
+                 |
+                 v
+  [LSN 300] Historic snapshot @ cmin=2 (sees 3 cols, schema_sent == false):
+            Re-emits updated 'R' (customers: id, note, score) + 'I' (2, 'new', 7)
+                 |
+                 v
+  [LSN 400] Emits 'C' (COMMIT)
+
+
+========================================================================================
+3. SINGLE LOGICAL REPLICATION STREAM (PUBLICATION p_ddl, p_biz; streaming = off)
+========================================================================================
+
+  [ 'B' ] -> [ 'R'(2c) ] -> [ 'I'(1,'old') ] -> [ 'I'(ddl_channel) ] -> [ 'R'(3c) ] -> [ 'I'(2,'new',7) ] -> [ 'C' ]
+
+
+========================================================================================
+4. SUBSCRIBER APPLY WORKER: Synchronous DDL Replay & Relcache Remapping
+========================================================================================
+
+  (a) 'I'(1,'old')     -> Inserts 2-col tuple into local app.customers.
+  (b) 'I'(ddl_channel) -> TableAM channel_insert() -> apply_event():
+                          1) Executes canonical ALTER TABLE ... ADD COLUMN score ...
+                          2) CommandCounterIncrement() invalidates LogicalRepRelMap
+                             (customers->localrelvalid = false).
+                          3) Terminal subscriber writes 0 heap blocks; cascading
+                             transit node appends forwarded event for downstream hops.
+  (c) 'R'(3c) + 'I'    -> Rebuilds 3-column attrmap and inserts (2, 'new', 7).
+  (d) 'C' (COMMIT)     -> Commits row 1, the ALTER TABLE, and row 2 atomically.
+```
+
+---
+
+## Testing
+
+Run both the single-node `pg_regress` suite and the multi-node `PostgreSQL::Test::Cluster` Perl TAP suites (configure PostgreSQL with `--enable-tap-tests`):
+
+```sh
+make -C contrib/pg_ddlsync check
+
+# Run an individual TAP suite:
+make -C contrib/pg_ddlsync check PROVE_TESTS=t/001_basic.pl
+make -C contrib/pg_ddlsync check PROVE_TESTS=t/002_failures.pl
+```
+
+- [sql/pg_ddlsync.sql](./sql/pg_ddlsync.sql): Single-node metadata, registration, DDL synthesis, and guardrail regression tests.
+- [t/001_basic.pl](./t/001_basic.pl): End-to-end functional, full DDL syntax, 3-node cascading (`A -> B -> C`), and selective fan-out routing tests.
+- [t/002_failures.pl](./t/002_failures.pl): Guardrail rejections, `ROLLBACK` / `SAVEPOINT` aborts, subscriber conflict auto-recovery, and `SKIP (lsn = ...)` tests.
