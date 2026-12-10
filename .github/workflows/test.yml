@@ -1,0 +1,44 @@
+name: Test pg_ddlsync
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out PostgreSQL 19
+        uses: actions/checkout@v4
+        with:
+          repository: postgres/postgres
+          ref: 6c0cd5f849a3c4203fb9773aa641c76403fdfb38
+          path: postgres
+          persist-credentials: false
+
+      - name: Check out pg_ddlsync
+        uses: actions/checkout@v4
+        with:
+          path: postgres/contrib/pg_ddlsync
+          persist-credentials: false
+
+      - name: Install build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bison flex m4 zlib1g-dev libipc-run-perl
+
+      - name: Build PostgreSQL 19
+        working-directory: postgres
+        run: |
+          ./configure --enable-tap-tests --without-readline --without-icu
+          make -j"$(nproc)"
+
+      - name: Run SQL regression and TAP tests
+        working-directory: postgres
+        run: make -j"$(nproc)" -C contrib/pg_ddlsync check
