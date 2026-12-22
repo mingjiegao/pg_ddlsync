@@ -39,6 +39,7 @@
 #include "executor/spi.h"
 #include "executor/tuptable.h"
 #include "fmgr.h"
+#include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/parsenodes.h"
@@ -60,6 +61,7 @@
 #include "tcop/utility.h"
 #include "utils/acl.h"
 #include "utils/array.h"
+#include "utils/backend_status.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/fmgrprotos.h"
@@ -1598,6 +1600,110 @@ ddlsync_tableam_handler(PG_FUNCTION_ARGS)
  * -------------------------------------------------------------------------
  */
 
+static DefElem *
+find_defelem(List *options, const char *name)
+{
+	ListCell   *lc;
+
+	foreach(lc, options)
+	{
+		DefElem    *d = lfirst_node(DefElem, lc);
+
+		if (strcmp(d->defname, name) == 0)
+			return d;
+	}
+	return NULL;
+}
+
+typedef struct ReadyStream
+{
+	pid_t		pid;
+	NameData	slot;
+} ReadyStream;
+
+/*
+ * START_REPLICATION supplies the publication list for each connection.
+ * The sender reports that command for the lifetime of the stream. Read live
+ * activity (a transaction's cached statistics may predate a reconnect), then
+ * use the same command parser and identifier splitting as the sender.
+ */
+static List *
+stream_publications(const ReadyStream *stream)
+{
+	const char *activity = pgstat_get_backend_current_activity(stream->pid, false);
+	yyscan_t	scanner;
+	Node	   *node = NULL;
+	StartReplicationCmd *cmd;
+	DefElem    *option;
+	List	   *pubs = NIL;
+
+	/* Clipping can discard a partial multibyte character at the limit. */
+	if (activity[0] == '<' ||
+		strlen(activity) + pg_database_encoding_max_length() >= pgstat_track_activity_query_size)
+		return NIL;
+
+	replication_scanner_init(activity, &scanner);
+	if (!replication_scanner_is_replication_command(scanner) ||
+		replication_yyparse(&node, scanner) != 0)
+		node = NULL;
+	replication_scanner_finish(scanner);
+
+	if (node == NULL || !IsA(node, StartReplicationCmd))
+		return NIL;
+	cmd = (StartReplicationCmd *) node;
+	if (cmd->kind != REPLICATION_KIND_LOGICAL ||
+		strcmp(cmd->slotname, NameStr(stream->slot)) != 0)
+		return NIL;
+
+	option = find_defelem(cmd->options, "publication_names");
+	if (option == NULL ||
+		!SplitIdentifierString(pstrdup(defGetString(option)), ',', &pubs))
+		return NIL;
+	return pubs;
+}
+
+static void
+check_publication_coverage(const ReadyStream *streams, int count, List *table_pubs)
+{
+	bool		covered = false;
+	int			i;
+
+	for (i = 0; i < count; i++)
+	{
+		List	   *pubs = stream_publications(&streams[i]);
+		ListCell   *lc;
+
+		if (pubs == NIL)
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("cannot verify publications for logical replication slot \"%s\"",
+							NameStr(streams[i].slot)),
+					 errhint("Enable track_activities on the publisher and ensure track_activity_query_size can hold the full START_REPLICATION command. Reconnect the subscriber and retry.")));
+
+		foreach(lc, table_pubs)
+		{
+			const char *pub = lfirst(lc);
+
+			if (!str_list_member(pubs, pub))
+				continue;
+			if (!str_list_member(pubs, DDLSYNC_PUBLICATION))
+				ereport(ERROR,
+						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						 errmsg("logical replication slot \"%s\" streams publication \"%s\" without \"%s\"",
+								NameStr(streams[i].slot), pub, DDLSYNC_PUBLICATION),
+						 errhint("Set streaming = off and add p_ddl to the same subscription. Wait for replication to resume and retry registration.")));
+			covered = true;
+			break;
+		}
+	}
+
+	if (!covered)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("no active pgoutput stream subscribes to a publication for this table"),
+				 errhint("Subscribe to p_ddl and a publication containing this table in the same subscription, then retry registration.")));
+}
+
 static bool
 find_walsnd_state_by_pid(pid_t target_pid, WalSndState *state_out)
 {
@@ -1629,11 +1735,13 @@ find_walsnd_state_by_pid(pid_t target_pid, WalSndState *state_out)
 /*
  * Verify that all pgoutput logical replication slots in the current database
  * are persistent, active, and streaming, and no new logical walsender in the
- * current database is in the pre-slot startup window.
+ * current database is in the pre-slot startup window. Require at least one
+ * stream for the table and verify that every matching stream carries p_ddl.
  */
 static void
-ensure_replication_slots_ready(void)
+ensure_replication_slots_ready(List *table_pubs)
 {
+	ReadyStream *streams;
 	int			ready_slots = 0;
 	bool		has_unready_walsnd = false;
 	char		unready_slot[NAMEDATALEN] = {0};
@@ -1642,6 +1750,8 @@ ensure_replication_slots_ready(void)
 	if (!ddlsync_require_ready_slot)
 		return;
 
+	/* Never allocate, parse commands or raise errors under the slot lock. */
+	streams = palloc_array(ReadyStream, max_replication_slots);
 	LWLockAcquire(ReplicationSlotControlLock, LW_SHARED);
 	for (i = 0; i < max_replication_slots; i++)
 	{
@@ -1673,8 +1783,9 @@ ensure_replication_slots_ready(void)
 			break;
 		}
 
-		if (!find_walsnd_state_by_pid(GetPGProcByNumber(active_proc)->pid,
-									  &ws_state) ||
+		streams[ready_slots].pid = GetPGProcByNumber(active_proc)->pid;
+		namestrcpy(&streams[ready_slots].slot, sname);
+		if (!find_walsnd_state_by_pid(streams[ready_slots].pid, &ws_state) ||
 			ws_state != WALSNDSTATE_STREAMING)
 		{
 			has_unready_walsnd = true;
@@ -1733,6 +1844,9 @@ ensure_replication_slots_ready(void)
 				 errmsg("a logical replication subscriber connection in database \"%s\" is not yet in streaming state",
 						get_database_name(MyDatabaseId)),
 				 errhint("Wait until subscription setup and initial table sync finish streaming before calling ddlsync.register_table().")));
+
+	check_publication_coverage(streams, ready_slots, table_pubs);
+	pfree(streams);
 }
 
 static Relation
@@ -1797,11 +1911,11 @@ ddlsync_register_table(PG_FUNCTION_ARGS)
 						schema, table),
 				 errhint("Add the table to a publication and ensure subscribers are ready before calling ddlsync.register_table().")));
 
-	/* Step 2: Verify replication slots and walsenders are ready & streaming */
-	ensure_replication_slots_ready();
-
-	/* Step 3: Validate basic table kind and emit registration event */
+	/* Step 2: Check the table and its actual replication streams. */
 	validate_managed_table(rel);
+	ensure_replication_slots_ready(pubs);
+
+	/* Step 3: Build and emit the registration event. */
 	col_sig = build_register_payload(rel, schema, table);
 
 	registry_add_relid(relid);
@@ -1856,21 +1970,6 @@ pub_list_has_channel_pub(List *publications)
 			return true;
 	}
 	return false;
-}
-
-static DefElem *
-find_defelem(List *options, const char *name)
-{
-	ListCell   *lc;
-
-	foreach(lc, options)
-	{
-		DefElem    *d = lfirst_node(DefElem, lc);
-
-		if (strcmp(d->defname, name) == 0)
-			return d;
-	}
-	return NULL;
 }
 
 static void

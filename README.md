@@ -107,8 +107,14 @@ shared_preload_libraries = 'pg_ddlsync'
 | Parameter | Default | Description |
 | :--- | :---: | :--- |
 | `pg_ddlsync.enabled` | `on` | Master switch for DDL capture and replay. |
-| `pg_ddlsync.require_ready_slot` | `on` | Require active `STREAMING` `pgoutput` slot(s) during `ddlsync.register_table()` (set `off` for single-node offline testing). |
+| `pg_ddlsync.require_ready_slot` | `on` | Check slot readiness and publication coverage at registration. Set `off` for single-node offline testing. |
 | `pg_ddlsync.allow_subscriber_ddl` | `off` | Emergency override allowing superusers to force local DDL on a subscriber's managed table without emitting downstream events. |
+
+### Publication coverage at registration
+
+With the default settings, at least one active `pgoutput` stream must subscribe to a publication containing the table. Each such stream must include `p_ddl` in the same subscription. A separate subscription to `p_ddl` cannot deliver the table's DDL and data in the same order. Streams for unrelated publications can omit `p_ddl`.
+
+The publisher checks the active senders' `START_REPLICATION` commands before writing the registry or channel. Keep `track_activities` enabled and allow enough space in `track_activity_query_size` for the full command, including long publication lists. If any sender's publication list cannot be verified, registration fails with the slot name and a configuration hint. Recheck coverage when changing subscriptions after registration.
 
 ### Common Topologies
 
@@ -233,3 +239,4 @@ make -C contrib/pg_ddlsync check PROVE_TESTS=t/002_failures.pl
 - [t/002_failures.pl](./t/002_failures.pl): Guardrail rejections, `ROLLBACK` / `SAVEPOINT` aborts, subscriber conflict auto-recovery, and `SKIP (lsn = ...)` tests.
 - [t/003_historical_rows.pl](./t/003_historical_rows.pl) checks historical row values, schema parity, and rejection of unsafe rewrites across time zones.
 - [t/004_concurrency.pl](./t/004_concurrency.pl) checks concurrent registration, unregistration, index builds, and DDL on unrelated tables.
+- [t/005_subscription_coverage.pl](./t/005_subscription_coverage.pl) checks publication coverage, quoted identifiers, unavailable sender activity, and DDL and DML replay.
