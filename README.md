@@ -126,6 +126,10 @@ shared_preload_libraries = 'pg_ddlsync'
 
 ---
 
+## Concurrent registration and DDL
+
+Registration and unregistration take an exclusive lock on the target table until commit. DDL waiting on that table checks the latest committed registration after taking its lock, including in a `REPEATABLE READ` or `SERIALIZABLE` transaction. DDL on unrelated tables can proceed independently. The channel takes a `RowExclusiveLock` when an event is written.
+
 ## Supported DDL Matrix
 
 On a registered table with existing rows, `ADD COLUMN` backfills and implicit `ALTER COLUMN ... TYPE` conversions must be immutable. Both nodes evaluate these expressions independently. For example, `DEFAULT now()` can produce different timestamps, and converting `date` to `timestamptz` depends on the session time zone. The check includes defaults inherited from domains.
@@ -228,3 +232,4 @@ make -C contrib/pg_ddlsync check PROVE_TESTS=t/002_failures.pl
 - [t/001_basic.pl](./t/001_basic.pl): End-to-end functional, full DDL syntax, 3-node cascading (`A -> B -> C`), and selective fan-out routing tests.
 - [t/002_failures.pl](./t/002_failures.pl): Guardrail rejections, `ROLLBACK` / `SAVEPOINT` aborts, subscriber conflict auto-recovery, and `SKIP (lsn = ...)` tests.
 - [t/003_historical_rows.pl](./t/003_historical_rows.pl) checks historical row values, schema parity, and rejection of unsafe rewrites across time zones.
+- [t/004_concurrency.pl](./t/004_concurrency.pl) checks concurrent registration, unregistration, index builds, and DDL on unrelated tables.
