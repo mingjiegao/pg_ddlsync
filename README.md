@@ -128,6 +128,10 @@ shared_preload_libraries = 'pg_ddlsync'
 
 ## Supported DDL Matrix
 
+On a registered table with existing rows, `ADD COLUMN` backfills and implicit `ALTER COLUMN ... TYPE` conversions must be immutable. Both nodes evaluate these expressions independently. For example, `DEFAULT now()` can produce different timestamps, and converting `date` to `timestamptz` depends on the session time zone. The check includes defaults inherited from domains.
+
+To use a time-dependent default for future inserts only, add a nullable column first and then use `ALTER COLUMN ... SET DEFAULT now()`. On an empty table you can specify the default directly.
+
 | Category | Behavior | Covered Operations |
 | :--- | :--- | :--- |
 | **Set B: Synchronized** | Deparsed from `pg_catalog` into canonical SQL and replayed on subscribers | `ALTER TABLE` (`ADD/DROP COLUMN`, `ALTER TYPE [COLLATE]`, `SET/DROP DEFAULT`, `SET/DROP NOT NULL`, `SET/DROP EXPRESSION`, `ADD/SET/DROP IDENTITY`, `ADD/VALIDATE/DROP CONSTRAINT` for `PRIMARY KEY` / `UNIQUE` / `CHECK`, `REPLICA IDENTITY`, multi-subcommand `ALTER TABLE`), `CREATE/ALTER RENAME/DROP INDEX`, `RENAME TABLE/COLUMN/CONSTRAINT`, `COMMENT ON TABLE/COLUMN/INDEX/CONSTRAINT`, single-table `DROP TABLE`, `unregister_table()` |
@@ -223,3 +227,4 @@ make -C contrib/pg_ddlsync check PROVE_TESTS=t/002_failures.pl
 - [sql/pg_ddlsync.sql](./sql/pg_ddlsync.sql): Single-node metadata, registration, DDL synthesis, and guardrail regression tests.
 - [t/001_basic.pl](./t/001_basic.pl): End-to-end functional, full DDL syntax, 3-node cascading (`A -> B -> C`), and selective fan-out routing tests.
 - [t/002_failures.pl](./t/002_failures.pl): Guardrail rejections, `ROLLBACK` / `SAVEPOINT` aborts, subscriber conflict auto-recovery, and `SKIP (lsn = ...)` tests.
+- [t/003_historical_rows.pl](./t/003_historical_rows.pl) checks historical row values, schema parity, and rejection of unsafe rewrites across time zones.

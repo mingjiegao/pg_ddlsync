@@ -1,0 +1,101 @@
+# Copyright (c) 2026, PostgreSQL Global Development Group
+
+# DDL that rewrites existing rows must give the same result on both nodes.
+use strict;
+use warnings FATAL => 'all';
+use PostgreSQL::Test::Cluster;
+use PostgreSQL::Test::Utils;
+use Test::More;
+
+sub init_ddlsync_node
+{
+	my ($name, $timezone) = @_;
+	my $node = PostgreSQL::Test::Cluster->new($name);
+	$node->init(allows_streaming => 'logical');
+	$node->append_conf(
+		'postgresql.conf', qq(
+shared_preload_libraries = 'pg_ddlsync'
+timezone = '$timezone'
+));
+	$node->start;
+	$node->safe_psql(
+		'postgres', q{
+CREATE EXTENSION pg_ddlsync;
+CREATE DOMAIN public.event_time AS timestamptz DEFAULT now();
+});
+	return $node;
+}
+
+my $pub = init_ddlsync_node('pub', 'Asia/Shanghai');
+my $sub = init_ddlsync_node('sub', 'UTC');
+isnt($pub->safe_psql('postgres', 'SHOW TimeZone'),
+	$sub->safe_psql('postgres', 'SHOW TimeZone'),
+	'publisher and subscriber use different time zones');
+my $connstr = $pub->connstr . ' dbname=postgres';
+$pub->safe_psql('postgres', 'CREATE PUBLICATION p_biz FOR ALL TABLES');
+$sub->safe_psql('postgres',
+	"CREATE SUBSCRIPTION sub_rows CONNECTION '$connstr' PUBLICATION p_ddl, p_biz");
+$sub->wait_for_subscription_sync($pub, 'sub_rows');
+
+# An empty table has no rows to backfill. Subsequent DML carries the timestamp.
+$pub->safe_psql(
+	'postgres', q{
+CREATE TABLE events (id int PRIMARY KEY, day date, amount int);
+SELECT ddlsync.register_table('events');
+ALTER TABLE events ADD COLUMN created_at timestamptz NOT NULL DEFAULT now();
+INSERT INTO events VALUES (1, '2025-01-01', 42);
+});
+$pub->wait_for_catchup('sub_rows');
+my $row = q{SELECT id, day, amount, extract(epoch FROM created_at) FROM events};
+is($sub->safe_psql('postgres', $row), $pub->safe_psql('postgres', $row),
+	'the default on an empty table is evaluated once for the new row');
+
+my $columns = q{
+SELECT attname, format_type(atttypid, atttypmod), attnotnull,
+       pg_get_expr(adbin, adrelid)
+FROM pg_attribute LEFT JOIN pg_attrdef ON adrelid = attrelid AND adnum = attnum
+WHERE attrelid = 'events'::regclass AND attnum > 0 AND NOT attisdropped
+ORDER BY attnum};
+my $channel_count = 'SELECT count(*) FROM ddlsync.ddl_channel';
+my $before = $pub->safe_psql('postgres', $channel_count);
+my $original_columns = $pub->safe_psql('postgres', $columns);
+for my $change (
+	'ADD COLUMN stamp timestamptz DEFAULT now()',
+	'ADD COLUMN inherited_stamp public.event_time',
+	'ALTER COLUMN day TYPE timestamptz',
+	'ALTER COLUMN created_at TYPE text',
+	'ADD COLUMN extra int DEFAULT 1, ADD COLUMN unsafe float8 DEFAULT random()')
+{
+	my ($ret, $stdout, $stderr) =
+	  $pub->psql('postgres', "ALTER TABLE events $change");
+	isnt($ret, 0, "reject $change on a populated table");
+	like($stderr, qr/pg_ddlsync.*non-empty/i, 'report the historical row risk');
+}
+is($pub->safe_psql('postgres', $channel_count), $before,
+	'rejected statements leave no channel events');
+
+is($pub->safe_psql('postgres', $columns), $original_columns,
+	'rejection rolls back the entire ALTER TABLE including the safe subcommand');
+
+$pub->safe_psql(
+	'postgres', q{
+ALTER TABLE events ADD COLUMN IF NOT EXISTS created_at timestamptz DEFAULT now();
+ALTER TABLE events ADD COLUMN updated_at public.event_time DEFAULT NULL;
+ALTER TABLE events ALTER COLUMN updated_at SET DEFAULT now();
+ALTER TABLE events ADD COLUMN fee int DEFAULT 7, ALTER COLUMN amount TYPE bigint;
+});
+$pub->wait_for_catchup('sub_rows');
+is($sub->safe_psql('postgres', $columns), $pub->safe_psql('postgres', $columns),
+	'deterministic backfill and type widening preserve the schema');
+is($sub->safe_psql('postgres',
+	'SELECT amount, pg_typeof(amount), fee, updated_at IS NULL FROM events'),
+	'42|bigint|7|t', 'an explicit NULL overrides the domain default for old rows');
+my $rewritten_row =
+  q{SET TIME ZONE 'UTC'; SELECT * FROM events ORDER BY id};
+is($sub->safe_psql('postgres', $rewritten_row),
+	$pub->safe_psql('postgres', $rewritten_row),
+	'historical row values match after widening');
+
+$sub->stop;
+$pub->stop;
+done_testing();
