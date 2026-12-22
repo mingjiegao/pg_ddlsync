@@ -41,11 +41,15 @@
 #include "nodes/makefuncs.h"
 #include "nodes/parsenodes.h"
 #include "nodes/primnodes.h"
+#include "optimizer/optimizer.h"
+#include "parser/parse_coerce.h"
+#include "parser/parse_collate.h"
 #include "parser/parser.h"
 #include "replication/slot.h"
 #include "replication/walsender.h"
 #include "replication/walsender_private.h"
 #include "replication/worker_internal.h"
+#include "rewrite/rewriteHandler.h"
 #include "storage/lmgr.h"
 #include "storage/lwlock.h"
 #include "storage/proc.h"
@@ -142,7 +146,7 @@ typedef struct DDLEvent
 
 typedef struct AlterTablePreInfo
 {
-	List	   *colnames;
+	TupleDesc	desc;
 	List	   *gen_colnames;
 	List	   *ident_colnames;
 	List	   *connames;
@@ -723,16 +727,10 @@ format_column_def(Relation rel, Form_pg_attribute att, bool for_create_table,
 {
 	Oid			relid = RelationGetRelid(rel);
 	TupleDesc	desc = RelationGetDescr(rel);
-	bool		owned_seq = has_owned_sequence(relid, att->attnum);
 
-	if (owned_seq || att->attidentity != '\0')
+	if (for_create_table &&
+		(att->attidentity != '\0' || has_owned_sequence(relid, att->attnum)))
 	{
-		if (!for_create_table)
-			ereport(ERROR,
-					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					 errmsg("adding serial or IDENTITY column \"%s\" via ALTER TABLE is not supported by pg_ddlsync",
-							NameStr(att->attname))));
-
 		if (att->attidentity != '\0')
 		{
 			appendStringInfo(buf, "%s %s%s GENERATED %s AS IDENTITY",
@@ -2391,13 +2389,14 @@ capture_alter_pre_info(Oid relid)
 	TupleDesc	desc = RelationGetDescr(rel);
 	int			i;
 
+	/* ALTER invalidates the relcache descriptor. Keep the original types. */
+	info->desc = CreateTupleDescCopy(desc);
 	for (i = 0; i < desc->natts; i++)
 	{
 		Form_pg_attribute att = TupleDescAttr(desc, i);
 
 		if (att->attisdropped)
 			continue;
-		info->colnames = lappend(info->colnames, pstrdup(NameStr(att->attname)));
 		if (att->attgenerated != '\0')
 			info->gen_colnames = lappend(info->gen_colnames, pstrdup(NameStr(att->attname)));
 		if (att->attidentity != '\0')
@@ -2406,6 +2405,57 @@ capture_alter_pre_info(Oid relid)
 	info->connames = collect_table_connames(relid);
 	table_close(rel, AccessShareLock);
 	return info;
+}
+
+/*
+ * Both nodes evaluate backfills independently. Check the cooked expressions
+ * after ALTER TABLE, before emitting any part of a multi-action statement.
+ * Existing columns retain their attribute numbers, even across a rewrite.
+ */
+static void
+check_column_rewrite(Relation rel, TupleDesc old_desc, Form_pg_attribute att)
+{
+	Node	   *expr;
+
+	if (att->attnum > old_desc->natts)
+	{
+		if (att->attidentity != '\0' ||
+			has_owned_sequence(RelationGetRelid(rel), att->attnum))
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("adding serial or IDENTITY column \"%s\" via ALTER TABLE is not supported by pg_ddlsync",
+							NameStr(att->attname))));
+
+		/* Match ADD COLUMN, including defaults inherited from a domain. */
+		expr = build_column_default(rel, att->attnum);
+	}
+	else
+	{
+		Form_pg_attribute old = TupleDescAttr(old_desc, att->attnum - 1);
+		Var		   *var;
+
+		if (att->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL ||
+			(old->atttypid == att->atttypid && old->atttypmod == att->atttypmod))
+			return;
+
+		/* Reconstruct ATPrepAlterColumnType's assignment cast, including I/O. */
+		var = makeVar(1, att->attnum, old->atttypid, old->atttypmod,
+					  old->attcollation, 0);
+		expr = coerce_to_target_type(NULL, (Node *) var, old->atttypid,
+									 att->atttypid, att->atttypmod,
+									 COERCION_ASSIGNMENT, COERCE_IMPLICIT_CAST, -1);
+		if (expr == NULL)
+			ereport_unsupported_managed_ddl(RelationGetRelid(rel));
+		assign_expr_collations(NULL, expr);
+	}
+
+	if (expr != NULL && contain_mutable_functions_after_planning((Expr *) expr) &&
+		!relation_is_empty(rel))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("pg_ddlsync requires an immutable expression to rewrite column \"%s\" of non-empty table \"%s\"",
+						NameStr(att->attname), RelationGetRelationName(rel)),
+				 errdetail("The publisher and subscriber could compute different values for existing rows.")));
 }
 
 static void
@@ -2427,8 +2477,12 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 
 	for (i = 0; i < desc->natts; i++)
 	{
-		if (!TupleDescAttr(desc, i)->attisdropped)
-			ncols++;
+		Form_pg_attribute att = TupleDescAttr(desc, i);
+
+		if (att->attisdropped)
+			continue;
+		check_column_rewrite(rel, pre->desc, att);
+		ncols++;
 	}
 	if (ncols == 0)
 		ereport(ERROR,
@@ -2463,7 +2517,7 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
 
 		if (cmd->subtype == AT_DropColumn &&
-			str_list_member(pre->colnames, cmd->name))
+			SPI_fnumber(pre->desc, cmd->name) > 0)
 		{
 			char	   *sql = psprintf("ALTER TABLE ONLY %s.%s DROP COLUMN %s RESTRICT",
 									   quote_identifier(schema),
@@ -2524,7 +2578,7 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 			Form_pg_attribute att;
 			StringInfoData sql;
 
-			if (str_list_member(pre->colnames, cname))
+			if (SPI_fnumber(pre->desc, cname) > 0)
 				continue;
 
 			attnum = get_attnum(relid, cname);
