@@ -18,6 +18,7 @@
 #include "catalog/index.h"
 #include "catalog/namespace.h"
 #include "catalog/objectaddress.h"
+#include "catalog/partition.h"
 #include "catalog/pg_am_d.h"
 #include "catalog/pg_collation_d.h"
 #include "catalog/pg_constraint.h"
@@ -34,6 +35,7 @@
 #include "commands/defrem.h"
 #include "commands/extension.h"
 #include "commands/subscriptioncmds.h"
+#include "commands/tablecmds.h"
 #include "executor/spi.h"
 #include "executor/tuptable.h"
 #include "fmgr.h"
@@ -376,7 +378,8 @@ read_managed_relids(Oid registry)
 	List	   *relids = NIL;
 
 	rel = table_open(registry, AccessShareLock);
-	snap = RegisterSnapshot(GetTransactionSnapshot());
+	/* A registration may have committed while we waited for the table lock. */
+	snap = RegisterSnapshot(GetLatestSnapshot());
 	scan = table_beginscan(rel, snap, 0, NULL, SO_NONE);
 	slot = table_slot_create(rel, NULL);
 
@@ -432,9 +435,16 @@ exec_internal_spi_oid(const char *sql, Oid arg_oid)
 	ddlsync_internal = true;
 	PG_TRY();
 	{
+		SPIPlanPtr	plan;
+
 		if (SPI_connect() != SPI_OK_CONNECT)
 			elog(ERROR, "pg_ddlsync: SPI_connect failed");
-		rc = SPI_execute_with_args(sql, 1, argtypes, values, NULL, false, 0);
+		/* A DELETE must see the same registration as the post-lock lookup. */
+		plan = SPI_prepare(sql, 1, argtypes);
+		if (plan == NULL)
+			elog(ERROR, "pg_ddlsync: could not prepare registry SQL");
+		rc = SPI_execute_snapshot(plan, values, NULL, GetLatestSnapshot(),
+								  InvalidSnapshot, false, true, 0);
 		if (rc < 0)
 			elog(ERROR, "pg_ddlsync: internal registry SQL failed");
 		SPI_finish();
@@ -1745,7 +1755,6 @@ open_table_for_reg_op(Oid relid, const char *fnname,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("cannot call %s on a subscriber database", fnname)));
 
-	LockRelationOid(*channel_out, ShareUpdateExclusiveLock);
 	rel = table_open(relid, AccessExclusiveLock);
 
 	if (relid == *channel_out || relid == *registry_out)
@@ -2748,6 +2757,72 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 	}
 }
 
+/*
+ * Registration and unregistration hold AccessExclusiveLock on the heap until
+ * commit. Lock the DDL target first, even for tables that appear unregistered.
+ * For an index, take the heap lock before the index lock, as in RemoveRelations.
+ * RangeVarGetRelidExtended retries the callback if a name changes while waiting.
+ */
+typedef struct DDLTarget
+{
+	bool		drop;
+	LOCKMODE	heap_lock;
+	Oid			heap_oid;
+	Oid			partition_parent;
+} DDLTarget;
+
+static void
+lock_ddl_heap(const RangeVar *rv, Oid oid, Oid oldoid, void *arg)
+{
+	DDLTarget  *target = arg;
+
+	if (oid != oldoid && OidIsValid(target->partition_parent))
+	{
+		UnlockRelationOid(target->partition_parent, AccessExclusiveLock);
+		target->partition_parent = InvalidOid;
+	}
+	if (oid != oldoid && OidIsValid(target->heap_oid))
+	{
+		UnlockRelationOid(target->heap_oid, target->heap_lock);
+		target->heap_oid = InvalidOid;
+	}
+	if (!OidIsValid(oid))
+		return;
+
+	/* DROP also permits the schema owner. Check before taking a strong lock. */
+	if (!target->drop ||
+		!object_ownercheck(NamespaceRelationId, get_rel_namespace(oid), GetUserId()))
+		RangeVarCallbackOwnsRelation(rv, oid, oldoid, NULL);
+
+	if (target->heap_lock != NoLock && oid != oldoid)
+	{
+		target->heap_oid = IndexGetRelation(oid, true);
+		if (OidIsValid(target->heap_oid))
+			LockRelationOid(target->heap_oid, target->heap_lock);
+	}
+	/* Preserve core's lock order even for unregistered partitions. */
+	if (target->drop && oid != oldoid && get_rel_relispartition(oid))
+	{
+		target->partition_parent = get_partition_parent(oid, true);
+		if (OidIsValid(target->partition_parent))
+			LockRelationOid(target->partition_parent, AccessExclusiveLock);
+	}
+}
+
+static Oid
+lock_ddl_target(RangeVar *rv, bool index, LOCKMODE mode, bool drop)
+{
+	DDLTarget	target = {0};
+	Oid			oid;
+
+	target.drop = drop;
+	if (index)
+		target.heap_lock = drop ? mode : AccessShareLock;
+	oid = RangeVarGetRelidExtended(rv, mode, RVR_MISSING_OK,
+								  lock_ddl_heap, &target);
+	return OidIsValid(target.heap_oid) ? target.heap_oid : oid;
+}
+
 static void
 ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 					   bool readOnlyTree, ProcessUtilityContext context,
@@ -2822,7 +2897,6 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 	}
 
 	/* Pre-check DDL statement by AST before calling standard_ProcessUtility */
-	managed_relids = read_managed_relids(registry);
 	is_subscriber = OidIsValid(find_incoming_ddlsync_sub(InvalidOid));
 
 	switch (nodeTag(stmt))
@@ -2830,10 +2904,10 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 		case T_AlterTableStmt:
 			{
 				AlterTableStmt *alter = castNode(AlterTableStmt, stmt);
-				Oid			objid = (alter->relation != NULL)
-					? RangeVarGetRelid(alter->relation, NoLock, true) : InvalidOid;
-				Oid			relid = (alter->objtype == OBJECT_INDEX && OidIsValid(objid))
-					? IndexGetRelation(objid, true) : objid;
+				LOCKMODE	mode = AlterTableGetLockLevel(alter->cmds);
+				Oid			relid = alter->objtype == OBJECT_INDEX
+					? lock_ddl_target(alter->relation, true, mode, false)
+					: AlterTableLookupRelation(alter, mode);
 				AlterTablePreInfo *pre_info;
 				char	   *schema;
 				char	   *table;
@@ -2842,7 +2916,7 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 
 				if (!OidIsValid(relid) ||
 					(relid != channel && relid != registry &&
-					 !list_member_oid(managed_relids, relid)))
+					 !is_managed_relid(registry, relid)))
 					break;
 
 				if (check_managed_target_allowed(relid, channel, registry, is_subscriber))
@@ -2851,8 +2925,6 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 				/* Pass through Set A operational commands with zero channel overhead */
 				if (!validate_alter_table_cmds_pre(alter, relid))
 					break;
-
-				LockRelationOid(channel, ShareUpdateExclusiveLock);
 
 				pre_info = capture_alter_pre_info(relid);
 				pubnames = puboids_to_names(relation_all_puboids(relid));
@@ -2873,8 +2945,9 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 		case T_IndexStmt:
 			{
 				IndexStmt  *istmt = castNode(IndexStmt, stmt);
-				Oid			relid = (istmt->relation != NULL)
-					? RangeVarGetRelid(istmt->relation, NoLock, true) : InvalidOid;
+				LOCKMODE	mode = istmt->concurrent ? ShareUpdateExclusiveLock : ShareLock;
+				Oid			relid = RangeVarGetRelidExtended(istmt->relation, mode, 0,
+														  RangeVarCallbackOwnsRelation, NULL);
 				Relation	rel;
 				List	   *before_idxs;
 				List	   *new_idxs;
@@ -2884,7 +2957,7 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 
 				if (!OidIsValid(relid) ||
 					(relid != channel && relid != registry &&
-					 !list_member_oid(managed_relids, relid)))
+					 !is_managed_relid(registry, relid)))
 					break;
 
 				if (check_managed_target_allowed(relid, channel, registry, is_subscriber))
@@ -2898,7 +2971,6 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 				if (istmt->isconstraint || istmt->tableSpace != NULL)
 					ereport_unsupported_managed_ddl(relid);
 
-				LockRelationOid(channel, ShareUpdateExclusiveLock);
 				rel = table_open(relid, AccessShareLock);
 				before_idxs = RelationGetIndexList(rel);
 				schema = get_namespace_name(RelationGetNamespace(rel));
@@ -2914,9 +2986,21 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 				new_idxs = list_difference_oid(RelationGetIndexList(rel), before_idxs);
 				table_close(rel, AccessShareLock);
 
-				if (new_idxs != NIL)
-					emit_event(channel, DDL_EXEC, schema, table, pubnames,
-							   deparse_indexdef_safe(linitial_oid(new_idxs)));
+				/* ShareLock permits another index build to commit in between. */
+				foreach(lc, new_idxs)
+				{
+					Oid			idxoid = lfirst_oid(lc);
+					HeapTuple	tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(idxoid));
+					bool		ours;
+
+					if (!HeapTupleIsValid(tuple))
+						continue;
+					ours = TransactionIdIsCurrentTransactionId(HeapTupleHeaderGetXmin(tuple->t_data));
+					ReleaseSysCache(tuple);
+					if (ours)
+						emit_event(channel, DDL_EXEC, schema, table, pubnames,
+								   deparse_indexdef_safe(idxoid));
+				}
 				return;
 			}
 
@@ -2935,7 +3019,7 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 						ereport(ERROR,
 								(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 								 errmsg("cannot rename schema \"%s\"", DDLSYNC_SCHEMA)));
-					hit = find_managed_rel_in_schema(managed_relids, nspoid);
+					hit = find_managed_rel_in_schema(read_managed_relids(registry), nspoid);
 					if (OidIsValid(hit) &&
 						!check_managed_target_allowed(hit, channel, registry, is_subscriber))
 						ereport_unsupported_managed_ddl(hit);
@@ -2955,23 +3039,18 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 
 				if (r->relation != NULL)
 				{
-					if (r->renameType == OBJECT_INDEX)
-					{
-						Oid			idxoid = RangeVarGetRelid(r->relation, NoLock, true);
+					bool		index = r->renameType == OBJECT_INDEX;
 
-						if (OidIsValid(idxoid))
-						{
-							relid = IndexGetRelation(idxoid, true);
-							old_idxname = get_rel_name(idxoid);
-						}
-					}
-					else
-						relid = RangeVarGetRelid(r->relation, NoLock, true);
+					relid = lock_ddl_target(r->relation, index,
+											index ? ShareUpdateExclusiveLock : AccessExclusiveLock,
+											false);
+					if (index)
+						old_idxname = r->relation->relname;
 				}
 
 				if (!OidIsValid(relid) ||
 					(relid != channel && relid != registry &&
-					 !list_member_oid(managed_relids, relid)))
+					 !is_managed_relid(registry, relid)))
 					break;
 
 				if (check_managed_target_allowed(relid, channel, registry, is_subscriber))
@@ -2988,7 +3067,6 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 					List	   *pubnames = puboids_to_names(relation_all_puboids(relid));
 					char	   *sql;
 
-					LockRelationOid(channel, ShareUpdateExclusiveLock);
 					call_standard_utility(pstmt, queryString, readOnlyTree, context,
 										  params, queryEnv, dest, qc);
 					CommandCounterIncrement();
@@ -3029,6 +3107,7 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 				{
 					bool		sub_override = false;
 
+					managed_relids = read_managed_relids(registry);
 					foreach(lc, drop->objects)
 					{
 						Relation	drel = NULL;
@@ -3092,9 +3171,9 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 					foreach(lc, drop->objects)
 					{
 						RangeVar   *rv = makeRangeVarFromNameList(lfirst(lc));
-						Oid			objid = RangeVarGetRelid(rv, NoLock, true);
-						Oid			rid = (drop->removeType == OBJECT_INDEX && OidIsValid(objid))
-							? IndexGetRelation(objid, true) : objid;
+						LOCKMODE	mode = drop->concurrent ? ShareUpdateExclusiveLock : AccessExclusiveLock;
+						Oid			rid = lock_ddl_target(rv, drop->removeType == OBJECT_INDEX,
+														  mode, true);
 
 						if (!OidIsValid(rid))
 							continue;
@@ -3104,7 +3183,7 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 									(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 									 errmsg("cannot alter or drop pg_ddlsync internal tables")));
 
-						if (list_member_oid(managed_relids, rid))
+						if (is_managed_relid(registry, rid))
 						{
 							if (check_managed_target_allowed(rid, channel, registry, is_subscriber))
 							{
@@ -3120,7 +3199,7 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 								ereport_unsupported_managed_ddl(rid);
 							hit_relid = rid;
 							if (drop->removeType == OBJECT_INDEX)
-								old_idxname = get_rel_name(objid);
+								old_idxname = rv->relname;
 						}
 					}
 
@@ -3131,7 +3210,7 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 						if (drop->removeType == OBJECT_TABLE)
 						{
 							CommandCounterIncrement();
-							prune_dropped_managed_relids(managed_relids);
+							prune_dropped_managed_relids(read_managed_relids(registry));
 						}
 						return;
 					}
@@ -3145,7 +3224,6 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 						List	   *pubnames = puboids_to_names(relation_all_puboids(hit_relid));
 						char	   *sql;
 
-						LockRelationOid(channel, ShareUpdateExclusiveLock);
 						call_standard_utility(pstmt, queryString, readOnlyTree, context,
 											  params, queryEnv, dest, qc);
 						CommandCounterIncrement();
@@ -3189,44 +3267,44 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 					char	   *target_sql;
 					List	   *pubnames;
 
-					addr = get_object_address(cstmt->objtype, cstmt->object,
-											  &crel, AccessShareLock, true);
+					if (cstmt->objtype == OBJECT_INDEX)
+					{
+						RangeVar   *rv = makeRangeVarFromNameList(castNode(List, cstmt->object));
+
+						relid = lock_ddl_target(rv, true, ShareUpdateExclusiveLock, false);
+						sub_name = rv->relname;
+					}
+					else
+						addr = get_object_address(cstmt->objtype, cstmt->object,
+												  &crel, ShareUpdateExclusiveLock, true);
 					if (crel != NULL)
 					{
-						if (cstmt->objtype == OBJECT_INDEX)
+						relid = RelationGetRelid(crel);
+						if (cstmt->objtype == OBJECT_COLUMN && addr.objectSubId > 0)
 						{
-							relid = IndexGetRelation(RelationGetRelid(crel), true);
-							sub_name = pstrdup(RelationGetRelationName(crel));
+							Form_pg_attribute att = TupleDescAttr(RelationGetDescr(crel),
+																  addr.objectSubId - 1);
+
+							sub_name = pstrdup(NameStr(att->attname));
 						}
-						else
+						else if (cstmt->objtype == OBJECT_TABCONSTRAINT &&
+								 OidIsValid(addr.objectId))
 						{
-							relid = RelationGetRelid(crel);
-							if (cstmt->objtype == OBJECT_COLUMN && addr.objectSubId > 0)
-							{
-								Form_pg_attribute att = TupleDescAttr(RelationGetDescr(crel),
-																	  addr.objectSubId - 1);
+							HeapTuple	ctup = SearchSysCache1(CONSTROID,
+															   ObjectIdGetDatum(addr.objectId));
 
-								sub_name = pstrdup(NameStr(att->attname));
-							}
-							else if (cstmt->objtype == OBJECT_TABCONSTRAINT &&
-									 OidIsValid(addr.objectId))
+							if (HeapTupleIsValid(ctup))
 							{
-								HeapTuple	ctup = SearchSysCache1(CONSTROID,
-																   ObjectIdGetDatum(addr.objectId));
-
-								if (HeapTupleIsValid(ctup))
-								{
-									sub_name = pstrdup(NameStr(((Form_pg_constraint) GETSTRUCT(ctup))->conname));
-									ReleaseSysCache(ctup);
-								}
+								sub_name = pstrdup(NameStr(((Form_pg_constraint) GETSTRUCT(ctup))->conname));
+								ReleaseSysCache(ctup);
 							}
 						}
-						relation_close(crel, AccessShareLock);
+						relation_close(crel, NoLock);
 					}
 
 					if (!OidIsValid(relid) ||
 						(relid != channel && relid != registry &&
-						 !list_member_oid(managed_relids, relid)))
+						 !is_managed_relid(registry, relid)))
 						break;
 
 					if (check_managed_target_allowed(relid, channel, registry, is_subscriber))
@@ -3235,7 +3313,6 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 					table = get_rel_name(relid);
 					pubnames = puboids_to_names(relation_all_puboids(relid));
 
-					LockRelationOid(channel, ShareUpdateExclusiveLock);
 					call_standard_utility(pstmt, queryString, readOnlyTree, context,
 										  params, queryEnv, dest, qc);
 					CommandCounterIncrement();
@@ -3273,11 +3350,10 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 				if ((aos->objectType == OBJECT_TABLE || aos->objectType == OBJECT_INDEX) &&
 					aos->relation != NULL)
 				{
-					Oid			objid = RangeVarGetRelid(aos->relation, NoLock, true);
-					Oid			rid = (aos->objectType == OBJECT_INDEX && OidIsValid(objid))
-						? IndexGetRelation(objid, true) : objid;
+					Oid			rid = lock_ddl_target(aos->relation, aos->objectType == OBJECT_INDEX,
+													  AccessExclusiveLock, false);
 
-					if (rid == channel || rid == registry || list_member_oid(managed_relids, rid))
+					if (rid == channel || rid == registry || is_managed_relid(registry, rid))
 					{
 						if (!check_managed_target_allowed(rid, channel, registry, is_subscriber))
 							ereport_unsupported_managed_ddl(rid);
@@ -3289,10 +3365,10 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 		case T_CreateTrigStmt:
 			{
 				Oid			rid = RangeVarGetRelid(castNode(CreateTrigStmt, stmt)->relation,
-												   NoLock, true);
+												   is_subscriber ? ShareRowExclusiveLock : NoLock, true);
 
 				if (rid == channel || rid == registry ||
-					(is_subscriber && list_member_oid(managed_relids, rid)))
+					(is_subscriber && is_managed_relid(registry, rid)))
 					(void) check_managed_target_allowed(rid, channel, registry, is_subscriber);
 				break;
 			}
@@ -3300,21 +3376,22 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 		case T_RuleStmt:
 			{
 				Oid			rid = RangeVarGetRelid(castNode(RuleStmt, stmt)->relation,
-												   NoLock, true);
+												   is_subscriber ? AccessExclusiveLock : NoLock, true);
 
 				if (rid == channel || rid == registry ||
-					(is_subscriber && list_member_oid(managed_relids, rid)))
+					(is_subscriber && is_managed_relid(registry, rid)))
 					(void) check_managed_target_allowed(rid, channel, registry, is_subscriber);
 				break;
 			}
 
 		case T_CreatePolicyStmt:
 			{
-				Oid			rid = RangeVarGetRelid(castNode(CreatePolicyStmt, stmt)->table,
-												   NoLock, true);
+				Oid			rid = RangeVarGetRelidExtended(castNode(CreatePolicyStmt, stmt)->table,
+														   is_subscriber ? AccessExclusiveLock : NoLock,
+														   RVR_MISSING_OK, RangeVarCallbackOwnsRelation, NULL);
 
 				if (rid == channel || rid == registry ||
-					(is_subscriber && list_member_oid(managed_relids, rid)))
+					(is_subscriber && is_managed_relid(registry, rid)))
 					(void) check_managed_target_allowed(rid, channel, registry, is_subscriber);
 				break;
 			}
@@ -3325,6 +3402,7 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 				bool		sub_override = false;
 				ListCell   *rlc;
 
+				managed_relids = read_managed_relids(registry);
 				foreach(rlc, dos->roles)
 				{
 					Oid			roleid = get_rolespec_oid(lfirst_node(RoleSpec, rlc), true);
