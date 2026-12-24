@@ -2123,6 +2123,7 @@ check_subscription_pre(Node *stmt, Oid channel, Oid registry)
 		Oid			subid;
 		Subscription *sub;
 		bool		managed;
+		bool		removing_pubs;
 		char		substream;
 		char		subtwophase;
 
@@ -2137,6 +2138,9 @@ check_subscription_pre(Node *stmt, Oid channel, Oid registry)
 			return;
 
 		managed = pub_list_has_channel_pub(sub->publications);
+		removing_pubs = as->kind == ALTER_SUBSCRIPTION_DROP_PUBLICATION ||
+			(as->kind == ALTER_SUBSCRIPTION_SET_PUBLICATION &&
+			 list_difference(sub->publications, as->publication) != NIL);
 		substream = sub->stream;
 		subtwophase = sub->twophasestate;
 		MemoryContextDelete(sub->cxt);
@@ -2210,34 +2214,60 @@ check_subscription_pre(Node *stmt, Oid channel, Oid registry)
 						 errmsg("streaming must remain off on a pg_ddlsync subscription")));
 		}
 
-		/*
-		 * Block detaching p_ddl while tables are still registered on this
-		 * subscriber; allow clean detachment once managed_tables is empty.
-		 */
-		if (((as->kind == ALTER_SUBSCRIPTION_DROP_PUBLICATION &&
-			  pub_list_has_channel_pub(as->publication)) ||
-			 (as->kind == ALTER_SUBSCRIPTION_SET_PUBLICATION &&
-			  !pub_list_has_channel_pub(as->publication))) &&
-			read_managed_relids(registry) != NIL)
+		if (removing_pubs)
+		{
+			bool		lists_channel = pub_list_has_channel_pub(as->publication);
+			bool		detach = as->kind == ALTER_SUBSCRIPTION_DROP_PUBLICATION
+				? lists_channel : !lists_channel;
+			DefElem    *refresh = find_defelem(as->options, "refresh");
+			Relation	regrel;
+			bool		empty;
+
+			/* With refresh, core will compute the remaining routes below. */
+			if (!detach && (!refresh || defGetBoolean(refresh)))
+				return;
+
+			regrel = table_open(registry, AccessShareLock);
+			empty = relation_is_empty(regrel);
+			table_close(regrel, AccessShareLock);
+			if (empty)
+				return;
+
+			if (detach)
+				ereport(ERROR,
+						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						 errmsg("cannot detach p_ddl from subscription \"%s\" while tables are registered in pg_ddlsync",
+								as->subname),
+						 errhint("Unregister or drop managed tables before detaching p_ddl.")));
 			ereport(ERROR,
 					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-					 errmsg("cannot detach p_ddl from subscription \"%s\" while tables are registered in pg_ddlsync",
+					 errmsg("cannot verify registered tables on subscription \"%s\" with refresh = false",
 							as->subname),
-					 errhint("Unregister or drop managed tables before detaching p_ddl.")));
+					 errhint("Keep the default refresh when removing publications.")));
+		}
 	}
 }
 
 static void
-sync_subscription_post(Node *stmt, Oid channel)
+sync_subscription_post(Node *stmt, Oid channel, Oid registry)
 {
-	const char *subname = NULL;
+	const char *subname;
 	Oid			subid;
 	XLogRecPtr	lsn;
+	bool		check_routes = false;
 
 	if (IsA(stmt, CreateSubscriptionStmt))
 		subname = castNode(CreateSubscriptionStmt, stmt)->subname;
 	else if (IsA(stmt, AlterSubscriptionStmt))
-		subname = castNode(AlterSubscriptionStmt, stmt)->subname;
+	{
+		AlterSubscriptionStmt *as = castNode(AlterSubscriptionStmt, stmt);
+
+		subname = as->subname;
+		check_routes = as->kind == ALTER_SUBSCRIPTION_ADD_PUBLICATION ||
+			as->kind == ALTER_SUBSCRIPTION_DROP_PUBLICATION ||
+			as->kind == ALTER_SUBSCRIPTION_SET_PUBLICATION ||
+			as->kind == ALTER_SUBSCRIPTION_REFRESH_PUBLICATION;
+	}
 	else
 		return;
 
@@ -2250,6 +2280,28 @@ sync_subscription_post(Node *stmt, Oid channel)
 
 	if (find_incoming_ddlsync_sub(InvalidOid) != subid)
 		return;
+
+	/*
+	 * Let core compute the union of the remaining publications. An error
+	 * here rolls back the publication list and its refreshed mappings.
+	 */
+	if (check_routes)
+	{
+		ListCell   *lc;
+
+		foreach(lc, read_managed_relids(registry))
+		{
+			Oid			relid = lfirst_oid(lc);
+
+			if (GetSubscriptionRelState(subid, relid, &lsn) == SUBREL_STATE_UNKNOWN)
+				ereport(ERROR,
+						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						 errmsg("subscription \"%s\" would no longer cover registered table \"%s.%s\"",
+								subname, get_namespace_name(get_rel_namespace(relid)),
+								get_rel_name(relid)),
+						 errhint("Keep a publication covering this table, or unregister it on the publisher and wait for replay before removing its last publication.")));
+		}
+	}
 
 	/* Mark ddl_channel immediately READY so no tablesync COPY runs on it */
 	if (GetSubscriptionRelState(subid, channel, &lsn) == SUBREL_STATE_INIT)
@@ -3132,7 +3184,7 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 		check_subscription_pre(stmt, channel, registry);
 		call_standard_utility(pstmt, queryString, readOnlyTree, context,
 							  params, queryEnv, dest, qc);
-		sync_subscription_post(stmt, channel);
+		sync_subscription_post(stmt, channel, registry);
 		return;
 	}
 
