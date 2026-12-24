@@ -15,7 +15,9 @@
 #include "access/table.h"
 #include "access/tableam.h"
 #include "access/transam.h"
+#include "access/tupdesc.h"
 #include "access/xact.h"
+#include "catalog/dependency.h"
 #include "catalog/index.h"
 #include "catalog/namespace.h"
 #include "catalog/objectaddress.h"
@@ -30,13 +32,16 @@
 #include "catalog/pg_proc.h"
 #include "catalog/pg_publication.h"
 #include "catalog/pg_publication_rel.h"
+#include "catalog/pg_sequence.h"
 #include "catalog/pg_subscription.h"
 #include "catalog/pg_subscription_rel.h"
 #include "commands/comment.h"
 #include "commands/defrem.h"
 #include "commands/extension.h"
+#include "commands/sequence.h"
 #include "commands/subscriptioncmds.h"
 #include "commands/tablecmds.h"
+#include "executor/executor.h"
 #include "executor/spi.h"
 #include "executor/tuptable.h"
 #include "fmgr.h"
@@ -68,6 +73,7 @@
 #include "utils/float.h"
 #include "utils/fmgroids.h"
 #include "utils/fmgrprotos.h"
+#include "utils/formatting.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
@@ -678,22 +684,6 @@ has_owned_sequence(Oid relid, AttrNumber attnum)
 	return found;
 }
 
-static const char *
-find_attr_adbin(TupleDesc desc, AttrNumber attnum)
-{
-	int			i;
-
-	if (desc->constr == NULL)
-		return NULL;
-
-	for (i = 0; i < desc->constr->num_defval; i++)
-	{
-		if (desc->constr->defval[i].adnum == attnum)
-			return desc->constr->defval[i].adbin;
-	}
-	return NULL;
-}
-
 static int
 push_ddlsync_search_path(void)
 {
@@ -884,69 +874,100 @@ append_nondefault_collation(Form_pg_attribute att, StringInfo buf)
 static char *
 generation_expression(Relation rel, AttrNumber attnum)
 {
-	const char *adbin = find_attr_adbin(RelationGetDescr(rel), attnum);
+	Node	   *expr = TupleDescGetDefault(RelationGetDescr(rel), attnum);
 
-	if (adbin == NULL)
+	if (expr == NULL)
 		elog(ERROR, "missing generation expression for attribute %d", attnum);
-	return deparse_catalog_expr(stringToNode(adbin), rel);
+	return deparse_catalog_expr(expr, rel);
 }
 
-/*
- * Format canonical SQL column definition for CREATE TABLE or ADD COLUMN.
- */
-static void
-format_column_def(Relation rel, Form_pg_attribute att, bool for_create_table,
-				  StringInfo buf)
+static DefElem *
+find_defelem(List *options, const char *name)
 {
-	Oid			relid = RelationGetRelid(rel);
-	TupleDesc	desc = RelationGetDescr(rel);
+	ListCell   *lc;
 
-	if (for_create_table &&
-		(att->attidentity != '\0' || has_owned_sequence(relid, att->attnum)))
+	foreach(lc, options)
 	{
-		if (att->attidentity != '\0')
-		{
-			appendStringInfo(buf, "%s %s GENERATED %s AS IDENTITY",
-							 quote_identifier(NameStr(att->attname)),
-							 format_type_safe(att->atttypid, att->atttypmod),
-							 att->attidentity == ATTRIBUTE_IDENTITY_ALWAYS ? "ALWAYS" : "BY DEFAULT");
-			return;
-		}
+		DefElem    *d = lfirst_node(DefElem, lc);
 
-		if (att->atttypid == INT2OID || att->atttypid == INT4OID ||
-			att->atttypid == INT8OID)
-		{
-			const char *sertype = (att->atttypid == INT2OID) ? "smallserial"
-				: (att->atttypid == INT4OID) ? "serial" : "bigserial";
+		if (strcmp(d->defname, name) == 0)
+			return d;
+	}
+	return NULL;
+}
 
-			appendStringInfo(buf, "%s %s",
-							 quote_identifier(NameStr(att->attname)),
-							 sertype);
+/* Serialize definitions only.  sequence_options() omits the live counter. */
+static void
+append_sequence_options(StringInfo buf, Oid seqid, List *changes)
+{
+	foreach_node(DefElem, opt, sequence_options(seqid))
+	{
+		if (changes != NIL && !find_defelem(changes, opt->defname))
+			continue;
+		appendStringInfoString(buf, changes == NIL ? " " : " SET ");
+		if (strcmp(opt->defname, "cycle") == 0)
+			appendStringInfoString(buf, defGetBoolean(opt) ? "CYCLE" : "NO CYCLE");
+		else
+			appendStringInfo(buf, "%s " INT64_FORMAT,
+							 asc_toupper(opt->defname, strlen(opt->defname)),
+							 defGetInt64(opt));
+	}
+}
+
+static void
+append_identity_clause(StringInfo buf, Relation rel, Form_pg_attribute att,
+					   List *changes)
+{
+	const char *mode = att->attidentity == ATTRIBUTE_IDENTITY_ALWAYS ? "ALWAYS" : "BY DEFAULT";
+	Oid			seqid;
+
+	if (changes != NIL && find_defelem(changes, "generated"))
+	{
+		appendStringInfo(buf, " SET GENERATED %s", mode);
+		if (list_length(changes) == 1)
 			return;
-		}
 	}
 
+	seqid = getIdentitySequence(rel, att->attnum, false);
+	if (changes == NIL)
+		appendStringInfo(buf, " GENERATED %s AS IDENTITY (SEQUENCE NAME %s", mode,
+						 quote_qualified_identifier(get_namespace_name(RelationGetNamespace(rel)),
+													get_rel_name(seqid)));
+	append_sequence_options(buf, seqid, changes);
+	if (changes == NIL)
+		appendStringInfoChar(buf, ')');
+}
+
+static char *
+format_default_change(const char *schema, const char *table,
+					  const char *column, Node *expr)
+{
+	return psprintf("ALTER TABLE ONLY %s.%s ALTER COLUMN %s %s",
+					quote_identifier(schema), quote_identifier(table),
+					quote_identifier(column),
+					expr ? psprintf("SET DEFAULT %s", deparse_catalog_expr(expr, NULL))
+					: "DROP DEFAULT");
+}
+
+static void
+format_column_def(Relation rel, Form_pg_attribute att, StringInfo buf)
+{
 	appendStringInfo(buf, "%s %s",
 					 quote_identifier(NameStr(att->attname)),
 					 format_type_safe(att->atttypid, att->atttypmod));
-
 	append_nondefault_collation(att, buf);
 
-	if (att->attgenerated != '\0')
-	{
+	if (att->attidentity != '\0')
+		append_identity_clause(buf, rel, att, NIL);
+	else if (att->attgenerated != '\0')
 		appendStringInfo(buf, " GENERATED ALWAYS AS (%s) %s",
 						 generation_expression(rel, att->attnum),
 						 att->attgenerated == ATTRIBUTE_GENERATED_STORED ? "STORED" : "VIRTUAL");
-	}
 	else if (att->atthasdef)
 	{
-		const char *adbin = find_attr_adbin(desc, att->attnum);
-		char	   *defstr;
+		Node	   *expr = TupleDescGetDefault(RelationGetDescr(rel), att->attnum);
 
-		if (adbin == NULL)
-			elog(ERROR, "missing default entry for attribute %d", att->attnum);
-		defstr = deparse_catalog_expr(stringToNode(adbin), NULL);
-		appendStringInfo(buf, " DEFAULT %s", defstr);
+		appendStringInfo(buf, " DEFAULT %s", deparse_catalog_expr(expr, NULL));
 	}
 }
 
@@ -1041,6 +1062,42 @@ format_add_constraint(const char *schema, const char *table, Form_pg_constraint 
 					deparse_constraintdef_safe(con->oid));
 }
 
+/*
+ * A serial column can lose its default or refer to a renamed sequence.
+ * Create the sequence before the table so the actual default resolves, then
+ * attach it after CREATE TABLE.  Identity creates its own internal sequence.
+ */
+static void
+append_owned_sequences(Oid relid, const char *schema, const char *table,
+					   StringInfo ddl, StringInfo post)
+{
+	foreach_oid(seqid, getOwnedSequences(relid))
+	{
+		Oid			owner;
+		int32		attnum;
+		HeapTuple	tup;
+		Oid			typid;
+		char	   *seqname;
+
+		if (!sequenceIsOwned(seqid, DEPENDENCY_AUTO, &owner, &attnum))
+			continue;
+		Assert(owner == relid);
+		tup = SearchSysCache1(SEQRELID, ObjectIdGetDatum(seqid));
+		if (!HeapTupleIsValid(tup))
+			elog(ERROR, "cache lookup failed for sequence %u", seqid);
+		typid = ((Form_pg_sequence) GETSTRUCT(tup))->seqtypid;
+		ReleaseSysCache(tup);
+
+		seqname = quote_qualified_identifier(schema, get_rel_name(seqid));
+		appendStringInfo(ddl, "; CREATE SEQUENCE %s AS %s", seqname,
+						 format_type_safe(typid, -1));
+		append_sequence_options(ddl, seqid, NIL);
+		appendStringInfo(post, "; ALTER SEQUENCE %s OWNED BY %s.%s.%s",
+						 seqname, quote_identifier(schema), quote_identifier(table),
+						 quote_identifier(get_attname(relid, attnum, false)));
+	}
+}
+
 static char *
 build_bootstrap_sql(Relation rel, const char *schema, const char *table)
 {
@@ -1054,14 +1111,14 @@ build_bootstrap_sql(Relation rel, const char *schema, const char *table)
 	char	   *cmt;
 	StringInfoData ddl;
 	StringInfoData post;
-	Bitmapset  *valid_nn = NULL;
 	bool		first_col = true;
 	int			i;
 
 	initStringInfo(&ddl);
-	appendStringInfo(&ddl, "CREATE SCHEMA IF NOT EXISTS %s; CREATE TABLE %s.%s (",
-					 quote_identifier(schema),
-					 quote_identifier(schema),
+	initStringInfo(&post);
+	appendStringInfo(&ddl, "CREATE SCHEMA IF NOT EXISTS %s", quote_identifier(schema));
+	append_owned_sequences(relid, schema, table, &ddl, &post);
+	appendStringInfo(&ddl, "; CREATE TABLE %s.%s (", quote_identifier(schema),
 					 quote_identifier(table));
 
 	for (i = 0; i < desc->natts; i++)
@@ -1073,27 +1130,23 @@ build_bootstrap_sql(Relation rel, const char *schema, const char *table)
 		if (!first_col)
 			appendStringInfoString(&ddl, ", ");
 		first_col = false;
-		format_column_def(rel, att, true, &ddl);
+		format_column_def(rel, att, &ddl);
 	}
 
 	/*
-	 * Declare valid NOT NULL constraints in CREATE TABLE so even serial,
-	 * identity and primary key columns keep the publisher's constraint name.
+	 * Declare valid NOT NULL constraints in CREATE TABLE so even identity
+	 * and primary key columns keep the publisher's constraint name.
 	 * NOT VALID only survives as a later ADD CONSTRAINT.
 	 */
-	initStringInfo(&post);
 	scan = begin_constraint_scan(relid);
 	while (HeapTupleIsValid(tup = systable_getnext(scan)))
 	{
 		Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(tup);
 
 		if (con->contype == CONSTRAINT_NOTNULL && con->convalidated)
-		{
-			valid_nn = bms_add_member(valid_nn, extractNotNullColumn(tup));
 			appendStringInfo(&ddl, ", CONSTRAINT %s %s",
 							 quote_identifier(NameStr(con->conname)),
 							 deparse_constraintdef_safe(con->oid));
-		}
 		else
 			appendStringInfo(&post, "; %s", format_add_constraint(schema, table, con));
 
@@ -1111,20 +1164,6 @@ build_bootstrap_sql(Relation rel, const char *schema, const char *table)
 	end_catalog_scan(scan);
 
 	appendStringInfoChar(&ddl, ')');
-
-	/* A serial column may be nullable or have a NOT VALID constraint. */
-	for (i = 0; i < desc->natts; i++)
-	{
-		Form_pg_attribute att = TupleDescAttr(desc, i);
-
-		if (!att->attisdropped && !bms_is_member(att->attnum, valid_nn) &&
-			(att->attidentity != '\0' || has_owned_sequence(relid, att->attnum)))
-			appendStringInfo(&ddl, "; ALTER TABLE ONLY %s.%s ALTER COLUMN %s DROP NOT NULL",
-							 quote_identifier(schema),
-							 quote_identifier(table),
-							 quote_identifier(NameStr(att->attname)));
-	}
-
 	appendStringInfoString(&ddl, post.data);
 	sec_indexes = list_difference_oid(RelationGetIndexList(rel), con_indexes);
 	foreach(lc, sec_indexes)
@@ -1524,6 +1563,50 @@ format_comment_sql(const char *kind_sql, const char *comment)
 					kind_sql, quote_literal_cstr(comment));
 }
 
+/*
+ * Replicated rows don't advance the subscriber's identity sequence.  A new
+ * bound can therefore reject its local counter even when the publisher did
+ * not need RESTART.  In that case alone, restart at the resulting START.
+ * Change only the local parse tree so each downstream makes its own check.
+ */
+static void
+adjust_identity_bounds(Oid relid, AlterTableCmd *cmd)
+{
+	List	   *options = castNode(List, cmd->def);
+	DefElem    *minval = find_defelem(options, "minvalue");
+	DefElem    *maxval = find_defelem(options, "maxvalue");
+	AttrNumber	attnum;
+	Relation	rel;
+	Oid			seqid;
+	Datum		data;
+	Datum		value;
+	bool		isnull;
+	int64		last;
+
+	if ((!minval && !maxval) || find_defelem(options, "restart"))
+		return;
+
+	attnum = get_attnum(relid, cmd->name);
+	if (attnum <= 0)
+		return;
+	rel = table_open(relid, NoLock);
+	seqid = getIdentitySequence(rel, attnum, true);
+	table_close(rel, NoLock);
+	if (!OidIsValid(seqid))
+		return;
+
+	/* Match AlterSequence's lock and include a never-called sequence. */
+	LockRelationOid(seqid, ShareRowExclusiveLock);
+	data = DirectFunctionCall1(pg_get_sequence_data, ObjectIdGetDatum(seqid));
+	value = GetAttributeByNum(DatumGetHeapTupleHeader(data), SEQ_COL_LASTVAL, &isnull);
+	if (isnull)
+		return;
+	last = DatumGetInt64(value);
+	if ((minval && minval->arg && last < defGetInt64(minval)) ||
+		(maxval && maxval->arg && last > defGetInt64(maxval)))
+		cmd->def = (Node *) lappend(options, makeDefElem("restart", NULL, -1));
+}
+
 static void
 run_replay_ddl(RawStmt *raw, const char *sql)
 {
@@ -1711,6 +1794,14 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 
 		forward_pubs = relation_pubnames(relid, false);
 		raw = linitial_node(RawStmt, stmts);
+		if (IsA(raw->stmt, AlterTableStmt))
+		{
+			foreach_node(AlterTableCmd, cmd, castNode(AlterTableStmt, raw->stmt)->cmds)
+			{
+				if (cmd->subtype == AT_SetIdentity)
+					adjust_identity_bounds(relid, cmd);
+			}
+		}
 		run_replay_ddl(raw, event->sql);
 
 		if (event->op == DDL_DROP_TABLE)
@@ -1911,21 +2002,6 @@ ddlsync_tableam_handler(PG_FUNCTION_ARGS)
  * Explicit Table Registration & Unregistration SQL Functions
  * -------------------------------------------------------------------------
  */
-
-static DefElem *
-find_defelem(List *options, const char *name)
-{
-	ListCell   *lc;
-
-	foreach(lc, options)
-	{
-		DefElem    *d = lfirst_node(DefElem, lc);
-
-		if (strcmp(d->defname, name) == 0)
-			return d;
-	}
-	return NULL;
-}
 
 typedef struct ReadyStream
 {
@@ -2653,6 +2729,15 @@ find_managed_rel_in_schema(List *managed_relids, Oid nspoid)
 	return InvalidOid;
 }
 
+/* A standalone RESTART only changes sequence state. */
+static bool
+identity_restart_only(AlterTableCmd *cmd)
+{
+	List	   *options = castNode(List, cmd->def);
+
+	return list_length(options) == 1 && find_defelem(options, "restart");
+}
+
 /*
  * Classify ALTER TABLE subcommands under the A / B / C model:
  * - Set B (structural changes): validated and synchronized to subscribers
@@ -2781,6 +2866,10 @@ validate_alter_table_cmds_pre(AlterTableStmt *alter, Oid relid)
 				has_sync_cmd = true;
 				break;
 
+			case AT_SetIdentity:
+				if (identity_restart_only(cmd))
+					break;
+				pg_fallthrough;
 			case AT_AddIdentity:
 			case AT_DropIdentity:
 				if (cmd->name == NULL ||
@@ -2789,18 +2878,6 @@ validate_alter_table_cmds_pre(AlterTableStmt *alter, Oid relid)
 					ereport_unsupported_managed_ddl(relid);
 				ident_cols = lappend(ident_cols, pstrdup(cmd->name));
 				has_sync_cmd = true;
-				break;
-
-			case AT_SetIdentity:
-				if (cmd->name != NULL && cmd->def != NULL &&
-					IsA(cmd->def, List) &&
-					find_defelem((List *) cmd->def, "generated") != NULL)
-				{
-					if (str_list_member(ident_cols, cmd->name))
-						ereport_unsupported_managed_ddl(relid);
-					ident_cols = lappend(ident_cols, pstrdup(cmd->name));
-					has_sync_cmd = true;
-				}
 				break;
 
 			case AT_AddConstraint:
@@ -2970,6 +3047,7 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 	Oid			relid = RelationGetRelid(rel);
 	TupleDesc	desc = RelationGetDescr(rel);
 	List	   *dropped_cons = pre->implicit_drops;
+	List	   *dropped_defaults = NIL;
 	List	   *attached_cons = NIL;
 	List	   *other_constraints = NIL;
 	bool		has_ri = false;
@@ -3078,11 +3156,9 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 		}
 		else if (cmd->subtype == AT_ColumnDefault && cmd->def == NULL)
 		{
-			char	   *sql = psprintf("ALTER TABLE ONLY %s.%s ALTER COLUMN %s DROP DEFAULT",
-									   quote_identifier(schema),
-									   quote_identifier(table),
-									   quote_identifier(cmd->name));
+			char	   *sql = format_default_change(schema, table, cmd->name, NULL);
 
+			dropped_defaults = lappend(dropped_defaults, cmd->name);
 			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
 		}
 		else if (cmd->subtype == AT_DropNotNull)
@@ -3120,7 +3196,7 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 			appendStringInfo(&sql, "ALTER TABLE ONLY %s.%s ADD COLUMN ",
 							 quote_identifier(schema),
 							 quote_identifier(table));
-			format_column_def(rel, att, false, &sql);
+			format_column_def(rel, att, &sql);
 			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql.data);
 		}
 		else if (cmd->subtype == AT_AlterColumnType)
@@ -3203,46 +3279,32 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 		if (cmd->subtype == AT_ColumnDefault && cmd->def != NULL)
 		{
 			AttrNumber	attnum = get_attnum(relid, cmd->name);
-			const char *adbin = find_attr_adbin(desc, attnum);
-			char	   *defstr;
+			Node	   *expr = TupleDescGetDefault(desc, attnum);
 			char	   *sql;
 
-			if (adbin == NULL)
-				elog(ERROR, "missing default expression for \"%s\"", cmd->name);
-			defstr = deparse_catalog_expr(stringToNode(adbin), NULL);
-			sql = psprintf("ALTER TABLE ONLY %s.%s ALTER COLUMN %s SET DEFAULT %s",
-						   quote_identifier(schema),
-						   quote_identifier(table),
-						   quote_identifier(cmd->name),
-						   defstr);
+			/* SET DEFAULT NULL can leave no pg_attrdef row. */
+			if (!expr && str_list_member(dropped_defaults, cmd->name))
+				continue;
+			sql = format_default_change(schema, table, cmd->name, expr);
 			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
 		}
-		else if (cmd->subtype == AT_AddIdentity &&
-				 !str_list_member(pre->ident_colnames, cmd->name))
+		else if ((cmd->subtype == AT_AddIdentity &&
+				  !str_list_member(pre->ident_colnames, cmd->name)) ||
+				 (cmd->subtype == AT_SetIdentity && !identity_restart_only(cmd)))
 		{
 			AttrNumber	attnum = get_attnum(relid, cmd->name);
 			Form_pg_attribute att = TupleDescAttr(desc, attnum - 1);
-			char	   *sql = psprintf("ALTER TABLE ONLY %s.%s ALTER COLUMN %s ADD GENERATED %s AS IDENTITY",
-									   quote_identifier(schema),
-									   quote_identifier(table),
-									   quote_identifier(cmd->name),
-									   att->attidentity == ATTRIBUTE_IDENTITY_ALWAYS ? "ALWAYS" : "BY DEFAULT");
+			StringInfoData sql;
 
-			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
-		}
-		else if (cmd->subtype == AT_SetIdentity &&
-				 cmd->def != NULL && IsA(cmd->def, List) &&
-				 find_defelem((List *) cmd->def, "generated") != NULL)
-		{
-			AttrNumber	attnum = get_attnum(relid, cmd->name);
-			Form_pg_attribute att = TupleDescAttr(desc, attnum - 1);
-			char	   *sql = psprintf("ALTER TABLE ONLY %s.%s ALTER COLUMN %s SET GENERATED %s",
-									   quote_identifier(schema),
-									   quote_identifier(table),
-									   quote_identifier(cmd->name),
-									   att->attidentity == ATTRIBUTE_IDENTITY_ALWAYS ? "ALWAYS" : "BY DEFAULT");
-
-			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+			initStringInfo(&sql);
+			appendStringInfo(&sql, "ALTER TABLE ONLY %s.%s ALTER COLUMN %s",
+							 quote_identifier(schema), quote_identifier(table),
+							 quote_identifier(cmd->name));
+			if (cmd->subtype == AT_AddIdentity)
+				appendStringInfoString(&sql, " ADD");
+			append_identity_clause(&sql, rel, att, cmd->subtype == AT_AddIdentity
+								   ? NIL : castNode(List, cmd->def));
+			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql.data);
 		}
 	}
 

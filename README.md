@@ -195,7 +195,7 @@ Registration and unregistration take an exclusive lock on the target table until
 
 ## Supported DDL Matrix
 
-See [migration caveats](./docs/operations.md#migration-caveats) before changing serial defaults or customizing identity sequences.
+You can change or remove a `serial` default before registration and use `SET DEFAULT NULL` on a registered column. [Identity sequence settings](./docs/operations.md#defaults-and-sequences) replicate with the column definition. Each node keeps its own sequence counter.
 
 Use `ADD CONSTRAINT ... UNIQUE USING INDEX` or `PRIMARY KEY USING INDEX` to attach an existing unique index on both nodes. A multi-action `ALTER TABLE` can also reuse the name of a constraint removed by `DROP COLUMN`.
 
