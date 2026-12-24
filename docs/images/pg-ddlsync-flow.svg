@@ -1,0 +1,172 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1280 992" width="1280" height="992" role="img" aria-labelledby="title desc">
+  <title id="title">pg_ddlsync · DDL metadata and row data in one WAL stream</title>
+  <desc id="desc">In one transaction, the publisher adds an integer column named qty to orders and inserts order 7 with quantity 3. The ProcessUtility hook writes a DDL event to ddlsync.ddl_channel, then the application writes the order. Both changes enter the publisher's WAL. The WAL sender uses pgoutput to send one logical stream. On the subscriber the ddlsync_am callback handles the channel insert and replays the schema change before the apply worker writes the order. Only the DDL channel uses the custom Table AM.</desc>
+  <defs>
+    <style>
+      text {font-family:"Segoe UI",Arial,"Liberation Sans",sans-serif;fill:#edf5ff;font-size:21px}
+      .title {font-size:31px;font-weight:700;letter-spacing:-.4px}
+      .label {font-size:18px;font-weight:700;letter-spacing:1.65px}
+      .name {font-size:24px;font-weight:700}
+      .code {font-family:"SFMono-Regular",Consolas,"Liberation Mono",monospace;font-size:22px;font-weight:700}
+      .sql {font-family:"SFMono-Regular",Consolas,"Liberation Mono",monospace;font-size:21px}
+      .tag {font-size:19px;font-weight:700}
+      .note {font-size:19px;fill:#bfd0e4}
+      .mint {fill:#6ce9c3}
+      .sky {fill:#a7d3ff}
+      .gold {fill:#ffca88}
+      .mid {text-anchor:middle}
+      .right {text-anchor:end}
+      .dark {fill:#0b1725}
+      .frame {fill:#122236;stroke:#46627d;stroke-width:1.7}
+      .native {fill:#1e334a;stroke:#50799f;stroke-width:1.7}
+      .channel {fill:#113a37;stroke:#38b69a;stroke-width:1.8}
+      .wal {fill:#30271e;stroke:#b28550;stroke-width:1.8}
+      .wire {fill:none;stroke-width:3;stroke-linecap:round;stroke-linejoin:round}
+      .icon {fill:none;stroke:currentColor;stroke-width:2.4;stroke-linecap:round;stroke-linejoin:round}
+      .green {stroke:#62dfbe}
+      .blue {stroke:#91bde8}
+      .amber {stroke:#f4b86c}
+    </style>
+    <g id="db" class="icon" color="#a7d3ff">
+      <ellipse cx="18" cy="7" rx="16" ry="6"/>
+      <path d="M2 7v22c0 8 32 8 32 0V7M2 18c0 8 32 8 32 0"/>
+    </g>
+    <g id="sheet" class="icon" color="#6ce9c3">
+      <path d="M1 8v27h24M7 1h17l8 8v20H7ZM24 1v8h8M13 15h13M13 21h9"/>
+    </g>
+    <g id="table" class="icon" color="#a7d3ff">
+      <rect x="1" y="3" width="36" height="30" rx="4"/>
+      <path d="M1 13h36M1 23h36M17 13v20"/>
+    </g>
+    <g id="records" class="icon" color="#ffca88">
+      <rect x="1" y="4" width="36" height="22" rx="3"/>
+      <path d="M13 5v20M25 5v20M6 31h26"/>
+    </g>
+    <g id="ddl-table">
+      <rect width="540" height="66" rx="11" class="channel"/>
+      <use xlink:href="#sheet" x="24" y="15"/>
+      <text x="74" y="41" class="code mint">ddlsync.ddl_channel</text>
+      <rect x="349" y="7" width="174" height="52" rx="8" fill="#6ce9c3"/>
+      <text x="436" y="27" class="mid dark" style="font-size:16px;font-weight:700;letter-spacing:1.3px">CUSTOM AM</text>
+      <text x="436" y="49" class="code dark mid" style="font-size:21px">ddlsync_am</text>
+    </g>
+    <g id="orders-table">
+      <rect width="540" height="66" rx="11" class="native"/>
+      <use xlink:href="#table" x="25" y="15"/>
+      <text x="82" y="41" class="code sky">orders</text>
+      <rect x="349" y="7" width="174" height="52" rx="8" fill="#294a69" stroke="#628eb3" stroke-width="1.5"/>
+      <text x="436" y="27" class="mid sky" style="font-size:16px;font-weight:700;letter-spacing:1.3px">BUILT-IN AM</text>
+      <text x="436" y="49" class="code sky mid" style="font-size:21px">heap</text>
+    </g>
+    <g id="one">
+      <circle r="15" fill="#6ce9c3"/>
+      <text x="0" y="7" class="tag mid dark">1</text>
+    </g>
+    <g id="two">
+      <circle r="15" fill="#a7d3ff"/>
+      <text x="0" y="7" class="tag mid dark">2</text>
+    </g>
+  </defs>
+
+  <rect width="1280" height="992" rx="20" fill="#0c1522"/>
+  <text x="26" y="44" class="title"><tspan class="mint">pg_ddlsync</tspan><tspan dx="8">· One WAL stream for DDL and data</tspan></text>
+  <path class="wire green" d="M858 35h38m-9-7 9 7-9 7"/>
+  <text x="908" y="42" class="tag mint">DDL metadata</text>
+  <path class="wire blue" d="M1081 35h38m-9-7 9 7-9 7"/>
+  <text x="1131" y="42" class="tag sky">Row data</text>
+
+  <!-- Both changes originate in a single transaction on the registered table. -->
+  <rect x="24" y="69" width="1232" height="510" rx="17" class="frame"/>
+  <use xlink:href="#db" x="47" y="87"/>
+  <text x="97" y="114" class="name">PostgreSQL publisher</text>
+  <text x="1231" y="113" class="note right">Registered table · orders (id) · One transaction</text>
+  <path d="M48 134H1232" stroke="#39536e" stroke-width="1.6"/>
+  <g id="sql">
+    <use xlink:href="#one" x="77" y="167"/>
+    <text x="107" y="174" class="sql"><tspan class="mint">ALTER TABLE</tspan> orders <tspan class="mint">ADD COLUMN</tspan> qty int;</text>
+    <use xlink:href="#two" x="731" y="167"/>
+    <text x="761" y="174" class="sql"><tspan class="sky">INSERT INTO</tspan> orders <tspan class="sky">VALUES</tspan> (7, 3);</text>
+    <path class="wire green" d="M324 187v44m-7-9 7 9 7-9"/>
+    <text x="341" y="216" class="tag mint">ProcessUtility hook</text>
+    <path class="wire blue" d="M956 187v44m-7-9 7 9 7-9"/>
+    <text x="973" y="216" class="tag sky">Native insert</text>
+    <use xlink:href="#ddl-table" x="54" y="237"/>
+    <use xlink:href="#orders-table" x="686" y="237"/>
+  </g>
+
+  <!-- WAL records are shown in transaction order. Other records are omitted. -->
+  <g id="wal-stream">
+    <rect x="46" y="351" width="1188" height="146" rx="14" class="wal"/>
+    <use xlink:href="#records" transform="translate(67 361) scale(.82)"/>
+    <text x="111" y="383" class="label gold">WAL STREAM</text>
+    <path d="M282 378H995m-9-6 9 6-9 6" class="wire amber" style="stroke-width:2"/>
+    <text x="1212" y="384" class="tag gold right">Increasing LSN</text>
+    <path class="wire green" d="M324 303v44m-7-9 7 9 7-9"/>
+    <text x="341" y="334" class="note mint">Write event via heapam</text>
+    <path class="wire blue" d="M956 303v44m-7-9 7 9 7-9"/>
+    <text x="973" y="334" class="note sky">Write row via heapam</text>
+    <g fill="#f4b86c"><circle cx="79" cy="442" r="3"/><circle cx="91" cy="442" r="3"/><circle cx="103" cy="442" r="3"/></g>
+    <path class="wire amber" d="M118 442h39m-9-7 9 7-9 7"/>
+    <rect x="165" y="400" width="425" height="82" rx="10" class="channel"/>
+    <use xlink:href="#one" x="195" y="425"/>
+    <text x="378" y="432" class="mid mint tag">DDL event in ddl_channel</text>
+    <text x="378" y="464" class="sql mid">ADD COLUMN qty integer</text>
+    <path class="wire amber" d="M600 442h53m-9-7 9 7-9 7"/>
+    <rect x="662" y="400" width="400" height="82" rx="10" class="native"/>
+    <use xlink:href="#two" x="692" y="425"/>
+    <text x="862" y="432" class="mid sky tag">Row in orders</text>
+    <text x="862" y="464" class="sql mid">id = 7, qty = 3</text>
+    <path class="wire amber" d="M1070 442h45m-9-7 9 7-9 7"/>
+    <text x="1170" y="450" class="code gold mid">COMMIT</text>
+  </g>
+  <path class="wire amber" d="M640 497v22m-7-9 7 9 7-9"/>
+  <rect x="334" y="524" width="612" height="43" rx="10" class="wal"/>
+  <text x="640" y="553" class="mid gold" style="font-weight:700">WAL sender · Logical decoding with pgoutput</text>
+
+  <!-- One logical stream connects the sender and the native apply worker. -->
+  <rect x="24" y="637" width="1232" height="333" rx="17" class="frame"/>
+  <path class="wire amber" d="M640 567v85m-7-9 7 9 7-9"/>
+  <text x="617" y="615" class="right gold" style="font-weight:700">One subscription · One logical stream</text>
+  <text x="664" y="615" class="code gold" style="font-size:20px">p_ddl + p_biz</text>
+
+  <g id="subscriber">
+    <use xlink:href="#db" x="47" y="661"/>
+    <text x="97" y="688" class="name">PostgreSQL subscriber</text>
+    <rect x="448" y="658" width="384" height="50" rx="10" class="native"/>
+    <text x="640" y="691" class="name mid">Apply worker</text>
+    <text x="1229" y="688" class="note right">Apply in WAL order</text>
+    <path class="wire green" d="M554 708v22H324v26m-7-9 7 9 7-9"/>
+    <path class="wire blue" d="M726 708v22H956v26m-7-9 7 9 7-9"/>
+    <text x="307" y="736" class="tag mint right">p_ddl · DDL event</text>
+    <text x="973" y="736" class="tag sky">p_biz · Order row</text>
+    <use xlink:href="#ddl-table" x="54" y="762"/>
+    <use xlink:href="#orders-table" x="686" y="762"/>
+    <path class="wire green" d="M324 828v32m-7-9 7 9 7-9"/>
+    <text class="mint tag" x="342" y="854">channel_insert()</text>
+    <path class="wire blue" d="M956 828v32m-7-9 7 9 7-9"/>
+    <text class="sky tag" x="974" y="854">Native heap insert</text>
+    <g id="apply-ddl">
+      <rect x="54" y="866" width="540" height="84" rx="10" fill="#10292f" stroke="#3a9d8b" stroke-width="1.6"/>
+      <use xlink:href="#one" x="84" y="908"/>
+      <text x="117" y="901" class="mint" style="font-weight:700">Replay ALTER TABLE</text>
+      <text x="117" y="930" class="note">Add qty to orders</text>
+      <rect x="362" y="886" width="90" height="44" rx="5" fill="#294a69" stroke="#5181ac" stroke-width="1.5"/>
+      <rect x="460" y="886" width="108" height="44" rx="5" fill="#113a37" stroke="#62dfbe" stroke-width="1.8" stroke-dasharray="6 4"/>
+      <text x="407" y="915" class="mid code sky">id</text>
+      <text x="514" y="915" class="mid code mint">+ qty</text>
+    </g>
+    <path class="wire amber" d="M606 908h68m-9-7 9 7-9 7"/>
+    <g id="apply-row">
+      <rect x="686" y="866" width="540" height="84" rx="10" fill="#15334a" stroke="#5487b6" stroke-width="1.6"/>
+      <use xlink:href="#two" x="716" y="908"/>
+      <text x="749" y="901" class="sky" style="font-weight:700">Insert the order</text>
+      <text x="749" y="930" class="note">Use the new schema</text>
+      <text x="1047" y="896" class="mid code sky">id</text>
+      <text x="1147" y="896" class="mid code mint">qty</text>
+      <rect x="997" y="905" width="200" height="34" rx="5" fill="#294a69" stroke="#5181ac" stroke-width="1.5"/>
+      <path d="M1097 906v32" stroke="#5984a9" stroke-width="1.5"/>
+      <text x="1047" y="929" class="mid code">7</text>
+      <text x="1147" y="929" class="mid code">3</text>
+    </g>
+  </g>
+</svg>
