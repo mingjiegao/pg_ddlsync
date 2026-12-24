@@ -15,23 +15,67 @@ Lightweight, zero-core-patch, trigger-free incremental DDL replication for Postg
 
 ---
 
-## Quick Start
+## Installation
 
-### 1. One-Time Setup on Publisher and Subscriber
+Place the extension under `contrib/pg_ddlsync` in a configured and built PostgreSQL 19 source tree. From its root, build and install on every server with an OS account that can write to the PostgreSQL installation.
+
+```sh
+make -C contrib/pg_ddlsync
+make -C contrib/pg_ddlsync install
+```
+
+Set these values in `postgresql.conf` on each node. Append `pg_ddlsync` to any existing preload list. Allow enough replication slots, WAL senders and logical replication workers for your subscriptions and initial table copies.
+
+```ini
+wal_level = logical
+shared_preload_libraries = 'pg_ddlsync'
+track_activities = on
+```
+
+**Restart PostgreSQL** on each server. A configuration reload alone cannot load the extension. Check for `logical`, `on` and one row naming the loaded module.
 
 ```sql
--- On Publisher:
-CREATE EXTENSION pg_ddlsync;
-CREATE PUBLICATION p_biz FOR ALL TABLES;
+SHOW wal_level;
+SHOW track_activities;
+SELECT module_name FROM pg_get_loaded_modules() WHERE module_name = 'pg_ddlsync';
+```
 
--- On Subscriber:
+## Quick Start
+
+Use two fresh databases on different servers. Run setup, registration and unregistration as a database superuser. Ordinary table migrations can run as the table owner. The subscription connects back to the publisher as a role with `LOGIN`, `REPLICATION`, database access and read access for any initial copies. Configure authentication for that role before creating the subscription.
+
+### 1. Connect the two nodes
+
+On both databases, install the extension before creating the business publication. This creates the `p_ddl` publication automatically.
+
+```sql
 CREATE EXTENSION pg_ddlsync;
+```
+
+On the publisher, publish the business tables.
+
+```sql
+CREATE PUBLICATION p_biz FOR ALL TABLES;
+```
+
+On the subscriber, replace the connection details below with the publisher address, database and replication role. Subscribe to both publications in **one subscription**.
+
+```sql
 CREATE SUBSCRIPTION sub_demo
-    CONNECTION 'host=127.0.0.1 port=5432 dbname=postgres'
+    CONNECTION 'host=publisher port=5432 dbname=postgres user=repl'
     PUBLICATION p_ddl, p_biz;
 ```
 
-### 2. Create, Register, and Evolve Tables on Publisher Only
+From the extension repository root, use administrator connection strings for `PUBLISHER` and `SUBSCRIBER`.
+
+```sh
+psql -X -d "$PUBLISHER" -f tools/status.sql
+psql -X -d "$SUBSCRIBER" -f tools/status.sql
+```
+
+Wait for `sub_demo` to be streaming on the publisher. On the subscriber, check for a running worker, both requested publications and a ready `ddlsync.ddl_channel` mapping. For existing tables or cascades, [check each link before registration](./docs/operations.md#before-registration).
+
+### 2. Create, register and evolve a table on the publisher
 
 ```sql
 CREATE SCHEMA app;
@@ -57,7 +101,9 @@ ALTER TABLE app.orders RENAME COLUMN amount TO price;
 ALTER TABLE app.orders RENAME TO vip_orders;
 ```
 
-### 3. Query Subscriber
+### 3. Verify the subscriber
+
+Wait for replay. On the subscriber, the status report should show `app.vip_orders` as registered and ready. Then query the rows.
 
 ```sql
 SELECT * FROM app.vip_orders ORDER BY id;
@@ -71,23 +117,7 @@ SELECT * FROM app.vip_orders ORDER BY id;
 (2 rows)
 ```
 
----
-
-## Installation
-
-Build and install from the PostgreSQL 19 source tree:
-
-```sh
-make -C contrib/pg_ddlsync
-make -C contrib/pg_ddlsync install
-```
-
-Enable `pg_ddlsync` and logical WAL level in `postgresql.conf` on each node:
-
-```ini
-wal_level = logical
-shared_preload_libraries = 'pg_ddlsync'
-```
+For day-to-day checks, [inspect replication](./tools/status.sql), [compare schemas](./tools/schema.sql) or [preview channel cleanup](./tools/cleanup.sql). The [operations guide](./docs/operations.md) covers usage and recovery.
 
 ---
 
