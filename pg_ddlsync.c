@@ -63,6 +63,7 @@
 #include "utils/array.h"
 #include "utils/backend_status.h"
 #include "utils/builtins.h"
+#include "utils/float.h"
 #include "utils/fmgroids.h"
 #include "utils/fmgrprotos.h"
 #include "utils/guc.h"
@@ -593,6 +594,31 @@ push_ddlsync_search_path(void)
 	return nestlevel;
 }
 
+/*
+ * ruleutils prints typed constants using the session's output functions.
+ * Use the same portable formats as logical replication for both deparsing
+ * and replay. The caller restores all settings at this GUC nest level.
+ */
+static int
+push_ddlsync_sql_settings(void)
+{
+	int			nestlevel = push_ddlsync_search_path();
+
+	if (DateStyle != USE_ISO_DATES || DateOrder != DATEORDER_YMD)
+		(void) set_config_option("DateStyle", "ISO, YMD",
+								 PGC_USERSET, PGC_S_SESSION,
+								 GUC_ACTION_SAVE, true, 0, false);
+	if (IntervalStyle != INTSTYLE_POSTGRES)
+		(void) set_config_option("IntervalStyle", "postgres",
+								 PGC_USERSET, PGC_S_SESSION,
+								 GUC_ACTION_SAVE, true, 0, false);
+	if (extra_float_digits < 3)
+		(void) set_config_option("extra_float_digits", "3",
+								 PGC_USERSET, PGC_S_SESSION,
+								 GUC_ACTION_SAVE, true, 0, false);
+	return nestlevel;
+}
+
 static char *
 format_type_safe(Oid typid, int32 typmod)
 {
@@ -614,7 +640,7 @@ format_type_safe(Oid typid, int32 typmod)
 static char *
 deparse_catalog_expr(Node *expr, Relation rel)
 {
-	int			nestlevel = push_ddlsync_search_path();
+	int			nestlevel = push_ddlsync_sql_settings();
 	char	   *res = NULL;
 
 	PG_TRY();
@@ -636,7 +662,7 @@ deparse_catalog_expr(Node *expr, Relation rel)
 static char *
 deparse_constraintdef_safe(Oid conoid)
 {
-	int			nestlevel = push_ddlsync_search_path();
+	int			nestlevel = push_ddlsync_sql_settings();
 	char	   *condef = NULL;
 
 	PG_TRY();
@@ -655,7 +681,7 @@ deparse_constraintdef_safe(Oid conoid)
 static char *
 deparse_indexdef_safe(Oid idxoid)
 {
-	int			nestlevel = push_ddlsync_search_path();
+	int			nestlevel = push_ddlsync_sql_settings();
 	char	   *idxdef = NULL;
 
 	PG_TRY();
@@ -1499,7 +1525,7 @@ channel_insert(Relation rel, TupleTableSlot *slot, CommandId cid,
 	event.table = TextDatumGetCString(read_field(slot, CHANNEL_TABLE));
 	event.sql = TextDatumGetCString(read_field(slot, CHANNEL_SQL));
 
-	nestlevel = push_ddlsync_search_path();
+	nestlevel = push_ddlsync_sql_settings();
 	PG_TRY();
 	{
 		apply_event(rel, slot, &event, op);
