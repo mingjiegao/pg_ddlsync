@@ -1563,7 +1563,9 @@ channel_insert(Relation rel, TupleTableSlot *slot, CommandId cid,
 	slot->tts_tableOid = RelationGetRelid(rel);
 	ItemPointerSetInvalid(&slot->tts_tid);
 
-	if (!ddlsync_enabled || !subscription_matches(publications))
+	/* Disabling local capture must never acknowledge a matching event
+	 * without applying it. Pause the whole stream via ALTER SUBSCRIPTION. */
+	if (!subscription_matches(publications))
 		return;
 
 	event.origin = TextDatumGetCString(read_field(slot, CHANNEL_ORIGIN));
@@ -3008,6 +3010,40 @@ lock_ddl_target(RangeVar *rv, bool index, LOCKMODE mode, bool drop)
 	return OidIsValid(target.heap_oid) ? target.heap_oid : oid;
 }
 
+/*
+ * Like RenameRelation(), accept either spelling for a relation rename.
+ * The callback resolves pg_index and locks the heap before the index,
+ * including when the user spelled the command ALTER TABLE.
+ */
+static Oid
+lock_rename_target(RenameStmt *stmt, const char **index_name)
+{
+	DDLTarget	target = {0};
+	LOCKMODE	mode = stmt->renameType == OBJECT_INDEX
+		? ShareUpdateExclusiveLock : AccessExclusiveLock;
+	Oid			oid;
+
+	if (stmt->renameType == OBJECT_TABLE || stmt->renameType == OBJECT_INDEX)
+		target.heap_lock = AccessShareLock;
+
+	for (;;)
+	{
+		oid = RangeVarGetRelidExtended(stmt->relation, mode, RVR_MISSING_OK,
+									   lock_ddl_heap, &target);
+		if (OidIsValid(target.heap_oid))
+		{
+			*index_name = stmt->relation->relname;
+			return target.heap_oid;
+		}
+		if (!OidIsValid(oid) || mode == AccessExclusiveLock)
+			return oid;
+
+		/* ALTER INDEX was used to rename a table. Retry at core's level. */
+		UnlockRelationOid(oid, mode);
+		mode = AccessExclusiveLock;
+	}
+}
+
 static void
 ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 					   bool readOnlyTree, ProcessUtilityContext context,
@@ -3193,7 +3229,7 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 			{
 				RenameStmt *r = castNode(RenameStmt, stmt);
 				Oid			relid = InvalidOid;
-				char	   *old_idxname = NULL;
+				const char *old_idxname = NULL;
 
 				if (r->renameType == OBJECT_SCHEMA)
 				{
@@ -3223,15 +3259,7 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 				}
 
 				if (r->relation != NULL)
-				{
-					bool		index = r->renameType == OBJECT_INDEX;
-
-					relid = lock_ddl_target(r->relation, index,
-											index ? ShareUpdateExclusiveLock : AccessExclusiveLock,
-											false);
-					if (index)
-						old_idxname = r->relation->relname;
-				}
+					relid = lock_rename_target(r, &old_idxname);
 
 				if (!OidIsValid(relid) ||
 					(relid != channel && relid != registry &&
@@ -3256,7 +3284,12 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 										  params, queryEnv, dest, qc);
 					CommandCounterIncrement();
 
-					if (r->renameType == OBJECT_TABLE)
+					if (old_idxname != NULL)
+						sql = psprintf("ALTER INDEX %s.%s RENAME TO %s",
+									   quote_identifier(schema),
+									   quote_identifier(old_idxname),
+									   quote_identifier(r->newname));
+					else if (r->renameType == OBJECT_TABLE || r->renameType == OBJECT_INDEX)
 						sql = psprintf("ALTER TABLE ONLY %s.%s RENAME TO %s",
 									   quote_identifier(schema),
 									   quote_identifier(table),
@@ -3267,16 +3300,11 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 									   quote_identifier(table),
 									   quote_identifier(r->subname),
 									   quote_identifier(r->newname));
-					else if (r->renameType == OBJECT_TABCONSTRAINT)
+					else
 						sql = psprintf("ALTER TABLE ONLY %s.%s RENAME CONSTRAINT %s TO %s",
 									   quote_identifier(schema),
 									   quote_identifier(table),
 									   quote_identifier(r->subname),
-									   quote_identifier(r->newname));
-					else
-						sql = psprintf("ALTER INDEX %s.%s RENAME TO %s",
-									   quote_identifier(schema),
-									   quote_identifier(old_idxname),
 									   quote_identifier(r->newname));
 
 					emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
@@ -3702,7 +3730,7 @@ _PG_init(void)
 				 errmsg("pg_ddlsync must be loaded via shared_preload_libraries")));
 
 	DefineCustomBoolVariable("pg_ddlsync.enabled",
-							 "Enable pg_ddlsync DDL tracking and subscriber replay.",
+							 "Enable pg_ddlsync local DDL capture and guards. Subscribed events always replay.",
 							 NULL, &ddlsync_enabled, true, PGC_SUSET, 0,
 							 NULL, NULL, NULL);
 
