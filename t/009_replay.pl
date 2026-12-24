@@ -82,6 +82,29 @@ is($sub->safe_psql('postgres',
 	q{SELECT to_regclass('qty_v3'), to_regclass('orders'), max(id) FROM heartbeat}),
 	'|orders|2', 'DROP, table renames and unrelated DML all reach the subscriber');
 
+# Pin the number of events independently of whether replay succeeds.
+my $events = q{SELECT count(*) FROM ddlsync.ddl_channel WHERE op_type = 'ddl'};
+my $before = $pub->safe_psql('postgres', $events);
+$pub->safe_psql('postgres', 'ALTER TABLE orders SET (fillfactor = 75)');
+is($pub->safe_psql('postgres', q{
+SELECT reloptions FROM pg_class WHERE oid = 'orders'::regclass}), '{fillfactor=75}',
+	'local storage change executes');
+is($pub->safe_psql('postgres', $events), $before, 'local command emits no event');
+$pub->safe_psql('postgres', q{
+ALTER TABLE orders ADD COLUMN tax int DEFAULT 1, ADD COLUMN note text;
+ALTER TABLE orders RENAME COLUMN note TO memo;
+});
+$pub->wait_for_catchup('s');
+is($pub->safe_psql('postgres', $events), $before + 3,
+	'two subcommands and one rename emit exactly three events');
+is($sub->safe_psql('postgres', $columns), "id\nqty\nprice\ntax\nmemo",
+	'replay creates the columns before renaming one');
+$pub->safe_psql('postgres', 'CREATE SCHEMA other');
+my ($failed) = $pub->psql('postgres', 'ALTER TABLE orders SET SCHEMA other');
+isnt($failed, 0, 'unsupported schema move fails');
+is($pub->safe_psql('postgres', $events), $before + 3,
+	'a rejected change emits no event');
+
 # Local TRUNCATE is a data operation, but can still break replication.
 $sub->safe_psql('postgres', 'CREATE TABLE scratch (n int); INSERT INTO scratch VALUES (1)');
 for my $tables ('orders', 'scratch, orders')

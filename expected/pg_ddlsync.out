@@ -110,6 +110,7 @@ SELECT relid::regclass FROM ddlsync.managed_tables;
 -- Reject duplicate registration
 SELECT ddlsync.register_table('app.orders');
 ERROR:  table "app.orders" is already registered in pg_ddlsync
+HINT:  To enroll a new subscriber, call ddlsync.refresh_table() on the publisher.
 -- Supported tracked DDLs on registered table (including custom ENUM & DO blocks)
 ALTER TABLE app.orders
     ADD COLUMN amount int DEFAULT 10,
