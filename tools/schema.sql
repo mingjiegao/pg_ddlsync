@@ -44,11 +44,23 @@ CROSS JOIN LATERAL (
     SELECT 'column ' || quote_ident(a.attname), p.key, p.val
     FROM pg_attribute a
     LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+    -- A converted serial column can still own its old sequence.
+    LEFT JOIN (pg_depend dep JOIN pg_sequence s ON s.seqrelid = dep.objid)
+        ON a.attidentity <> '' AND dep.deptype = 'i'
+        AND dep.refclassid = 'pg_class'::regclass AND dep.refobjid = a.attrelid
+        AND dep.refobjsubid = a.attnum AND dep.classid = 'pg_class'::regclass
+        AND dep.objsubid = 0
     CROSS JOIN LATERAL (VALUES
         ('type', format_type(a.atttypid, a.atttypmod)),
         ('not null', a.attnotnull::text),
         ('collation', nullif(a.attcollation, 0)::regcollation::text),
         ('identity', CASE a.attidentity WHEN 'a' THEN 'always' WHEN 'd' THEN 'by default' END),
+        ('identity start', s.seqstart::text),
+        ('identity increment', s.seqincrement::text),
+        ('identity minvalue', s.seqmin::text),
+        ('identity maxvalue', s.seqmax::text),
+        ('identity cache', s.seqcache::text),
+        ('identity cycle', s.seqcycle::text),
         (CASE a.attgenerated WHEN 's' THEN 'generated stored' WHEN 'v' THEN 'generated virtual'
               ELSE 'default' END, pg_get_expr(ad.adbin, ad.adrelid))
     ) p(key, val)
