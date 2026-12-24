@@ -29,14 +29,14 @@ The report is read-only. It shows the incoming channel subscription, local table
 
 ## Existing databases
 
-Install the extension on both nodes. Before creating or changing the subscription, check whether the publisher already exports tables in the `ddlsync` schema.
+Run `CREATE EXTENSION pg_ddlsync;` on both nodes. Installation automatically excludes the channel and registry from existing `FOR ALL TABLES` publications. Existing exclusions, options and sequence membership stay in place. If a publication named `p_ddl` already contains other objects, resolve the naming conflict before installation.
+
+To verify membership on the publisher, expect only `p_ddl` with `ddl_channel`.
 
 ```sql
 SELECT pubname, tablename FROM pg_publication_tables
 WHERE schemaname = 'ddlsync' ORDER BY 1, 2;
 ```
-
-Expect only `p_ddl` with `ddl_channel`. A `FOR ALL TABLES` publication created **before** the extension can include both internal tables. Attaching it as-is can cause initial copy errors and prevent registration. For a single plain `FOR ALL TABLES` publication named `p_biz` with no exclusions or sequences, run `ALTER PUBLICATION p_biz SET ALL TABLES;` on the publisher after installing the extension. The hook adds the exclusions. Check the result again. This command replaces the membership list. Preserve existing exclusions and sequence selections if your publication has any. If multiple publications include internal tables, resolve their membership before attaching the channel.
 
 - For an existing subscription, [attach `p_ddl`](../README.md#common-topologies) to the same subscription. Keep the default refresh.
 - For a new subscription to a populated table, create the matching table on the subscriber before subscribing and let PostgreSQL copy the data.
@@ -61,12 +61,10 @@ For A → B → C, run these checks for A → B and again for B → C, using B's
 
 ## Migration caveats
 
-Check these changes before running a migration. Attaching an existing index can stop replay. Other changes can leave different definitions even when the worker reports zero errors.
+Check these changes before running a migration. Sequence definitions can differ even when the worker reports zero errors.
 
 | Change | What to do |
 | --- | --- |
-| Convert a unique index to a constraint | Prefer `ADD CONSTRAINT code_uq UNIQUE (code)` from the start. With an existing index named `code_uq`, `ADD CONSTRAINT code_uq UNIQUE USING INDEX code_uq` can stop replay because the subscriber tries to create a second index with the same name. |
-| Drop a column and reuse the name of its dependent constraint | Use two `ALTER TABLE` statements in one transaction. A single statement can leave the replacement constraint missing on the subscriber. |
 | Remove a column default | Use `DROP DEFAULT`. On an ordinary column, `SET DEFAULT NULL` can fail with `missing default expression`. |
 | Override or remove a `serial` default | Register the empty table first, then change the default. Automatic table creation can otherwise restore `nextval(...)` on the subscriber. |
 | Customize an identity sequence | Compare `start_value`, `increment_by` and `cache_size` in `pg_sequences` on both nodes. Bootstrap and incremental changes can leave different sequence options even when row values match. The schema report omits sequence options and current values. |
