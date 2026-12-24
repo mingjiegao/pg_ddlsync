@@ -59,3 +59,18 @@ FROM public.invoice WHERE id IN (1, 2) ORDER BY id;
 ```
 
 A corrected default changes future inserts. Check for earlier backfill differences even if the reports now match.
+
+## Retain channel history
+
+Run cleanup separately on each publisher and transit node. The first command previews the number of eligible events. The second deletes them.
+
+```sh
+psql -X -d publisher -v retention='7 days' -f tools/cleanup.sql
+psql -X -d publisher -v retention='7 days' -v apply=on -f tools/cleanup.sql
+```
+
+Retention defaults to seven days. Use a finite positive interval. Each run computes its own cutoff from the database clock. Only rows with `stored_at` **earlier than** the cutoff qualify. Rows exactly at the boundary stay. New rows can age into eligibility between preview and deletion. Autovacuum can reclaim space after deletion.
+
+Choose a window long enough to diagnose outages and export any events you still need to inspect. The remaining rows describe events written locally within the window. Cleanup leaves registrations and business tables intact. It does not send channel deletes downstream.
+
+Subscribers read changes from WAL. A lagging or disconnected subscriber can catch up after cleanup if its slot still retains the necessary WAL. Inspect `confirmed_flush_lsn` and `wal_status` with the status report. Removing history does not advance slots or free WAL pinned by a slot. A missing slot or lost WAL requires resynchronization. Retaining old channel rows cannot recover that stream or initialize a new subscriber.
