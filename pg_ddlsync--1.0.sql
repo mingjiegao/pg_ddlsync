@@ -29,6 +29,14 @@ CREATE TABLE ddlsync.managed_tables (
     registered_at timestamptz NOT NULL DEFAULT now()
 );
 
+-- Cover FOR ALL TABLES publications created before the extension.
+CREATE FUNCTION ddlsync._exclude_internal_tables() RETURNS void
+AS 'MODULE_PATHNAME', 'ddlsync_exclude_internal_tables'
+LANGUAGE C;
+
+SELECT ddlsync._exclude_internal_tables();
+DROP FUNCTION ddlsync._exclude_internal_tables();
+
 -- Persistent per-database random node identity (immune to initdb templates / basebackups)
 DO $$
 DECLARE

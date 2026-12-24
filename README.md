@@ -195,7 +195,9 @@ Registration and unregistration take an exclusive lock on the target table until
 
 ## Supported DDL Matrix
 
-See [migration caveats](./docs/operations.md#migration-caveats) before attaching existing indexes to constraints, reusing constraint names, changing serial defaults or customizing identity sequences.
+See [migration caveats](./docs/operations.md#migration-caveats) before changing serial defaults or customizing identity sequences.
+
+Use `ADD CONSTRAINT ... UNIQUE USING INDEX` or `PRIMARY KEY USING INDEX` to attach an existing unique index on both nodes. A multi-action `ALTER TABLE` can also reuse the name of a constraint removed by `DROP COLUMN`.
 
 On a registered table with existing rows, `ADD COLUMN` backfills and implicit `ALTER COLUMN ... TYPE` conversions must be immutable. Both nodes evaluate these expressions independently. For example, `DEFAULT now()` can produce different timestamps, and converting `date` to `timestamptz` depends on the session time zone. The check includes defaults inherited from domains.
 

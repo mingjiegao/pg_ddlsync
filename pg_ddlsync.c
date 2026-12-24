@@ -85,6 +85,7 @@ PG_MODULE_MAGIC_EXT(
 );
 
 PG_FUNCTION_INFO_V1(ddlsync_tableam_handler);
+PG_FUNCTION_INFO_V1(ddlsync_exclude_internal_tables);
 PG_FUNCTION_INFO_V1(ddlsync_register_table);
 PG_FUNCTION_INFO_V1(ddlsync_unregister_table);
 PG_FUNCTION_INFO_V1(ddlsync_refresh_table);
@@ -160,7 +161,7 @@ typedef struct AlterTablePreInfo
 	List	   *ident_colnames;
 	List	   *connames;
 	List	   *unvalidated;
-	char	  **notnull_names;	/* indexed by attribute number */
+	List	   *implicit_drops;
 } AlterTablePreInfo;
 
 /*
@@ -243,6 +244,66 @@ ddlsync_registry_oid(void)
 	Oid			nsp = ddlsync_ext_nspoid();
 
 	return OidIsValid(nsp) ? get_relname_relid(DDLSYNC_REGISTRY, nsp) : InvalidOid;
+}
+
+/*
+ * Existing FOR ALL TABLES publications predate our utility hook. Add just
+ * the two exclusions, leaving their other memberships and options intact.
+ * Use the core mapping helper for dependencies and relcache invalidation.
+ */
+Datum
+ddlsync_exclude_internal_tables(PG_FUNCTION_ARGS)
+{
+	PublicationRelInfo channel = {.except = true};
+	PublicationRelInfo registry = {.except = true};
+	AlterPublicationStmt *stmt = makeNode(AlterPublicationStmt);
+	List	   *pubids;
+	Oid			reserved;
+	ListCell   *lc;
+
+	if (!creating_extension || !superuser())
+		elog(ERROR, "pg_ddlsync installation helper called outside installation");
+
+	channel.relation = table_open(ddlsync_channel_oid(), NoLock);
+	registry.relation = table_open(ddlsync_registry_oid(), NoLock);
+	stmt->for_all_tables = true;
+	pubids = GetAllTablesPublications();
+	reserved = get_publication_oid(DDLSYNC_PUBLICATION, true);
+	if (OidIsValid(reserved))
+		pubids = list_append_unique_oid(pubids, reserved);
+	list_sort(pubids, list_oid_cmp);
+	foreach(lc, pubids)
+	{
+		Oid			pubid = lfirst_oid(lc);
+		HeapTuple	tup;
+		Form_pg_publication pub;
+
+		/* Recheck the publication after locking as ALTER PUBLICATION does. */
+		LockDatabaseObject(PublicationRelationId, pubid, 0, AccessExclusiveLock);
+		tup = SearchSysCache1(PUBLICATIONOID, ObjectIdGetDatum(pubid));
+		if (!HeapTupleIsValid(tup))
+			continue;
+		pub = (Form_pg_publication) GETSTRUCT(tup);
+
+		/* DROP EXTENSION can leave the empty channel publication behind. */
+		if (strcmp(NameStr(pub->pubname), DDLSYNC_PUBLICATION) == 0 &&
+			(pub->puballtables || pub->puballsequences ||
+			 is_table_publication(pubid) || is_schema_publication(pubid)))
+			ereport(ERROR,
+					(errcode(ERRCODE_DUPLICATE_OBJECT),
+					 errmsg("publication \"%s\" already has members", DDLSYNC_PUBLICATION),
+					 errhint("Rename the existing publication before installing pg_ddlsync.")));
+
+		if (pub->puballtables)
+		{
+			publication_add_relation(pubid, &channel, true, stmt);
+			publication_add_relation(pubid, &registry, true, stmt);
+		}
+		ReleaseSysCache(tup);
+	}
+	table_close(registry.relation, NoLock);
+	table_close(channel.relation, NoLock);
+	PG_RETURN_VOID();
 }
 
 static void
@@ -566,14 +627,11 @@ find_incoming_ddlsync_sub(Oid ignore_subid)
  * Business Table Validation & Canonical SQL Synthesis
  * -------------------------------------------------------------------------
  */
-static bool
-has_owned_sequence(Oid relid, AttrNumber attnum)
+static SysScanDesc
+begin_column_dependencies(Oid relid, AttrNumber attnum)
 {
 	Relation	depRel;
 	ScanKeyData key[3];
-	SysScanDesc scan;
-	HeapTuple	tup;
-	bool		found = false;
 
 	depRel = table_open(DependRelationId, AccessShareLock);
 	ScanKeyInit(&key[0], Anum_pg_depend_refclassid, BTEqualStrategyNumber,
@@ -583,7 +641,25 @@ has_owned_sequence(Oid relid, AttrNumber attnum)
 	ScanKeyInit(&key[2], Anum_pg_depend_refobjsubid, BTEqualStrategyNumber,
 				F_INT4EQ, Int32GetDatum(attnum));
 
-	scan = systable_beginscan(depRel, DependReferenceIndexId, true, NULL, 3, key);
+	return systable_beginscan(depRel, DependReferenceIndexId, true, NULL, 3, key);
+}
+
+static void
+end_catalog_scan(SysScanDesc scan)
+{
+	Relation	catalog = scan->heap_rel;
+
+	systable_endscan(scan);
+	table_close(catalog, AccessShareLock);
+}
+
+static bool
+has_owned_sequence(Oid relid, AttrNumber attnum)
+{
+	SysScanDesc scan = begin_column_dependencies(relid, attnum);
+	HeapTuple	tup;
+	bool		found = false;
+
 	while (HeapTupleIsValid(tup = systable_getnext(scan)))
 	{
 		Form_pg_depend dep = (Form_pg_depend) GETSTRUCT(tup);
@@ -598,8 +674,7 @@ has_owned_sequence(Oid relid, AttrNumber attnum)
 			break;
 		}
 	}
-	systable_endscan(scan);
-	table_close(depRel, AccessShareLock);
+	end_catalog_scan(scan);
 	return found;
 }
 
@@ -956,15 +1031,6 @@ begin_constraint_scan(Oid relid)
 							  NULL, 1, &key);
 }
 
-static void
-end_constraint_scan(SysScanDesc scan)
-{
-	Relation	catalog = scan->heap_rel;
-
-	systable_endscan(scan);
-	table_close(catalog, AccessShareLock);
-}
-
 static char *
 format_add_constraint(const char *schema, const char *table, Form_pg_constraint con)
 {
@@ -1042,7 +1108,7 @@ build_bootstrap_sql(Relation rel, const char *schema, const char *table)
 							 quote_identifier(table),
 							 quote_literal_cstr(cmt));
 	}
-	end_constraint_scan(scan);
+	end_catalog_scan(scan);
 
 	appendStringInfoChar(&ddl, ')');
 
@@ -1282,7 +1348,7 @@ validate_managed_table(Relation rel)
 		{
 			char	   *cname = pstrdup(NameStr(con->conname));
 
-			end_constraint_scan(scan);
+			end_catalog_scan(scan);
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("constraint \"%s\" on table \"%s\" is not supported by pg_ddlsync",
@@ -1290,7 +1356,7 @@ validate_managed_table(Relation rel)
 					 errhint("Foreign keys, exclusion constraints, and deferrable constraints are not supported.")));
 		}
 	}
-	end_constraint_scan(scan);
+	end_catalog_scan(scan);
 }
 
 static bool
@@ -1307,12 +1373,48 @@ str_list_member(List *list, const char *str)
 }
 
 static void
-capture_constraints(Oid relid, AlterTablePreInfo *info)
+capture_constraints(Oid relid, List *cmds, AlterTablePreInfo *info)
 {
 	SysScanDesc scan;
 	HeapTuple	tup;
+	List	   *dropped = NIL;
+	Bitmapset  *drop_not_null = NULL;
+	ListCell   *lc;
 
-	info->notnull_names = palloc0_array(char *, info->desc->natts + 1);
+	/*
+	 * A dropped column also removes its dependent constraints. Use the
+	 * dependency index to include non-key columns of UNIQUE indexes too.
+	 * Comparing constraint OIDs before and after ALTER would misidentify
+	 * ordinary rebuilds during ALTER TYPE as new constraints.
+	 */
+	foreach(lc, cmds)
+	{
+		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
+		AttrNumber	attnum;
+
+		if (cmd->subtype != AT_DropColumn && cmd->subtype != AT_DropNotNull)
+			continue;
+		attnum = SPI_fnumber(info->desc, cmd->name);
+		if (attnum <= 0)
+			continue;
+		if (cmd->subtype == AT_DropNotNull)
+		{
+			drop_not_null = bms_add_member(drop_not_null, attnum);
+			continue;
+		}
+
+		scan = begin_column_dependencies(relid, attnum);
+		while (HeapTupleIsValid(tup = systable_getnext(scan)))
+		{
+			Form_pg_depend dep = (Form_pg_depend) GETSTRUCT(tup);
+
+			if (dep->classid == ConstraintRelationId &&
+				dep->deptype == DEPENDENCY_AUTO)
+				dropped = lappend_oid(dropped, dep->objid);
+		}
+		end_catalog_scan(scan);
+	}
+
 	scan = begin_constraint_scan(relid);
 	while (HeapTupleIsValid(tup = systable_getnext(scan)))
 	{
@@ -1322,10 +1424,12 @@ capture_constraints(Oid relid, AlterTablePreInfo *info)
 		info->connames = lappend(info->connames, name);
 		if (!con->convalidated)
 			info->unvalidated = lappend(info->unvalidated, name);
-		if (con->contype == CONSTRAINT_NOTNULL)
-			info->notnull_names[extractNotNullColumn(tup)] = name;
+		if (list_member_oid(dropped, con->oid) ||
+			(con->contype == CONSTRAINT_NOTNULL &&
+			 bms_is_member(extractNotNullColumn(tup), drop_not_null)))
+			info->implicit_drops = lappend(info->implicit_drops, name);
 	}
-	end_constraint_scan(scan);
+	end_catalog_scan(scan);
 }
 
 /* -------------------------------------------------------------------------
@@ -2782,7 +2886,7 @@ validate_alter_table_cmds_pre(AlterTableStmt *alter, Oid relid)
 }
 
 static AlterTablePreInfo *
-capture_alter_pre_info(Oid relid)
+capture_alter_pre_info(Oid relid, List *cmds)
 {
 	AlterTablePreInfo *info = palloc0(sizeof(AlterTablePreInfo));
 	Relation	rel = table_open(relid, AccessShareLock);
@@ -2802,7 +2906,7 @@ capture_alter_pre_info(Oid relid)
 		if (att->attidentity != '\0')
 			info->ident_colnames = lappend(info->ident_colnames, pstrdup(NameStr(att->attname)));
 	}
-	capture_constraints(relid, info);
+	capture_constraints(relid, cmds, info);
 	table_close(rel, AccessShareLock);
 	return info;
 }
@@ -2865,7 +2969,8 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 {
 	Oid			relid = RelationGetRelid(rel);
 	TupleDesc	desc = RelationGetDescr(rel);
-	List	   *dropped_cons = NIL;
+	List	   *dropped_cons = pre->implicit_drops;
+	List	   *attached_cons = NIL;
 	List	   *other_constraints = NIL;
 	bool		has_ri = false;
 	ListCell   *lc;
@@ -2891,7 +2996,7 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("zero-column tables are not supported by pg_ddlsync")));
 
-	/* Phase 1: Explicit constraint drops */
+	/* Phase 1: Explicit constraint drops and pending index attachments. */
 	foreach(lc, alter->cmds)
 	{
 		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
@@ -2909,13 +3014,28 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 				emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
 			}
 		}
-		else if (cmd->subtype == AT_DropNotNull || cmd->subtype == AT_DropColumn)
+		else if (cmd->subtype == AT_AddConstraint)
 		{
-			/* A later ADD in this statement can reuse the dropped name. */
-			AttrNumber	attnum = SPI_fnumber(pre->desc, cmd->name);
+			Constraint *spec = castNode(Constraint, cmd->def);
 
-			if (attnum > 0 && pre->notnull_names[attnum])
-				dropped_cons = lappend(dropped_cons, pre->notnull_names[attnum]);
+			/*
+			 * pg_get_constraintdef loses USING INDEX.  Keep the original
+			 * index name and command order, since one attachment can rename
+			 * an index to free the name for the next one.
+			 */
+			if (spec->indexname)
+			{
+				char	   *name = spec->conname ? spec->conname : spec->indexname;
+				char	   *sql = psprintf("ALTER TABLE ONLY %s.%s ADD CONSTRAINT %s %s USING INDEX %s",
+										   quote_identifier(schema),
+										   quote_identifier(table),
+										   quote_identifier(name),
+										   spec->contype == CONSTR_PRIMARY ? "PRIMARY KEY" : "UNIQUE",
+										   quote_identifier(spec->indexname));
+
+				attached_cons = lappend(attached_cons, name);
+				other_constraints = lappend(other_constraints, sql);
+			}
 		}
 		else if (cmd->subtype == AT_ReplicaIdentity)
 			has_ri = true;
@@ -3056,6 +3176,8 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 		const char *name = NameStr(con->conname);
 		char	   *sql;
 
+		if (str_list_member(attached_cons, name))
+			continue;
 		if (!str_list_member(pre->connames, name) ||
 			str_list_member(dropped_cons, name))
 			sql = format_add_constraint(schema, table, con);
@@ -3071,7 +3193,7 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 		else
 			other_constraints = lappend(other_constraints, sql);
 	}
-	end_constraint_scan(scan);
+	end_catalog_scan(scan);
 
 	/* Phase 4: SET DEFAULT, ADD/SET IDENTITY */
 	foreach(lc, alter->cmds)
@@ -3303,7 +3425,7 @@ prepare_alter_table(DDLCommand *cmd, AlterTableStmt *alter)
 	if (!capture_target(cmd, relid) || !validate_alter_table_cmds_pre(alter, relid))
 		return;
 	cmd->relid = relid;
-	cmd->alter = capture_alter_pre_info(relid);
+	cmd->alter = capture_alter_pre_info(relid, alter->cmds);
 	cmd->pubnames = relation_pubnames(relid, false);
 	cmd->after = finish_alter_table;
 }
