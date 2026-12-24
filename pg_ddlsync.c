@@ -85,6 +85,7 @@ PG_MODULE_MAGIC_EXT(
 );
 
 PG_FUNCTION_INFO_V1(ddlsync_tableam_handler);
+PG_FUNCTION_INFO_V1(ddlsync_exclude_internal_tables);
 PG_FUNCTION_INFO_V1(ddlsync_register_table);
 PG_FUNCTION_INFO_V1(ddlsync_unregister_table);
 PG_FUNCTION_INFO_V1(ddlsync_refresh_table);
@@ -243,6 +244,66 @@ ddlsync_registry_oid(void)
 	Oid			nsp = ddlsync_ext_nspoid();
 
 	return OidIsValid(nsp) ? get_relname_relid(DDLSYNC_REGISTRY, nsp) : InvalidOid;
+}
+
+/*
+ * Existing FOR ALL TABLES publications predate our utility hook. Add just
+ * the two exclusions, leaving their other memberships and options intact.
+ * Use the core mapping helper for dependencies and relcache invalidation.
+ */
+Datum
+ddlsync_exclude_internal_tables(PG_FUNCTION_ARGS)
+{
+	PublicationRelInfo channel = {.except = true};
+	PublicationRelInfo registry = {.except = true};
+	AlterPublicationStmt *stmt = makeNode(AlterPublicationStmt);
+	List	   *pubids;
+	Oid			reserved;
+	ListCell   *lc;
+
+	if (!creating_extension || !superuser())
+		elog(ERROR, "pg_ddlsync installation helper called outside installation");
+
+	channel.relation = table_open(ddlsync_channel_oid(), NoLock);
+	registry.relation = table_open(ddlsync_registry_oid(), NoLock);
+	stmt->for_all_tables = true;
+	pubids = GetAllTablesPublications();
+	reserved = get_publication_oid(DDLSYNC_PUBLICATION, true);
+	if (OidIsValid(reserved))
+		pubids = list_append_unique_oid(pubids, reserved);
+	list_sort(pubids, list_oid_cmp);
+	foreach(lc, pubids)
+	{
+		Oid			pubid = lfirst_oid(lc);
+		HeapTuple	tup;
+		Form_pg_publication pub;
+
+		/* Recheck the publication after locking as ALTER PUBLICATION does. */
+		LockDatabaseObject(PublicationRelationId, pubid, 0, AccessExclusiveLock);
+		tup = SearchSysCache1(PUBLICATIONOID, ObjectIdGetDatum(pubid));
+		if (!HeapTupleIsValid(tup))
+			continue;
+		pub = (Form_pg_publication) GETSTRUCT(tup);
+
+		/* DROP EXTENSION can leave the empty channel publication behind. */
+		if (strcmp(NameStr(pub->pubname), DDLSYNC_PUBLICATION) == 0 &&
+			(pub->puballtables || pub->puballsequences ||
+			 is_table_publication(pubid) || is_schema_publication(pubid)))
+			ereport(ERROR,
+					(errcode(ERRCODE_DUPLICATE_OBJECT),
+					 errmsg("publication \"%s\" already has members", DDLSYNC_PUBLICATION),
+					 errhint("Rename the existing publication before installing pg_ddlsync.")));
+
+		if (pub->puballtables)
+		{
+			publication_add_relation(pubid, &channel, true, stmt);
+			publication_add_relation(pubid, &registry, true, stmt);
+		}
+		ReleaseSysCache(tup);
+	}
+	table_close(registry.relation, NoLock);
+	table_close(channel.relation, NoLock);
+	PG_RETURN_VOID();
 }
 
 static void
