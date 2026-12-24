@@ -57,6 +57,20 @@ is($pub->safe_psql('postgres', q{
 SELECT count(*) FROM pg_publication_tables WHERE pubname = 'p_other'}), '0',
 	'incompatible publication membership rolls back');
 
+# An explicit column list overrides publish_generated_columns = 'none'.
+$pub->safe_psql('postgres', 'CREATE PUBLICATION p_list');
+for my $members ('invoice (id, qty, total)', 'invoice WHERE (qty > 0)')
+{
+	my ($ret, $out, $err) = $pub->psql('postgres',
+		"ALTER PUBLICATION p_list ADD TABLE $members");
+	isnt($ret, 0, "reject $members after registration");
+	like($err, qr/p_list.*row filter or column list.*invoice/,
+		'failed change identifies the publication and table');
+}
+is($pub->safe_psql('postgres', q{
+SELECT count(*) FROM pg_publication_tables WHERE pubname = 'p_list'}), '0',
+	'rejected column list and filter leave no membership');
+
 $pub->safe_psql('postgres', $alter);
 for my $table ('invoice', 'orders')
 {

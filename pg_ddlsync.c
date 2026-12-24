@@ -1141,63 +1141,78 @@ check_generated_columns(Oid relid, const Publication *pub)
 	table_close(rel, AccessShareLock);
 }
 
-/* Also check the reverse direction when a publication changes. */
+static void
+check_publication_member(Oid relid, const Publication *pub)
+{
+	HeapTuple	ptup;
+
+	if (strcmp(pub->name, DDLSYNC_PUBLICATION) == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("publication \"%s\" is reserved for the pg_ddlsync channel",
+						DDLSYNC_PUBLICATION)));
+
+	ptup = SearchSysCache2(PUBLICATIONRELMAP,
+						   ObjectIdGetDatum(relid),
+						   ObjectIdGetDatum(pub->oid));
+	if (HeapTupleIsValid(ptup))
+	{
+		bool		qual_null;
+		bool		attrs_null;
+
+		(void) SysCacheGetAttr(PUBLICATIONRELMAP, ptup,
+							   Anum_pg_publication_rel_prqual, &qual_null);
+		(void) SysCacheGetAttr(PUBLICATIONRELMAP, ptup,
+							   Anum_pg_publication_rel_prattrs, &attrs_null);
+		ReleaseSysCache(ptup);
+
+		if (!qual_null || !attrs_null)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("publication \"%s\" has a row filter or column list on table \"%s.%s\", which is not supported by pg_ddlsync",
+							pub->name, get_namespace_name(get_rel_namespace(relid)),
+							get_rel_name(relid))));
+	}
+	check_generated_columns(relid, pub);
+}
+
+static void
+check_table_publications(Oid relid)
+{
+	ListCell   *lc;
+
+	foreach(lc, relation_all_puboids(relid))
+		check_publication_member(relid, GetPublication(lfirst_oid(lc)));
+}
+
+/* Enforce the same rules when a publication changes after registration. */
 static void
 check_publication_tables(const char *pubname, Oid registry)
 {
 	Publication *pub = GetPublicationByName(pubname, false);
 	ListCell   *lc;
 
-	if (pub->pubgencols_type != PUBLISH_GENCOLS_STORED)
-		return;
-
-	foreach(lc, read_managed_relids(registry))
+	if (pub->pubgencols_type == PUBLISH_GENCOLS_STORED)
 	{
-		Oid			relid = lfirst_oid(lc);
-
-		if (list_member_oid(relation_all_puboids(relid), pub->oid))
-			check_generated_columns(relid, pub);
-	}
-}
-
-static void
-check_table_publications(Oid relid, const char *schema, const char *table)
-{
-	ListCell   *lc;
-
-	foreach(lc, relation_all_puboids(relid))
-	{
-		Oid			puboid = lfirst_oid(lc);
-		Publication *pub = GetPublication(puboid);
-		HeapTuple	ptup;
-
-		if (strcmp(pub->name, DDLSYNC_PUBLICATION) == 0)
-			ereport(ERROR,
-					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-					 errmsg("publication \"%s\" is reserved for the pg_ddlsync channel",
-							DDLSYNC_PUBLICATION)));
-
-		ptup = SearchSysCache2(PUBLICATIONRELMAP,
-							   ObjectIdGetDatum(relid),
-							   ObjectIdGetDatum(puboid));
-		if (HeapTupleIsValid(ptup))
+		/* The option also applies to schema and all-tables publications. */
+		foreach(lc, read_managed_relids(registry))
 		{
-			bool		qual_null;
-			bool		attrs_null;
+			Oid			relid = lfirst_oid(lc);
 
-			(void) SysCacheGetAttr(PUBLICATIONRELMAP, ptup,
-								   Anum_pg_publication_rel_prqual, &qual_null);
-			(void) SysCacheGetAttr(PUBLICATIONRELMAP, ptup,
-								   Anum_pg_publication_rel_prattrs, &attrs_null);
-			ReleaseSysCache(ptup);
-
-			if (!qual_null || !attrs_null)
-				ereport(ERROR,
-						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						 errmsg("publication \"%s\" has a row filter or column list on table \"%s.%s\", which is not supported by pg_ddlsync",
-								pub->name, schema, table)));
+			if (list_member_oid(relation_all_puboids(relid), pub->oid))
+				check_publication_member(relid, pub);
 		}
-		check_generated_columns(relid, pub);
+	}
+	else if (!pub->alltables)
+	{
+		/* Only explicit members can have filters or column lists. */
+		foreach(lc, GetIncludedPublicationRelations(pub->oid, PUBLICATION_PART_ROOT))
+		{
+			Oid			relid = lfirst_oid(lc);
+
+			if (is_managed_relid(registry, relid))
+				check_publication_member(relid, pub);
+		}
 	}
 }
 
@@ -1259,7 +1274,7 @@ validate_managed_table(Relation rel)
 	}
 	end_constraint_scan(scan);
 
-	check_table_publications(relid, schema, table);
+	check_table_publications(relid);
 }
 
 static bool
@@ -1491,7 +1506,7 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 					 event->schema, event->table);
 
 			LockRelationOid(relid, AccessShareLock);
-			check_table_publications(relid, event->schema, event->table);
+			check_table_publications(relid);
 			AddSubscriptionRelState(MySubscription->oid, relid,
 									SUBREL_STATE_READY, InvalidXLogRecPtr,
 									false);
@@ -1591,7 +1606,7 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 		if (event->op == DDL_DROP_TABLE)
 			registry_remove_relid(relid);
 		else if (forward_pubs != NIL && IsA(raw->stmt, AlterTableStmt))
-			check_table_publications(relid, event->schema, event->table);
+			check_table_publications(relid);
 
 		if (forward_pubs != NIL)
 			write_event(channel, event, forward_pubs, slot);
@@ -2872,7 +2887,7 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 	int			i;
 
 	if (desc->constr && desc->constr->has_generated_stored)
-		check_table_publications(relid, schema, table);
+		check_table_publications(relid);
 
 	for (i = 0; i < desc->natts; i++)
 	{
