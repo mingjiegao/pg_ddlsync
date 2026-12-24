@@ -11,6 +11,7 @@
 #include "access/genam.h"
 #include "access/htup_details.h"
 #include "access/relation.h"
+#include "access/relscan.h"
 #include "access/table.h"
 #include "access/tableam.h"
 #include "access/transam.h"
@@ -86,6 +87,8 @@ PG_MODULE_MAGIC_EXT(
 PG_FUNCTION_INFO_V1(ddlsync_tableam_handler);
 PG_FUNCTION_INFO_V1(ddlsync_register_table);
 PG_FUNCTION_INFO_V1(ddlsync_unregister_table);
+PG_FUNCTION_INFO_V1(ddlsync_refresh_table);
+PG_FUNCTION_INFO_V1(ddlsync_check_downstream);
 
 #define DDLSYNC_SCHEMA			"ddlsync"
 #define DDLSYNC_CHANNEL			"ddl_channel"
@@ -932,6 +935,27 @@ layout_mismatch:
 					RelationGetRelationName(rel))));
 }
 
+static SysScanDesc
+begin_constraint_scan(Oid relid)
+{
+	Relation	catalog = table_open(ConstraintRelationId, AccessShareLock);
+	ScanKeyData key;
+
+	ScanKeyInit(&key, Anum_pg_constraint_conrelid, BTEqualStrategyNumber,
+				F_OIDEQ, ObjectIdGetDatum(relid));
+	return systable_beginscan(catalog, ConstraintRelidTypidNameIndexId, true,
+							  NULL, 1, &key);
+}
+
+static void
+end_constraint_scan(SysScanDesc scan)
+{
+	Relation	catalog = scan->heap_rel;
+
+	systable_endscan(scan);
+	table_close(catalog, AccessShareLock);
+}
+
 static char *
 format_add_constraint(const char *schema, const char *table, Form_pg_constraint con)
 {
@@ -942,20 +966,11 @@ format_add_constraint(const char *schema, const char *table, Form_pg_constraint 
 					deparse_constraintdef_safe(con->oid));
 }
 
-/*
- * Synthesize the registration payload ("EMPTY=<0|1>;SIGLEN=<n>;<sig><ddl>")
- * so subscribers can either verify an existing synced table or automatically
- * create an empty newly-registered table and attach it to pg_subscription_rel.
- */
 static char *
-build_register_payload(Relation rel, const char *schema, const char *table)
+build_bootstrap_sql(Relation rel, const char *schema, const char *table)
 {
 	Oid			relid = RelationGetRelid(rel);
 	TupleDesc	desc = RelationGetDescr(rel);
-	bool		is_empty = relation_is_empty(rel);
-	char	   *col_sig = build_column_signature(rel, NULL);
-	Relation	conRel;
-	ScanKeyData key;
 	SysScanDesc scan;
 	HeapTuple	tup;
 	List	   *con_indexes = NIL;
@@ -965,7 +980,6 @@ build_register_payload(Relation rel, const char *schema, const char *table)
 	StringInfoData ddl;
 	StringInfoData post;
 	Bitmapset  *valid_nn = NULL;
-	StringInfoData out;
 	bool		first_col = true;
 	int			i;
 
@@ -993,11 +1007,7 @@ build_register_payload(Relation rel, const char *schema, const char *table)
 	 * NOT VALID only survives as a later ADD CONSTRAINT.
 	 */
 	initStringInfo(&post);
-	conRel = table_open(ConstraintRelationId, AccessShareLock);
-	ScanKeyInit(&key, Anum_pg_constraint_conrelid, BTEqualStrategyNumber,
-				F_OIDEQ, ObjectIdGetDatum(relid));
-	scan = systable_beginscan(conRel, ConstraintRelidTypidNameIndexId, true,
-							  NULL, 1, &key);
+	scan = begin_constraint_scan(relid);
 	while (HeapTupleIsValid(tup = systable_getnext(scan)))
 	{
 		Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(tup);
@@ -1023,8 +1033,7 @@ build_register_payload(Relation rel, const char *schema, const char *table)
 							 quote_identifier(table),
 							 quote_literal_cstr(cmt));
 	}
-	systable_endscan(scan);
-	table_close(conRel, AccessShareLock);
+	end_constraint_scan(scan);
 
 	appendStringInfoChar(&ddl, ')');
 
@@ -1082,48 +1091,127 @@ build_register_payload(Relation rel, const char *schema, const char *table)
 							 quote_literal_cstr(cmt));
 	}
 
-	initStringInfo(&out);
-	appendStringInfo(&out, "EMPTY=%d;SIGLEN=%zu;%s%s",
-					 is_empty ? 1 : 0, strlen(col_sig), col_sig, ddl.data);
-	return out.data;
+	return ddl.data;
+}
+
+/*
+ * A populated source always requires a pre-existing, synchronized target.
+ * Only empty sources can bootstrap a table, possibly several hops away.
+ */
+static char *
+build_register_payload(Relation rel, const char *schema, const char *table)
+{
+	bool		empty = relation_is_empty(rel);
+	char	   *sig = build_column_signature(rel, NULL);
+
+	return psprintf("EMPTY=%d;SIGLEN=%zu;%s%s", empty ? 1 : 0, strlen(sig), sig,
+					empty ? build_bootstrap_sql(rel, schema, table) : "");
+}
+
+/*
+ * Subscribers create the same generated columns and compute them locally.
+ * Sending stored values as well would stop native apply on the first write.
+ */
+static void
+check_generated_columns(Oid relid, const Publication *pub)
+{
+	Relation	rel;
+	TupleDesc	desc;
+	int			i;
+
+	if (pub->pubgencols_type != PUBLISH_GENCOLS_STORED)
+		return;
+
+	rel = try_table_open(relid, AccessShareLock);
+	if (!rel)
+		return;
+	desc = RelationGetDescr(rel);
+	for (i = 0; i < desc->natts; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(desc, i);
+
+		if (!att->attisdropped && att->attgenerated == ATTRIBUTE_GENERATED_STORED)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("publication \"%s\" would send stored generated values for table \"%s.%s\", column \"%s\"",
+							pub->name, get_namespace_name(RelationGetNamespace(rel)),
+							RelationGetRelationName(rel), NameStr(att->attname)),
+					 errhint("Set publish_generated_columns = 'none' so the subscriber computes generated values locally.")));
+	}
+	table_close(rel, AccessShareLock);
 }
 
 static void
-check_table_pub_filters(Oid relid, const char *schema, const char *table)
+check_publication_member(Oid relid, const Publication *pub)
+{
+	HeapTuple	ptup;
+
+	if (strcmp(pub->name, DDLSYNC_PUBLICATION) == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("publication \"%s\" is reserved for the pg_ddlsync channel",
+						DDLSYNC_PUBLICATION)));
+
+	ptup = SearchSysCache2(PUBLICATIONRELMAP,
+						   ObjectIdGetDatum(relid),
+						   ObjectIdGetDatum(pub->oid));
+	if (HeapTupleIsValid(ptup))
+	{
+		bool		qual_null;
+		bool		attrs_null;
+
+		(void) SysCacheGetAttr(PUBLICATIONRELMAP, ptup,
+							   Anum_pg_publication_rel_prqual, &qual_null);
+		(void) SysCacheGetAttr(PUBLICATIONRELMAP, ptup,
+							   Anum_pg_publication_rel_prattrs, &attrs_null);
+		ReleaseSysCache(ptup);
+
+		if (!qual_null || !attrs_null)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("publication \"%s\" has a row filter or column list on table \"%s.%s\", which is not supported by pg_ddlsync",
+							pub->name, get_namespace_name(get_rel_namespace(relid)),
+							get_rel_name(relid))));
+	}
+	check_generated_columns(relid, pub);
+}
+
+static void
+check_table_publications(Oid relid)
 {
 	ListCell   *lc;
 
 	foreach(lc, relation_all_puboids(relid))
+		check_publication_member(relid, GetPublication(lfirst_oid(lc)));
+}
+
+/* Enforce the same rules when a publication changes after registration. */
+static void
+check_publication_tables(const char *pubname, Oid registry)
+{
+	Publication *pub = GetPublicationByName(pubname, false);
+	ListCell   *lc;
+
+	if (pub->pubgencols_type == PUBLISH_GENCOLS_STORED)
 	{
-		Oid			puboid = lfirst_oid(lc);
-		Publication *pub = GetPublication(puboid);
-		HeapTuple	ptup;
-
-		if (strcmp(pub->name, DDLSYNC_PUBLICATION) == 0)
-			ereport(ERROR,
-					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-					 errmsg("publication \"%s\" is reserved for the pg_ddlsync channel",
-							DDLSYNC_PUBLICATION)));
-
-		ptup = SearchSysCache2(PUBLICATIONRELMAP,
-							   ObjectIdGetDatum(relid),
-							   ObjectIdGetDatum(puboid));
-		if (HeapTupleIsValid(ptup))
+		/* The option also applies to schema and all-tables publications. */
+		foreach(lc, read_managed_relids(registry))
 		{
-			bool		qual_null;
-			bool		attrs_null;
+			Oid			relid = lfirst_oid(lc);
 
-			(void) SysCacheGetAttr(PUBLICATIONRELMAP, ptup,
-								   Anum_pg_publication_rel_prqual, &qual_null);
-			(void) SysCacheGetAttr(PUBLICATIONRELMAP, ptup,
-								   Anum_pg_publication_rel_prattrs, &attrs_null);
-			ReleaseSysCache(ptup);
+			if (list_member_oid(relation_all_puboids(relid), pub->oid))
+				check_publication_member(relid, pub);
+		}
+	}
+	else if (!pub->alltables)
+	{
+		/* Only explicit members can have filters or column lists. */
+		foreach(lc, GetIncludedPublicationRelations(pub->oid, PUBLICATION_PART_ROOT))
+		{
+			Oid			relid = lfirst_oid(lc);
 
-			if (!qual_null || !attrs_null)
-				ereport(ERROR,
-						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						 errmsg("publication \"%s\" has a row filter or column list on table \"%s.%s\", which is not supported by pg_ddlsync",
-								pub->name, schema, table)));
+			if (is_managed_relid(registry, relid))
+				check_publication_member(relid, pub);
 		}
 	}
 }
@@ -1139,8 +1227,6 @@ validate_managed_table(Relation rel)
 	TupleDesc	desc = RelationGetDescr(rel);
 	const char *schema = get_namespace_name(RelationGetNamespace(rel));
 	const char *table = RelationGetRelationName(rel);
-	Relation	conRel;
-	ScanKeyData key;
 	SysScanDesc scan;
 	HeapTuple	tup;
 	int			ncols = 0;
@@ -1167,11 +1253,7 @@ validate_managed_table(Relation rel)
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("zero-column tables are not supported by pg_ddlsync")));
 
-	conRel = table_open(ConstraintRelationId, AccessShareLock);
-	ScanKeyInit(&key, Anum_pg_constraint_conrelid, BTEqualStrategyNumber,
-				F_OIDEQ, ObjectIdGetDatum(relid));
-	scan = systable_beginscan(conRel, ConstraintRelidTypidNameIndexId, true,
-							  NULL, 1, &key);
+	scan = begin_constraint_scan(relid);
 	while (HeapTupleIsValid(tup = systable_getnext(scan)))
 	{
 		Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(tup);
@@ -1182,8 +1264,7 @@ validate_managed_table(Relation rel)
 		{
 			char	   *cname = pstrdup(NameStr(con->conname));
 
-			systable_endscan(scan);
-			table_close(conRel, AccessShareLock);
+			end_constraint_scan(scan);
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("constraint \"%s\" on table \"%s\" is not supported by pg_ddlsync",
@@ -1191,10 +1272,9 @@ validate_managed_table(Relation rel)
 					 errhint("Foreign keys, exclusion constraints, and deferrable constraints are not supported.")));
 		}
 	}
-	systable_endscan(scan);
-	table_close(conRel, AccessShareLock);
+	end_constraint_scan(scan);
 
-	check_table_pub_filters(relid, schema, table);
+	check_table_publications(relid);
 }
 
 static bool
@@ -1213,17 +1293,11 @@ str_list_member(List *list, const char *str)
 static void
 capture_constraints(Oid relid, AlterTablePreInfo *info)
 {
-	Relation	conRel;
-	ScanKeyData key;
 	SysScanDesc scan;
 	HeapTuple	tup;
 
 	info->notnull_names = palloc0_array(char *, info->desc->natts + 1);
-	conRel = table_open(ConstraintRelationId, AccessShareLock);
-	ScanKeyInit(&key, Anum_pg_constraint_conrelid, BTEqualStrategyNumber,
-				F_OIDEQ, ObjectIdGetDatum(relid));
-	scan = systable_beginscan(conRel, ConstraintRelidTypidNameIndexId, true,
-							  NULL, 1, &key);
+	scan = begin_constraint_scan(relid);
 	while (HeapTupleIsValid(tup = systable_getnext(scan)))
 	{
 		Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(tup);
@@ -1235,8 +1309,7 @@ capture_constraints(Oid relid, AlterTablePreInfo *info)
 		if (con->contype == CONSTRAINT_NOTNULL)
 			info->notnull_names[extractNotNullColumn(tup)] = name;
 	}
-	systable_endscan(scan);
-	table_close(conRel, AccessShareLock);
+	end_constraint_scan(scan);
 }
 
 /* -------------------------------------------------------------------------
@@ -1433,6 +1506,7 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 					 event->schema, event->table);
 
 			LockRelationOid(relid, AccessShareLock);
+			check_table_publications(relid);
 			AddSubscriptionRelState(MySubscription->oid, relid,
 									SUBREL_STATE_READY, InvalidXLogRecPtr,
 									false);
@@ -1531,6 +1605,8 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 
 		if (event->op == DDL_DROP_TABLE)
 			registry_remove_relid(relid);
+		else if (forward_pubs != NIL && IsA(raw->stmt, AlterTableStmt))
+			check_table_publications(relid);
 
 		if (forward_pubs != NIL)
 			write_event(channel, event, forward_pubs, slot);
@@ -1788,7 +1864,7 @@ stream_publications(const ReadyStream *stream)
 	return pubs;
 }
 
-static void
+static bool
 check_publication_coverage(const ReadyStream *streams, int count, List *table_pubs)
 {
 	bool		covered = false;
@@ -1823,11 +1899,7 @@ check_publication_coverage(const ReadyStream *streams, int count, List *table_pu
 		}
 	}
 
-	if (!covered)
-		ereport(ERROR,
-				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-				 errmsg("no active pgoutput stream subscribes to a publication for this table"),
-				 errhint("Subscribe to p_ddl and a publication containing this table in the same subscription, then retry registration.")));
+	return covered;
 }
 
 static bool
@@ -1861,20 +1933,18 @@ find_walsnd_state_by_pid(pid_t target_pid, WalSndState *state_out)
 /*
  * Verify that all pgoutput logical replication slots in the current database
  * are persistent, active, and streaming, and no new logical walsender in the
- * current database is in the pre-slot startup window. Require at least one
- * stream for the table and verify that every matching stream carries p_ddl.
+ * current database is in the pre-slot startup window. A diagnostic may
+ * have no downstream route. Registration requires at least one match.
  */
-static void
-ensure_replication_slots_ready(List *table_pubs)
+static bool
+check_replication_streams(List *table_pubs, bool require_match)
 {
 	ReadyStream *streams;
 	int			ready_slots = 0;
 	bool		has_unready_walsnd = false;
 	char		unready_slot[NAMEDATALEN] = {0};
 	int			i;
-
-	if (!ddlsync_require_ready_slot)
-		return;
+	bool		covered;
 
 	/* Never allocate, parse commands or raise errors under the slot lock. */
 	streams = palloc_array(ReadyStream, max_replication_slots);
@@ -1928,7 +1998,7 @@ ensure_replication_slots_ready(List *table_pubs)
 						unready_slot),
 				 errhint("Wait until all subscriptions are enabled, synced, and streaming before calling ddlsync.register_table().")));
 
-	if (ready_slots == 0 && !has_unready_walsnd)
+	if (require_match && ready_slots == 0 && !has_unready_walsnd)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("no ready logical replication slot found in database \"%s\"",
@@ -1971,15 +2041,43 @@ ensure_replication_slots_ready(List *table_pubs)
 						get_database_name(MyDatabaseId)),
 				 errhint("Wait until subscription setup and initial table sync finish streaming before calling ddlsync.register_table().")));
 
-	check_publication_coverage(streams, ready_slots, table_pubs);
+	covered = check_publication_coverage(streams, ready_slots, table_pubs);
 	pfree(streams);
+	if (require_match && !covered)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("no active pgoutput stream subscribes to a publication for this table"),
+				 errhint("Subscribe to p_ddl and a publication containing this table in the same subscription, then retry registration.")));
+	return covered;
+}
+
+/* Run on any hop, including a subscriber, without changing its registry. */
+Datum
+ddlsync_check_downstream(PG_FUNCTION_ARGS)
+{
+	Oid			relid = PG_GETARG_OID(0);
+	Relation	rel;
+	List	   *pubs;
+	bool		covered;
+
+	if (!superuser())
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("only a superuser can check downstream replication")));
+
+	rel = table_open(relid, AccessShareLock);
+	pubs = puboids_to_names(relation_all_puboids(relid));
+	covered = pubs != NIL && check_replication_streams(pubs, false);
+	table_close(rel, AccessShareLock);
+	PG_RETURN_BOOL(covered);
 }
 
 static Relation
 open_table_for_reg_op(Oid relid, const char *fnname,
-					  Oid *channel_out, Oid *registry_out)
+					  bool require_registered, Oid *channel_out)
 {
 	Relation	rel;
+	Oid			registry;
 
 	if (!superuser())
 		ereport(ERROR,
@@ -1987,8 +2085,8 @@ open_table_for_reg_op(Oid relid, const char *fnname,
 				 errmsg("only a superuser can call %s", fnname)));
 
 	*channel_out = ddlsync_channel_oid();
-	*registry_out = ddlsync_registry_oid();
-	check_core_objects(*channel_out, *registry_out);
+	registry = ddlsync_registry_oid();
+	check_core_objects(*channel_out, registry);
 
 	if (OidIsValid(find_incoming_ddlsync_sub(InvalidOid)))
 		ereport(ERROR,
@@ -1997,36 +2095,45 @@ open_table_for_reg_op(Oid relid, const char *fnname,
 
 	rel = table_open(relid, AccessExclusiveLock);
 
-	if (relid == *channel_out || relid == *registry_out)
+	if (relid == *channel_out || relid == registry)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("cannot manage pg_ddlsync internal tables")));
 
-	return rel;
-}
+	if (require_registered != is_managed_relid(registry, relid))
+	{
+		char	   *schema = get_namespace_name(RelationGetNamespace(rel));
+		char	   *table = RelationGetRelationName(rel);
 
-Datum
-ddlsync_register_table(PG_FUNCTION_ARGS)
-{
-	Oid			relid = PG_GETARG_OID(0);
-	Oid			channel;
-	Oid			registry;
-	Relation	rel;
-	char	   *schema;
-	char	   *table;
-	List	   *pubs;
-	char	   *col_sig;
-
-	rel = open_table_for_reg_op(relid, "ddlsync.register_table",
-								&channel, &registry);
-	schema = get_namespace_name(RelationGetNamespace(rel));
-	table = pstrdup(RelationGetRelationName(rel));
-
-	if (is_managed_relid(registry, relid))
+		if (require_registered)
+			ereport(ERROR,
+					(errcode(ERRCODE_UNDEFINED_OBJECT),
+					 errmsg("table \"%s.%s\" is not registered in pg_ddlsync",
+							schema, table),
+					 errhint("Call ddlsync.register_table() first.")));
 		ereport(ERROR,
 				(errcode(ERRCODE_DUPLICATE_OBJECT),
 				 errmsg("table \"%s.%s\" is already registered in pg_ddlsync",
 						schema, table)));
+	}
+
+	return rel;
+}
+
+static void
+send_registration(Oid relid, bool refresh)
+{
+	Oid			channel;
+	Relation	rel;
+	char	   *schema;
+	char	   *table;
+	List	   *pubs;
+	char	   *payload;
+
+	rel = open_table_for_reg_op(relid, refresh ? "ddlsync.refresh_table" : "ddlsync.register_table",
+								refresh, &channel);
+	schema = get_namespace_name(RelationGetNamespace(rel));
+	table = pstrdup(RelationGetRelationName(rel));
 
 	/* Step 1: Verify the table is already published */
 	pubs = puboids_to_names(relation_all_puboids(relid));
@@ -2039,15 +2146,30 @@ ddlsync_register_table(PG_FUNCTION_ARGS)
 
 	/* Step 2: Check the table and its actual replication streams. */
 	validate_managed_table(rel);
-	ensure_replication_slots_ready(pubs);
+	if (ddlsync_require_ready_slot)
+		check_replication_streams(pubs, true);
 
 	/* Step 3: Build and emit the registration event. */
-	col_sig = build_register_payload(rel, schema, table);
+	payload = build_register_payload(rel, schema, table);
 
-	registry_add_relid(relid);
-	emit_event(channel, DDL_REGISTER_TABLE, schema, table, pubs, col_sig);
+	if (!refresh)
+		registry_add_relid(relid);
+	emit_event(channel, DDL_REGISTER_TABLE, schema, table, pubs, payload);
 
 	table_close(rel, NoLock);
+}
+
+Datum
+ddlsync_register_table(PG_FUNCTION_ARGS)
+{
+	send_registration(PG_GETARG_OID(0), false);
+	PG_RETURN_VOID();
+}
+
+Datum
+ddlsync_refresh_table(PG_FUNCTION_ARGS)
+{
+	send_registration(PG_GETARG_OID(0), true);
 	PG_RETURN_VOID();
 }
 
@@ -2056,22 +2178,15 @@ ddlsync_unregister_table(PG_FUNCTION_ARGS)
 {
 	Oid			relid = PG_GETARG_OID(0);
 	Oid			channel;
-	Oid			registry;
 	Relation	rel;
 	char	   *schema;
 	char	   *table;
 	List	   *pubs;
 
 	rel = open_table_for_reg_op(relid, "ddlsync.unregister_table",
-								&channel, &registry);
+								true, &channel);
 	schema = get_namespace_name(RelationGetNamespace(rel));
 	table = pstrdup(RelationGetRelationName(rel));
-
-	if (!is_managed_relid(registry, relid))
-		ereport(ERROR,
-				(errcode(ERRCODE_UNDEFINED_OBJECT),
-				 errmsg("table \"%s.%s\" is not registered in pg_ddlsync",
-						schema, table)));
 
 	pubs = puboids_to_names(relation_all_puboids(relid));
 	registry_remove_relid(relid);
@@ -2766,12 +2881,13 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 	List	   *other_constraints = NIL;
 	bool		has_ri = false;
 	ListCell   *lc;
-	Relation	conRel;
-	ScanKeyData key;
 	SysScanDesc scan;
 	HeapTuple	tup;
 	int			ncols = 0;
 	int			i;
+
+	if (desc->constr && desc->constr->has_generated_stored)
+		check_table_publications(relid);
 
 	for (i = 0; i < desc->natts; i++)
 	{
@@ -2919,17 +3035,33 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 		}
 	}
 
+	/* Rewrite generated values before enforcing new NOT NULL constraints. */
+	foreach(lc, alter->cmds)
+	{
+		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
+
+		if (cmd->subtype == AT_SetExpression)
+		{
+			AttrNumber	attnum = get_attnum(relid, cmd->name);
+			char	   *exprstr = generation_expression(rel, attnum);
+			char	   *sql;
+
+			sql = psprintf("ALTER TABLE ONLY %s.%s ALTER COLUMN %s SET EXPRESSION AS (%s)",
+						   quote_identifier(schema),
+						   quote_identifier(table),
+						   quote_identifier(cmd->name),
+						   exprstr);
+			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+		}
+	}
+
 	/*
 	 * A column's attnotnull flag does not describe the name or validation
 	 * state. Replay the catalog change once, whether it came from a column
 	 * clause, SET NOT NULL or ADD CONSTRAINT. Install NOT NULL constraints
 	 * before PRIMARY KEY and IDENTITY can create one with a different name.
 	 */
-	conRel = table_open(ConstraintRelationId, AccessShareLock);
-	ScanKeyInit(&key, Anum_pg_constraint_conrelid, BTEqualStrategyNumber,
-				F_OIDEQ, ObjectIdGetDatum(relid));
-	scan = systable_beginscan(conRel, ConstraintRelidTypidNameIndexId, true,
-							  NULL, 1, &key);
+	scan = begin_constraint_scan(relid);
 	while (HeapTupleIsValid(tup = systable_getnext(scan)))
 	{
 		Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(tup);
@@ -2951,28 +3083,14 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 		else
 			other_constraints = lappend(other_constraints, sql);
 	}
-	systable_endscan(scan);
-	table_close(conRel, AccessShareLock);
+	end_constraint_scan(scan);
 
-	/* Phase 4: SET EXPRESSION, SET DEFAULT, ADD/SET IDENTITY */
+	/* Phase 4: SET DEFAULT, ADD/SET IDENTITY */
 	foreach(lc, alter->cmds)
 	{
 		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
 
-		if (cmd->subtype == AT_SetExpression)
-		{
-			AttrNumber	attnum = get_attnum(relid, cmd->name);
-			char	   *exprstr = generation_expression(rel, attnum);
-			char	   *sql;
-
-			sql = psprintf("ALTER TABLE ONLY %s.%s ALTER COLUMN %s SET EXPRESSION AS (%s)",
-						   quote_identifier(schema),
-						   quote_identifier(table),
-						   quote_identifier(cmd->name),
-						   exprstr);
-			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
-		}
-		else if (cmd->subtype == AT_ColumnDefault && cmd->def != NULL)
+		if (cmd->subtype == AT_ColumnDefault && cmd->def != NULL)
 		{
 			AttrNumber	attnum = get_attnum(relid, cmd->name);
 			const char *adbin = find_attr_adbin(desc, attnum);
@@ -3780,6 +3898,7 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 									  params, queryEnv, dest, qc);
 				CommandCounterIncrement();
 				check_core_objects(channel, registry);
+				check_publication_tables(cp->pubname, registry);
 				return;
 			}
 
@@ -3811,6 +3930,7 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 									  params, queryEnv, dest, qc);
 				CommandCounterIncrement();
 				check_core_objects(channel, registry);
+				check_publication_tables(ap->pubname, registry);
 				return;
 			}
 
