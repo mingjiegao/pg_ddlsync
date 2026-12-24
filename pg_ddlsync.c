@@ -3581,7 +3581,7 @@ static void
 prepare_comment(DDLCommand *cmd, CommentStmt *cstmt)
 {
 	Relation	crel = NULL;
-	ObjectAddress addr;
+	ObjectAddress addr = InvalidObjectAddress;
 	Oid			relid = InvalidOid;
 
 	if (cstmt->objtype != OBJECT_TABLE && cstmt->objtype != OBJECT_COLUMN &&
