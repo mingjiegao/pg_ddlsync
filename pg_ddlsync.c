@@ -86,6 +86,8 @@ PG_MODULE_MAGIC_EXT(
 PG_FUNCTION_INFO_V1(ddlsync_tableam_handler);
 PG_FUNCTION_INFO_V1(ddlsync_register_table);
 PG_FUNCTION_INFO_V1(ddlsync_unregister_table);
+PG_FUNCTION_INFO_V1(ddlsync_refresh_table);
+PG_FUNCTION_INFO_V1(ddlsync_check_downstream);
 
 #define DDLSYNC_SCHEMA			"ddlsync"
 #define DDLSYNC_CHANNEL			"ddl_channel"
@@ -1791,7 +1793,7 @@ stream_publications(const ReadyStream *stream)
 	return pubs;
 }
 
-static void
+static bool
 check_publication_coverage(const ReadyStream *streams, int count, List *table_pubs)
 {
 	bool		covered = false;
@@ -1826,11 +1828,7 @@ check_publication_coverage(const ReadyStream *streams, int count, List *table_pu
 		}
 	}
 
-	if (!covered)
-		ereport(ERROR,
-				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-				 errmsg("no active pgoutput stream subscribes to a publication for this table"),
-				 errhint("Subscribe to p_ddl and a publication containing this table in the same subscription, then retry registration.")));
+	return covered;
 }
 
 static bool
@@ -1864,20 +1862,18 @@ find_walsnd_state_by_pid(pid_t target_pid, WalSndState *state_out)
 /*
  * Verify that all pgoutput logical replication slots in the current database
  * are persistent, active, and streaming, and no new logical walsender in the
- * current database is in the pre-slot startup window. Require at least one
- * stream for the table and verify that every matching stream carries p_ddl.
+ * current database is in the pre-slot startup window. A diagnostic may
+ * have no downstream route. Registration requires at least one match.
  */
-static void
-ensure_replication_slots_ready(List *table_pubs)
+static bool
+check_replication_streams(List *table_pubs, bool require_match)
 {
 	ReadyStream *streams;
 	int			ready_slots = 0;
 	bool		has_unready_walsnd = false;
 	char		unready_slot[NAMEDATALEN] = {0};
 	int			i;
-
-	if (!ddlsync_require_ready_slot)
-		return;
+	bool		covered;
 
 	/* Never allocate, parse commands or raise errors under the slot lock. */
 	streams = palloc_array(ReadyStream, max_replication_slots);
@@ -1931,7 +1927,7 @@ ensure_replication_slots_ready(List *table_pubs)
 						unready_slot),
 				 errhint("Wait until all subscriptions are enabled, synced, and streaming before calling ddlsync.register_table().")));
 
-	if (ready_slots == 0 && !has_unready_walsnd)
+	if (require_match && ready_slots == 0 && !has_unready_walsnd)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("no ready logical replication slot found in database \"%s\"",
@@ -1974,15 +1970,43 @@ ensure_replication_slots_ready(List *table_pubs)
 						get_database_name(MyDatabaseId)),
 				 errhint("Wait until subscription setup and initial table sync finish streaming before calling ddlsync.register_table().")));
 
-	check_publication_coverage(streams, ready_slots, table_pubs);
+	covered = check_publication_coverage(streams, ready_slots, table_pubs);
 	pfree(streams);
+	if (require_match && !covered)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("no active pgoutput stream subscribes to a publication for this table"),
+				 errhint("Subscribe to p_ddl and a publication containing this table in the same subscription, then retry registration.")));
+	return covered;
+}
+
+/* Run on any hop, including a subscriber, without changing its registry. */
+Datum
+ddlsync_check_downstream(PG_FUNCTION_ARGS)
+{
+	Oid			relid = PG_GETARG_OID(0);
+	Relation	rel;
+	List	   *pubs;
+	bool		covered;
+
+	if (!superuser())
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("only a superuser can check downstream replication")));
+
+	rel = table_open(relid, AccessShareLock);
+	pubs = puboids_to_names(relation_all_puboids(relid));
+	covered = pubs != NIL && check_replication_streams(pubs, false);
+	table_close(rel, AccessShareLock);
+	PG_RETURN_BOOL(covered);
 }
 
 static Relation
 open_table_for_reg_op(Oid relid, const char *fnname,
-					  Oid *channel_out, Oid *registry_out)
+					  bool require_registered, Oid *channel_out)
 {
 	Relation	rel;
+	Oid			registry;
 
 	if (!superuser())
 		ereport(ERROR,
@@ -1990,8 +2014,8 @@ open_table_for_reg_op(Oid relid, const char *fnname,
 				 errmsg("only a superuser can call %s", fnname)));
 
 	*channel_out = ddlsync_channel_oid();
-	*registry_out = ddlsync_registry_oid();
-	check_core_objects(*channel_out, *registry_out);
+	registry = ddlsync_registry_oid();
+	check_core_objects(*channel_out, registry);
 
 	if (OidIsValid(find_incoming_ddlsync_sub(InvalidOid)))
 		ereport(ERROR,
@@ -2000,36 +2024,45 @@ open_table_for_reg_op(Oid relid, const char *fnname,
 
 	rel = table_open(relid, AccessExclusiveLock);
 
-	if (relid == *channel_out || relid == *registry_out)
+	if (relid == *channel_out || relid == registry)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("cannot manage pg_ddlsync internal tables")));
 
-	return rel;
-}
+	if (require_registered != is_managed_relid(registry, relid))
+	{
+		char	   *schema = get_namespace_name(RelationGetNamespace(rel));
+		char	   *table = RelationGetRelationName(rel);
 
-Datum
-ddlsync_register_table(PG_FUNCTION_ARGS)
-{
-	Oid			relid = PG_GETARG_OID(0);
-	Oid			channel;
-	Oid			registry;
-	Relation	rel;
-	char	   *schema;
-	char	   *table;
-	List	   *pubs;
-	char	   *col_sig;
-
-	rel = open_table_for_reg_op(relid, "ddlsync.register_table",
-								&channel, &registry);
-	schema = get_namespace_name(RelationGetNamespace(rel));
-	table = pstrdup(RelationGetRelationName(rel));
-
-	if (is_managed_relid(registry, relid))
+		if (require_registered)
+			ereport(ERROR,
+					(errcode(ERRCODE_UNDEFINED_OBJECT),
+					 errmsg("table \"%s.%s\" is not registered in pg_ddlsync",
+							schema, table),
+					 errhint("Call ddlsync.register_table() first.")));
 		ereport(ERROR,
 				(errcode(ERRCODE_DUPLICATE_OBJECT),
 				 errmsg("table \"%s.%s\" is already registered in pg_ddlsync",
 						schema, table)));
+	}
+
+	return rel;
+}
+
+static void
+send_registration(Oid relid, bool refresh)
+{
+	Oid			channel;
+	Relation	rel;
+	char	   *schema;
+	char	   *table;
+	List	   *pubs;
+	char	   *payload;
+
+	rel = open_table_for_reg_op(relid, refresh ? "ddlsync.refresh_table" : "ddlsync.register_table",
+								refresh, &channel);
+	schema = get_namespace_name(RelationGetNamespace(rel));
+	table = pstrdup(RelationGetRelationName(rel));
 
 	/* Step 1: Verify the table is already published */
 	pubs = puboids_to_names(relation_all_puboids(relid));
@@ -2042,15 +2075,30 @@ ddlsync_register_table(PG_FUNCTION_ARGS)
 
 	/* Step 2: Check the table and its actual replication streams. */
 	validate_managed_table(rel);
-	ensure_replication_slots_ready(pubs);
+	if (ddlsync_require_ready_slot)
+		check_replication_streams(pubs, true);
 
 	/* Step 3: Build and emit the registration event. */
-	col_sig = build_register_payload(rel, schema, table);
+	payload = build_register_payload(rel, schema, table);
 
-	registry_add_relid(relid);
-	emit_event(channel, DDL_REGISTER_TABLE, schema, table, pubs, col_sig);
+	if (!refresh)
+		registry_add_relid(relid);
+	emit_event(channel, DDL_REGISTER_TABLE, schema, table, pubs, payload);
 
 	table_close(rel, NoLock);
+}
+
+Datum
+ddlsync_register_table(PG_FUNCTION_ARGS)
+{
+	send_registration(PG_GETARG_OID(0), false);
+	PG_RETURN_VOID();
+}
+
+Datum
+ddlsync_refresh_table(PG_FUNCTION_ARGS)
+{
+	send_registration(PG_GETARG_OID(0), true);
 	PG_RETURN_VOID();
 }
 
@@ -2059,22 +2107,15 @@ ddlsync_unregister_table(PG_FUNCTION_ARGS)
 {
 	Oid			relid = PG_GETARG_OID(0);
 	Oid			channel;
-	Oid			registry;
 	Relation	rel;
 	char	   *schema;
 	char	   *table;
 	List	   *pubs;
 
 	rel = open_table_for_reg_op(relid, "ddlsync.unregister_table",
-								&channel, &registry);
+								true, &channel);
 	schema = get_namespace_name(RelationGetNamespace(rel));
 	table = pstrdup(RelationGetRelationName(rel));
-
-	if (!is_managed_relid(registry, relid))
-		ereport(ERROR,
-				(errcode(ERRCODE_UNDEFINED_OBJECT),
-				 errmsg("table \"%s.%s\" is not registered in pg_ddlsync",
-						schema, table)));
 
 	pubs = puboids_to_names(relation_all_puboids(relid));
 	registry_remove_relid(relid);

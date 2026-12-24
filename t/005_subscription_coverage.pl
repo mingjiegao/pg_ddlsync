@@ -96,6 +96,8 @@ CREATE SUBSCRIPTION sub_covered CONNECTION '$connstr'
 $sub->wait_for_subscription_sync($pub, 'sub_covered');
 check_rejected('mixed', 'a covered stream cannot compensate for an uncovered one',
 	qr/slot "sub_native" .* without "p_ddl"/);
+is($pub->safe_psql('postgres', q{SELECT ddlsync.check_downstream('unmatched')}),
+	'f', 'unrelated native streams do not imply a downstream route');
 check_rejected('unmatched', 'reject a table with no matching business stream');
 
 # Only sub_covered carries orders. Its DDL must still reach the subscriber.

@@ -93,11 +93,17 @@ shared_preload_libraries = 'pg_ddlsync'
 
 ## SQL API & Configuration
 
+### Upgrading from 1.0
+
+Let pending registrations finish and pause schema changes. Install the new files and restart PostgreSQL on each node to reload the preloaded library. Run `ALTER EXTENSION pg_ddlsync UPDATE;` in each participating database before resuming DDL. Existing subscriptions and registrations stay in place.
+
 ### Extension Objects & Functions
 
 | Object / Function | Description |
 | :--- | :--- |
 | `ddlsync.register_table(target_table regclass)` | Enroll an already-published table into DDL tracking. Auto-creates missing empty tables on subscribers, or attaches to pre-existing `READY` tables with matching columns. Transactional (`BEGIN...COMMIT` and `DO` loops supported). |
+| `ddlsync.refresh_table(target_table regclass)` | Send the current registration to new subscribers. Existing registrations keep their original timestamps. |
+| `ddlsync.check_downstream(target_table regclass)` | Check outgoing replication coverage for a table on this node. |
 | `ddlsync.unregister_table(target_table regclass)` | Stop DDL tracking for `target_table` across publisher and subscribers without altering publications or interrupting native DML replication. |
 | `ddlsync.managed_tables` | Local metadata registry `(relid oid PRIMARY KEY, registered_at timestamptz)` of tracked tables. |
 | `ddlsync.ddl_channel` | Channel table (`USING ddlsync_am`) published through the insert-only publication `p_ddl`. Terminal subscribers consume events without storing local channel rows. |
@@ -118,7 +124,19 @@ The publisher checks the active senders' `START_REPLICATION` commands before wri
 
 When removing publications with `DROP PUBLICATION` or `SET PUBLICATION`, keep the default refresh so PostgreSQL can verify the remaining table mappings. You can remove a redundant publication. To remove the last route for a registered table, unregister it on the publisher first and wait for the change to reach every subscriber. Before reattaching a populated table, reconcile its data and schema. Use `copy_data = false` only when both already match.
 
-### Generated columns on existing tables
+### Adding a subscriber to a registered table
+
+1. Keep DDL paused for that table while the new node joins. For a populated table, pre-create the matching schema on the new node and let native initial sync copy the rows. If the table is empty, pg_ddlsync can create it on a missing target when you use `copy_data = false`. This option applies to the whole subscription, so first verify that no other table needs an initial copy.
+2. Include `p_ddl` and the business publication in one subscription. Wait for streaming and for any existing target tables to reach `READY`.
+3. On the original publisher run `SELECT ddlsync.refresh_table('app.orders');`. Verify the registration in `ddlsync.managed_tables` on the new node before resuming DDL. Repeating the call is safe. It sends metadata only. It cannot restore missing rows or repair earlier schema drift.
+
+### Checking a cascade
+
+For A → B → C, run `SELECT ddlsync.check_downstream('app.orders');` on A and B as a superuser. Each call checks only the streams leaving that node. Expect `true` on both. A terminal node or a node with only unrelated streams returns `false`. A matching stream missing `p_ddl` raises an error naming the slot and publication. Wait for inactive or unverifiable slots to be ready before retrying. Verify the table, indexes and rows on C.
+
+### Generated columns
+
+Keep `publish_generated_columns = 'none'` (the default) so each node computes stored generated columns locally. pg_ddlsync rejects incompatible publications during registration, managed table changes and publication changes.
 
 When registering a table that already exists on a subscriber, pg_ddlsync compares the SQL expressions for stored and virtual generated columns. If the expressions differ, replay stops before the subscriber registers the table or forwards the event. Correct the column named in the error on the subscriber and retry the original transaction. If the subscription disabled itself on error, enable it again after the correction.
 

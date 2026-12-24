@@ -6,7 +6,7 @@ OBJS = \
 	pg_ddlsync.o
 
 EXTENSION = pg_ddlsync
-DATA = pg_ddlsync--1.0.sql
+DATA = pg_ddlsync--1.0.sql pg_ddlsync--1.0--1.1.sql
 PGFILEDESC = "pg_ddlsync - automatic DDL synchronization over native logical replication"
 
 REGRESS = pg_ddlsync
