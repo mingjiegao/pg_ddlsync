@@ -156,6 +156,8 @@ typedef struct AlterTablePreInfo
 	List	   *gen_colnames;
 	List	   *ident_colnames;
 	List	   *connames;
+	List	   *unvalidated;
+	char	  **notnull_names;	/* indexed by attribute number */
 } AlterTablePreInfo;
 
 static bool ddlsync_enabled = true;
@@ -817,10 +819,9 @@ format_column_def(Relation rel, Form_pg_attribute att, bool for_create_table,
 	{
 		if (att->attidentity != '\0')
 		{
-			appendStringInfo(buf, "%s %s%s GENERATED %s AS IDENTITY",
+			appendStringInfo(buf, "%s %s GENERATED %s AS IDENTITY",
 							 quote_identifier(NameStr(att->attname)),
 							 format_type_safe(att->atttypid, att->atttypmod),
-							 att->attnotnull ? " NOT NULL" : "",
 							 att->attidentity == ATTRIBUTE_IDENTITY_ALWAYS ? "ALWAYS" : "BY DEFAULT");
 			return;
 		}
@@ -860,9 +861,6 @@ format_column_def(Relation rel, Form_pg_attribute att, bool for_create_table,
 		defstr = deparse_catalog_expr(stringToNode(adbin), NULL);
 		appendStringInfo(buf, " DEFAULT %s", defstr);
 	}
-
-	if (att->attnotnull)
-		appendStringInfoString(buf, " NOT NULL");
 }
 
 /*
@@ -934,6 +932,16 @@ layout_mismatch:
 					RelationGetRelationName(rel))));
 }
 
+static char *
+format_add_constraint(const char *schema, const char *table, Form_pg_constraint con)
+{
+	return psprintf("ALTER TABLE ONLY %s.%s ADD CONSTRAINT %s %s",
+					quote_identifier(schema),
+					quote_identifier(table),
+					quote_identifier(NameStr(con->conname)),
+					deparse_constraintdef_safe(con->oid));
+}
+
 /*
  * Synthesize the registration payload ("EMPTY=<0|1>;SIGLEN=<n>;<sig><ddl>")
  * so subscribers can either verify an existing synced table or automatically
@@ -955,6 +963,8 @@ build_register_payload(Relation rel, const char *schema, const char *table)
 	ListCell   *lc;
 	char	   *cmt;
 	StringInfoData ddl;
+	StringInfoData post;
+	Bitmapset  *valid_nn = NULL;
 	StringInfoData out;
 	bool		first_col = true;
 	int			i;
@@ -976,21 +986,13 @@ build_register_payload(Relation rel, const char *schema, const char *table)
 		first_col = false;
 		format_column_def(rel, att, true, &ddl);
 	}
-	appendStringInfoChar(&ddl, ')');
 
-	/* Drop implicit NOT NULL if a serial/identity column was made nullable */
-	for (i = 0; i < desc->natts; i++)
-	{
-		Form_pg_attribute att = TupleDescAttr(desc, i);
-
-		if (!att->attisdropped && !att->attnotnull &&
-			(att->attidentity != '\0' || has_owned_sequence(relid, att->attnum)))
-			appendStringInfo(&ddl, "; ALTER TABLE ONLY %s.%s ALTER COLUMN %s DROP NOT NULL",
-							 quote_identifier(schema),
-							 quote_identifier(table),
-							 quote_identifier(NameStr(att->attname)));
-	}
-
+	/*
+	 * Declare valid NOT NULL constraints in CREATE TABLE so even serial,
+	 * identity and primary key columns keep the publisher's constraint name.
+	 * NOT VALID only survives as a later ADD CONSTRAINT.
+	 */
+	initStringInfo(&post);
 	conRel = table_open(ConstraintRelationId, AccessShareLock);
 	ScanKeyInit(&key, Anum_pg_constraint_conrelid, BTEqualStrategyNumber,
 				F_OIDEQ, ObjectIdGetDatum(relid));
@@ -1000,20 +1002,22 @@ build_register_payload(Relation rel, const char *schema, const char *table)
 	{
 		Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(tup);
 
-		if (con->contype == CONSTRAINT_NOTNULL)
-			continue;
+		if (con->contype == CONSTRAINT_NOTNULL && con->convalidated)
+		{
+			valid_nn = bms_add_member(valid_nn, extractNotNullColumn(tup));
+			appendStringInfo(&ddl, ", CONSTRAINT %s %s",
+							 quote_identifier(NameStr(con->conname)),
+							 deparse_constraintdef_safe(con->oid));
+		}
+		else
+			appendStringInfo(&post, "; %s", format_add_constraint(schema, table, con));
 
-		appendStringInfo(&ddl, "; ALTER TABLE ONLY %s.%s ADD CONSTRAINT %s %s",
-						 quote_identifier(schema),
-						 quote_identifier(table),
-						 quote_identifier(NameStr(con->conname)),
-						 deparse_constraintdef_safe(con->oid));
 		if (OidIsValid(con->conindid))
 			con_indexes = lappend_oid(con_indexes, con->conindid);
 
 		cmt = GetComment(con->oid, ConstraintRelationId, 0);
 		if (cmt != NULL)
-			appendStringInfo(&ddl, "; COMMENT ON CONSTRAINT %s ON %s.%s IS %s",
+			appendStringInfo(&post, "; COMMENT ON CONSTRAINT %s ON %s.%s IS %s",
 							 quote_identifier(NameStr(con->conname)),
 							 quote_identifier(schema),
 							 quote_identifier(table),
@@ -1022,6 +1026,22 @@ build_register_payload(Relation rel, const char *schema, const char *table)
 	systable_endscan(scan);
 	table_close(conRel, AccessShareLock);
 
+	appendStringInfoChar(&ddl, ')');
+
+	/* A serial column may be nullable or have a NOT VALID constraint. */
+	for (i = 0; i < desc->natts; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(desc, i);
+
+		if (!att->attisdropped && !bms_is_member(att->attnum, valid_nn) &&
+			(att->attidentity != '\0' || has_owned_sequence(relid, att->attnum)))
+			appendStringInfo(&ddl, "; ALTER TABLE ONLY %s.%s ALTER COLUMN %s DROP NOT NULL",
+							 quote_identifier(schema),
+							 quote_identifier(table),
+							 quote_identifier(NameStr(att->attname)));
+	}
+
+	appendStringInfoString(&ddl, post.data);
 	sec_indexes = list_difference_oid(RelationGetIndexList(rel), con_indexes);
 	foreach(lc, sec_indexes)
 	{
@@ -1190,15 +1210,15 @@ str_list_member(List *list, const char *str)
 	return false;
 }
 
-static List *
-collect_table_connames(Oid relid)
+static void
+capture_constraints(Oid relid, AlterTablePreInfo *info)
 {
 	Relation	conRel;
 	ScanKeyData key;
 	SysScanDesc scan;
 	HeapTuple	tup;
-	List	   *names = NIL;
 
+	info->notnull_names = palloc0_array(char *, info->desc->natts + 1);
 	conRel = table_open(ConstraintRelationId, AccessShareLock);
 	ScanKeyInit(&key, Anum_pg_constraint_conrelid, BTEqualStrategyNumber,
 				F_OIDEQ, ObjectIdGetDatum(relid));
@@ -1207,13 +1227,16 @@ collect_table_connames(Oid relid)
 	while (HeapTupleIsValid(tup = systable_getnext(scan)))
 	{
 		Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(tup);
+		char	   *name = pstrdup(NameStr(con->conname));
 
-		if (con->contype != CONSTRAINT_NOTNULL)
-			names = lappend(names, pstrdup(NameStr(con->conname)));
+		info->connames = lappend(info->connames, name);
+		if (!con->convalidated)
+			info->unvalidated = lappend(info->unvalidated, name);
+		if (con->contype == CONSTRAINT_NOTNULL)
+			info->notnull_names[extractNotNullColumn(tup)] = name;
 	}
 	systable_endscan(scan);
 	table_close(conRel, AccessShareLock);
-	return names;
 }
 
 /* -------------------------------------------------------------------------
@@ -2581,6 +2604,7 @@ validate_alter_table_cmds_pre(AlterTableStmt *alter, Oid relid)
 
 					if ((con->contype != CONSTR_PRIMARY &&
 						 con->contype != CONSTR_UNIQUE &&
+						 con->contype != CONSTR_NOTNULL &&
 						 con->contype != CONSTR_CHECK) ||
 						con->deferrable)
 						ereport_unsupported_managed_ddl(relid);
@@ -2675,7 +2699,7 @@ capture_alter_pre_info(Oid relid)
 		if (att->attidentity != '\0')
 			info->ident_colnames = lappend(info->ident_colnames, pstrdup(NameStr(att->attname)));
 	}
-	info->connames = collect_table_connames(relid);
+	capture_constraints(relid, info);
 	table_close(rel, AccessShareLock);
 	return info;
 }
@@ -2739,6 +2763,7 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 	Oid			relid = RelationGetRelid(rel);
 	TupleDesc	desc = RelationGetDescr(rel);
 	List	   *dropped_cons = NIL;
+	List	   *other_constraints = NIL;
 	bool		has_ri = false;
 	ListCell   *lc;
 	Relation	conRel;
@@ -2779,6 +2804,14 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 
 				emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
 			}
+		}
+		else if (cmd->subtype == AT_DropNotNull || cmd->subtype == AT_DropColumn)
+		{
+			/* A later ADD in this statement can reuse the dropped name. */
+			AttrNumber	attnum = SPI_fnumber(pre->desc, cmd->name);
+
+			if (attnum > 0 && pre->notnull_names[attnum])
+				dropped_cons = lappend(dropped_cons, pre->notnull_names[attnum]);
 		}
 		else if (cmd->subtype == AT_ReplicaIdentity)
 			has_ri = true;
@@ -2886,7 +2919,42 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 		}
 	}
 
-	/* Phase 4: SET EXPRESSION, SET DEFAULT, SET NOT NULL, ADD/SET IDENTITY */
+	/*
+	 * A column's attnotnull flag does not describe the name or validation
+	 * state. Replay the catalog change once, whether it came from a column
+	 * clause, SET NOT NULL or ADD CONSTRAINT. Install NOT NULL constraints
+	 * before PRIMARY KEY and IDENTITY can create one with a different name.
+	 */
+	conRel = table_open(ConstraintRelationId, AccessShareLock);
+	ScanKeyInit(&key, Anum_pg_constraint_conrelid, BTEqualStrategyNumber,
+				F_OIDEQ, ObjectIdGetDatum(relid));
+	scan = systable_beginscan(conRel, ConstraintRelidTypidNameIndexId, true,
+							  NULL, 1, &key);
+	while (HeapTupleIsValid(tup = systable_getnext(scan)))
+	{
+		Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(tup);
+		const char *name = NameStr(con->conname);
+		char	   *sql;
+
+		if (!str_list_member(pre->connames, name) ||
+			str_list_member(dropped_cons, name))
+			sql = format_add_constraint(schema, table, con);
+		else if (con->convalidated && str_list_member(pre->unvalidated, name))
+			sql = psprintf("ALTER TABLE ONLY %s.%s VALIDATE CONSTRAINT %s",
+						   quote_identifier(schema), quote_identifier(table),
+						   quote_identifier(name));
+		else
+			continue;
+
+		if (con->contype == CONSTRAINT_NOTNULL)
+			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+		else
+			other_constraints = lappend(other_constraints, sql);
+	}
+	systable_endscan(scan);
+	table_close(conRel, AccessShareLock);
+
+	/* Phase 4: SET EXPRESSION, SET DEFAULT, ADD/SET IDENTITY */
 	foreach(lc, alter->cmds)
 	{
 		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
@@ -2921,15 +2989,6 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 						   defstr);
 			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
 		}
-		else if (cmd->subtype == AT_SetNotNull)
-		{
-			char	   *sql = psprintf("ALTER TABLE ONLY %s.%s ALTER COLUMN %s SET NOT NULL",
-									   quote_identifier(schema),
-									   quote_identifier(table),
-									   quote_identifier(cmd->name));
-
-			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
-		}
 		else if (cmd->subtype == AT_AddIdentity &&
 				 !str_list_member(pre->ident_colnames, cmd->name))
 		{
@@ -2959,54 +3018,9 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 		}
 	}
 
-	/* Phase 5: Emit newly added constraints & VALIDATE CONSTRAINT */
-	conRel = table_open(ConstraintRelationId, AccessShareLock);
-	ScanKeyInit(&key, Anum_pg_constraint_conrelid, BTEqualStrategyNumber,
-				F_OIDEQ, ObjectIdGetDatum(relid));
-	scan = systable_beginscan(conRel, ConstraintRelidTypidNameIndexId, true,
-							  NULL, 1, &key);
-	while (HeapTupleIsValid(tup = systable_getnext(scan)))
-	{
-		Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(tup);
-		const char *conname;
-		char	   *condef;
-		char	   *sql;
-
-		if (con->contype == CONSTRAINT_NOTNULL)
-			continue;
-
-		conname = NameStr(con->conname);
-		if (str_list_member(pre->connames, conname) &&
-			!str_list_member(dropped_cons, conname))
-			continue;
-
-		condef = deparse_constraintdef_safe(con->oid);
-		sql = psprintf("ALTER TABLE ONLY %s.%s ADD CONSTRAINT %s %s",
-					   quote_identifier(schema),
-					   quote_identifier(table),
-					   quote_identifier(conname),
-					   condef);
-		emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
-	}
-	systable_endscan(scan);
-	table_close(conRel, AccessShareLock);
-
-	foreach(lc, alter->cmds)
-	{
-		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
-
-		if (cmd->subtype == AT_ValidateConstraint &&
-			str_list_member(pre->connames, cmd->name) &&
-			!str_list_member(dropped_cons, cmd->name))
-		{
-			char	   *sql = psprintf("ALTER TABLE ONLY %s.%s VALIDATE CONSTRAINT %s",
-									   quote_identifier(schema),
-									   quote_identifier(table),
-									   quote_identifier(cmd->name));
-
-			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
-		}
-	}
+	/* Phase 5: Add or validate the remaining constraints. */
+	foreach(lc, other_constraints)
+		emit_event(channel, DDL_EXEC, schema, table, pubnames, lfirst(lc));
 
 	/* Phase 6: REPLICA IDENTITY */
 	if (has_ri)

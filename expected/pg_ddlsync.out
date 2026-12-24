@@ -207,42 +207,44 @@ SELECT count(*) AS remaining_managed FROM ddlsync.managed_tables;
                  0
 (1 row)
 
+\pset format unaligned
 SELECT protocol_version, op_type, schema_name, table_name, pub_names, ddl_sql
 FROM ddlsync.ddl_channel
 ORDER BY ctid;
- protocol_version |     op_type      | schema_name | table_name | pub_names |                                                                                                                                                                                                                                                 ddl_sql                                                                                                                                                                                                                                                 
-------------------+------------------+-------------+------------+-----------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-                1 | register_table   | app         | orders     | {p_biz}   | EMPTY=0;SIGLEN=103;id:integer:1:-;code:text:1:-;balance:integer:0:-;note:text:0:-;created_at:timestamp with time zone:1:-;CREATE SCHEMA IF NOT EXISTS app; CREATE TABLE app.orders (id serial, code text NOT NULL, balance integer DEFAULT '-5'::integer, note text DEFAULT 'a\n'::text, created_at timestamp with time zone DEFAULT now() NOT NULL); ALTER TABLE ONLY app.orders ADD CONSTRAINT orders_code_key UNIQUE (code); ALTER TABLE ONLY app.orders ADD CONSTRAINT orders_pkey PRIMARY KEY (id)
-                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders ADD COLUMN amount integer DEFAULT 10
-                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders ADD COLUMN qty integer DEFAULT 1 NOT NULL
-                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders ADD COLUMN status app.order_status DEFAULT 'new'::app.order_status NOT NULL
-                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders ADD COLUMN line_total integer GENERATED ALWAYS AS ((amount * qty)) STORED
-                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders ADD CONSTRAINT chk_qty_pos CHECK ((qty > 0))
-                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders ALTER COLUMN balance TYPE bigint
-                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders ALTER COLUMN balance SET DEFAULT 20
-                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders ALTER COLUMN note SET NOT NULL
-                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders ALTER COLUMN note DROP NOT NULL
-                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders ALTER COLUMN balance DROP DEFAULT
-                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders ALTER COLUMN line_total SET EXPRESSION AS (((amount * qty) * 2))
-                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders ALTER COLUMN line_total DROP EXPRESSION
-                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders RENAME CONSTRAINT chk_qty_pos TO chk_qty_valid
-                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders DROP CONSTRAINT chk_qty_valid RESTRICT
-                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders DROP COLUMN line_total RESTRICT
-                1 | ddl              | app         | orders     | {p_biz}   | CREATE INDEX idx_orders_code_lower ON app.orders USING btree (lower(code)) WHERE (qty > 0)
-                1 | ddl              | app         | orders     | {p_biz}   | ALTER INDEX app.idx_orders_code_lower RENAME TO idx_orders_code_norm
-                1 | ddl              | app         | orders     | {p_biz}   | COMMENT ON TABLE app.orders IS 'Order table'
-                1 | ddl              | app         | orders     | {p_biz}   | COMMENT ON COLUMN app.orders.code IS 'Unique order code'
-                1 | ddl              | app         | orders     | {p_biz}   | COMMENT ON INDEX app.idx_orders_code_norm IS 'Normalized code index'
-                1 | ddl              | app         | orders     | {p_biz}   | DROP INDEX app.idx_orders_code_norm RESTRICT
-                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders REPLICA IDENTITY FULL
-                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders REPLICA IDENTITY DEFAULT
-                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders RENAME COLUMN amount TO total
-                1 | ddl              | app         | orders     | {p_biz}   | ALTER TABLE ONLY app.orders RENAME TO sales
-                1 | register_table   | app         | extra      | {p_biz}   | EMPTY=1;SIGLEN=15;id:integer:1:-;CREATE SCHEMA IF NOT EXISTS app; CREATE TABLE app.extra (id integer NOT NULL); ALTER TABLE ONLY app.extra ADD CONSTRAINT extra_pkey PRIMARY KEY (id)
-                1 | unregister_table | app         | extra      | {p_biz}   | 
-                1 | drop_table       | app         | sales      | {p_biz}   | DROP TABLE app.sales RESTRICT
-(29 rows)
-
+protocol_version|op_type|schema_name|table_name|pub_names|ddl_sql
+1|register_table|app|orders|{p_biz}|EMPTY=0;SIGLEN=103;id:integer:1:-;code:text:1:-;balance:integer:0:-;note:text:0:-;created_at:timestamp with time zone:1:-;CREATE SCHEMA IF NOT EXISTS app; CREATE TABLE app.orders (id serial, code text, balance integer DEFAULT '-5'::integer, note text DEFAULT 'a\n'::text, created_at timestamp with time zone DEFAULT now(), CONSTRAINT orders_code_not_null NOT NULL code, CONSTRAINT orders_created_at_not_null NOT NULL created_at, CONSTRAINT orders_id_not_null NOT NULL id); ALTER TABLE ONLY app.orders ADD CONSTRAINT orders_code_key UNIQUE (code); ALTER TABLE ONLY app.orders ADD CONSTRAINT orders_pkey PRIMARY KEY (id)
+1|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders ADD COLUMN amount integer DEFAULT 10
+1|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders ADD COLUMN qty integer DEFAULT 1
+1|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders ADD COLUMN status app.order_status DEFAULT 'new'::app.order_status
+1|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders ADD COLUMN line_total integer GENERATED ALWAYS AS ((amount * qty)) STORED
+1|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders ADD CONSTRAINT orders_qty_not_null NOT NULL qty
+1|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders ADD CONSTRAINT orders_status_not_null NOT NULL status
+1|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders ADD CONSTRAINT chk_qty_pos CHECK ((qty > 0))
+1|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders ALTER COLUMN balance TYPE bigint
+1|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders ADD CONSTRAINT orders_note_not_null NOT NULL note
+1|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders ALTER COLUMN balance SET DEFAULT 20
+1|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders ALTER COLUMN note DROP NOT NULL
+1|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders ALTER COLUMN balance DROP DEFAULT
+1|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders ALTER COLUMN line_total SET EXPRESSION AS (((amount * qty) * 2))
+1|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders ALTER COLUMN line_total DROP EXPRESSION
+1|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders RENAME CONSTRAINT chk_qty_pos TO chk_qty_valid
+1|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders DROP CONSTRAINT chk_qty_valid RESTRICT
+1|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders DROP COLUMN line_total RESTRICT
+1|ddl|app|orders|{p_biz}|CREATE INDEX idx_orders_code_lower ON app.orders USING btree (lower(code)) WHERE (qty > 0)
+1|ddl|app|orders|{p_biz}|ALTER INDEX app.idx_orders_code_lower RENAME TO idx_orders_code_norm
+1|ddl|app|orders|{p_biz}|COMMENT ON TABLE app.orders IS 'Order table'
+1|ddl|app|orders|{p_biz}|COMMENT ON COLUMN app.orders.code IS 'Unique order code'
+1|ddl|app|orders|{p_biz}|COMMENT ON INDEX app.idx_orders_code_norm IS 'Normalized code index'
+1|ddl|app|orders|{p_biz}|DROP INDEX app.idx_orders_code_norm RESTRICT
+1|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders REPLICA IDENTITY FULL
+1|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders REPLICA IDENTITY DEFAULT
+1|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders RENAME COLUMN amount TO total
+1|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders RENAME TO sales
+1|register_table|app|extra|{p_biz}|EMPTY=1;SIGLEN=15;id:integer:1:-;CREATE SCHEMA IF NOT EXISTS app; CREATE TABLE app.extra (id integer, CONSTRAINT extra_id_not_null NOT NULL id); ALTER TABLE ONLY app.extra ADD CONSTRAINT extra_pkey PRIMARY KEY (id)
+1|unregister_table|app|extra|{p_biz}|
+1|drop_table|app|sales|{p_biz}|DROP TABLE app.sales RESTRICT
+(31 rows)
+\pset format aligned
 DELETE FROM ddlsync.ddl_channel;
 SELECT count(*) FROM ddlsync.ddl_channel;
  count 

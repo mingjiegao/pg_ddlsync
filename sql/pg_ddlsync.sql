@@ -158,9 +158,11 @@ DROP TABLE other.extra;
 DROP TABLE app.sales;
 SELECT count(*) AS remaining_managed FROM ddlsync.managed_tables;
 
+\pset format unaligned
 SELECT protocol_version, op_type, schema_name, table_name, pub_names, ddl_sql
 FROM ddlsync.ddl_channel
 ORDER BY ctid;
+\pset format aligned
 
 DELETE FROM ddlsync.ddl_channel;
 SELECT count(*) FROM ddlsync.ddl_channel;
