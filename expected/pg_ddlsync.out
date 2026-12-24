@@ -212,7 +212,7 @@ SELECT protocol_version, op_type, schema_name, table_name, pub_names, ddl_sql
 FROM ddlsync.ddl_channel
 ORDER BY ctid;
 protocol_version|op_type|schema_name|table_name|pub_names|ddl_sql
-1|register_table|app|orders|{p_biz}|EMPTY=0;SIGLEN=103;id:integer:1:-;code:text:1:-;balance:integer:0:-;note:text:0:-;created_at:timestamp with time zone:1:-;CREATE SCHEMA IF NOT EXISTS app; CREATE TABLE app.orders (id serial, code text, balance integer DEFAULT '-5'::integer, note text DEFAULT 'a\n'::text, created_at timestamp with time zone DEFAULT now(), CONSTRAINT orders_code_not_null NOT NULL code, CONSTRAINT orders_created_at_not_null NOT NULL created_at, CONSTRAINT orders_id_not_null NOT NULL id); ALTER TABLE ONLY app.orders ADD CONSTRAINT orders_code_key UNIQUE (code); ALTER TABLE ONLY app.orders ADD CONSTRAINT orders_pkey PRIMARY KEY (id)
+1|register_table|app|orders|{p_biz}|EMPTY=0;SIGLEN=103;id:integer:1:-;code:text:1:-;balance:integer:0:-;note:text:0:-;created_at:timestamp with time zone:1:-;
 1|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders ADD COLUMN amount integer DEFAULT 10
 1|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders ADD COLUMN qty integer DEFAULT 1
 1|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders ADD COLUMN status app.order_status DEFAULT 'new'::app.order_status

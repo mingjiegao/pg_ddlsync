@@ -942,18 +942,11 @@ format_add_constraint(const char *schema, const char *table, Form_pg_constraint 
 					deparse_constraintdef_safe(con->oid));
 }
 
-/*
- * Synthesize the registration payload ("EMPTY=<0|1>;SIGLEN=<n>;<sig><ddl>")
- * so subscribers can either verify an existing synced table or automatically
- * create an empty newly-registered table and attach it to pg_subscription_rel.
- */
 static char *
-build_register_payload(Relation rel, const char *schema, const char *table)
+build_bootstrap_sql(Relation rel, const char *schema, const char *table)
 {
 	Oid			relid = RelationGetRelid(rel);
 	TupleDesc	desc = RelationGetDescr(rel);
-	bool		is_empty = relation_is_empty(rel);
-	char	   *col_sig = build_column_signature(rel, NULL);
 	Relation	conRel;
 	ScanKeyData key;
 	SysScanDesc scan;
@@ -965,7 +958,6 @@ build_register_payload(Relation rel, const char *schema, const char *table)
 	StringInfoData ddl;
 	StringInfoData post;
 	Bitmapset  *valid_nn = NULL;
-	StringInfoData out;
 	bool		first_col = true;
 	int			i;
 
@@ -1082,10 +1074,21 @@ build_register_payload(Relation rel, const char *schema, const char *table)
 							 quote_literal_cstr(cmt));
 	}
 
-	initStringInfo(&out);
-	appendStringInfo(&out, "EMPTY=%d;SIGLEN=%zu;%s%s",
-					 is_empty ? 1 : 0, strlen(col_sig), col_sig, ddl.data);
-	return out.data;
+	return ddl.data;
+}
+
+/*
+ * A populated source always requires a pre-existing, synchronized target.
+ * Only empty sources can bootstrap a table, possibly several hops away.
+ */
+static char *
+build_register_payload(Relation rel, const char *schema, const char *table)
+{
+	bool		empty = relation_is_empty(rel);
+	char	   *sig = build_column_signature(rel, NULL);
+
+	return psprintf("EMPTY=%d;SIGLEN=%zu;%s%s", empty ? 1 : 0, strlen(sig), sig,
+					empty ? build_bootstrap_sql(rel, schema, table) : "");
 }
 
 static void
