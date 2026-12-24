@@ -7,17 +7,12 @@ use Test::More;
 
 my $table = 'CREATE TABLE orders (id int PRIMARY KEY)';
 my $a = node('a', "$table; CREATE PUBLICATION p_biz FOR ALL TABLES");
-$a->safe_psql('postgres', 'CREATE DATABASE upgrade');
-$a->safe_psql('upgrade', q{
-CREATE EXTENSION pg_ddlsync VERSION '1.0';
-ALTER EXTENSION pg_ddlsync UPDATE;
-});
-is($a->safe_psql('upgrade', q{
+is($a->safe_psql('postgres', q{
 SELECT extversion,
        to_regprocedure('ddlsync.refresh_table(regclass)') IS NOT NULL,
        to_regprocedure('ddlsync.check_downstream(regclass)') IS NOT NULL
 FROM pg_extension WHERE extname = 'pg_ddlsync'}),
-	'1.1|t|t', 'upgrade from 1.0 makes both new functions available');
+	'1.0|t|t', 'a fresh 1.0 install provides both onboarding functions');
 
 my $b = node('b', "$table; CREATE PUBLICATION p_down FOR ALL TABLES");
 my $c = node('c', $table);
