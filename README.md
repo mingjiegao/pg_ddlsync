@@ -120,10 +120,6 @@ For day-to-day checks, [inspect replication](./tools/status.sql), [compare schem
 
 ## SQL API & Configuration
 
-### Upgrading from 1.0
-
-Let pending registrations finish and pause schema changes. Install the new files and restart PostgreSQL on each node to reload the preloaded library. Run `ALTER EXTENSION pg_ddlsync UPDATE;` in each participating database before resuming DDL. Existing subscriptions and registrations stay in place.
-
 ### Extension Objects & Functions
 
 | Object / Function | Description |
@@ -167,7 +163,7 @@ Keep `publish_generated_columns = 'none'` (the default) so each node computes st
 
 When registering a table that already exists on a subscriber, pg_ddlsync compares the SQL expressions for stored and virtual generated columns. If the expressions differ, replay stops before the subscriber registers the table or forwards the event. Correct the column named in the error on the subscriber and retry the original transaction. If the subscription disabled itself on error, enable it again after the correction.
 
-Keep the definitions of referenced functions consistent across nodes. The check compares the expressions that call those functions and does not inspect their bodies. Older events can lack these expressions. Follow the [upgrade steps](#upgrading-from-10) before registering more tables.
+Keep the definitions of referenced functions consistent across nodes. The check compares the expressions that call those functions and does not inspect their bodies.
 
 ### Local TRUNCATE on a subscriber
 
@@ -309,4 +305,4 @@ make -C contrib/pg_ddlsync check PROVE_TESTS=t/001_basic.pl
 make -C contrib/pg_ddlsync check PROVE_TESTS=t/002_failures.pl
 ```
 
-The [SQL suite](./sql/pg_ddlsync.sql) checks registration, DDL generation and rejected commands. The [TAP suites](./t) cover replication, concurrency, schema and data parity, recovery, upgrades, subscriber onboarding and the operations scripts.
+The [SQL suite](./sql/pg_ddlsync.sql) checks registration, DDL generation and rejected commands. The [TAP suites](./t) cover replication, concurrency, schema and data parity, recovery, first-time installation, subscriber onboarding and the operations scripts.
