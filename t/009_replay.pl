@@ -82,6 +82,22 @@ is($sub->safe_psql('postgres',
 	q{SELECT to_regclass('qty_v3'), to_regclass('orders'), max(id) FROM heartbeat}),
 	'|orders|2', 'DROP, table renames and unrelated DML all reach the subscriber');
 
+# Local TRUNCATE is a data operation, but can still break replication.
+$sub->safe_psql('postgres', 'CREATE TABLE scratch (n int); INSERT INTO scratch VALUES (1)');
+for my $tables ('orders', 'scratch, orders')
+{
+	my ($ret, $out, $err) = $sub->psql('postgres', "TRUNCATE $tables");
+	isnt($ret, 0, "local TRUNCATE $tables is rejected");
+	like($err, qr/cannot locally modify.*orders/, 'error identifies the managed target');
+}
+my $counts = 'SELECT (SELECT count(*) FROM scratch), (SELECT count(*) FROM orders)';
+is($sub->safe_psql('postgres', $counts), '1|1', 'both tables survive a rejected TRUNCATE');
+$sub->safe_psql('postgres', 'TRUNCATE scratch');
+is($sub->safe_psql('postgres', $counts), '0|1', 'unmanaged table can be truncated locally');
+$pub->safe_psql('postgres', 'TRUNCATE orders');
+$pub->wait_for_catchup('s');
+is($sub->safe_psql('postgres', $counts), '0|0', 'publisher TRUNCATE still replicates');
+
 $sub->stop;
 $pub->stop;
 done_testing();

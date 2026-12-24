@@ -3065,6 +3065,20 @@ lock_rename_target(RenameStmt *stmt, const char **index_name)
 	}
 }
 
+/* Check the same privilege as core before waiting for an exclusive lock. */
+static void
+check_truncate_acl(const RangeVar *rv, Oid oid, Oid oldoid, void *arg)
+{
+	if (OidIsValid(oid))
+	{
+		AclResult	acl = object_aclcheck(RelationRelationId, oid, GetUserId(),
+										 ACL_TRUNCATE);
+
+		if (acl != ACLCHECK_OK)
+			aclcheck_error(acl, OBJECT_TABLE, rv->relname);
+	}
+}
+
 static void
 ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 					   bool readOnlyTree, ProcessUtilityContext context,
@@ -3122,27 +3136,27 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 		return;
 	}
 
-	if (IsA(stmt, TruncateStmt))
-	{
-		foreach(lc, castNode(TruncateStmt, stmt)->relations)
-		{
-			Oid			rid = RangeVarGetRelid(lfirst_node(RangeVar, lc), NoLock, true);
-
-			if (rid == channel || rid == registry)
-				ereport(ERROR,
-						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						 errmsg("cannot truncate pg_ddlsync internal tables")));
-		}
-		call_standard_utility(pstmt, queryString, readOnlyTree, context,
-							  params, queryEnv, dest, qc);
-		return;
-	}
-
 	/* Pre-check DDL statement by AST before calling standard_ProcessUtility */
 	is_subscriber = OidIsValid(find_incoming_ddlsync_sub(InvalidOid));
 
 	switch (nodeTag(stmt))
 	{
+		case T_TruncateStmt:
+			foreach(lc, castNode(TruncateStmt, stmt)->relations)
+			{
+				RangeVar   *rv = lfirst_node(RangeVar, lc);
+				Oid			rid = RangeVarGetRelidExtended(rv, AccessExclusiveLock,
+														 0, check_truncate_acl, NULL);
+
+				if (rid == channel || rid == registry)
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("cannot truncate pg_ddlsync internal tables")));
+				if (is_subscriber && is_managed_relid(registry, rid))
+					check_managed_target_allowed(rid, channel, registry, true);
+			}
+			break;
+
 		case T_AlterTableStmt:
 			{
 				AlterTableStmt *alter = castNode(AlterTableStmt, stmt);

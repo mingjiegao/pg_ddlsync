@@ -122,6 +122,12 @@ When registering a table that already exists on a subscriber, pg_ddlsync compare
 
 Keep the definitions of referenced functions consistent across nodes. The check compares the expressions that call those functions and does not inspect their bodies. Before upgrading, let pending registrations finish. Upgrade all nodes before registering more tables with generated columns because older registration events lack the expressions.
 
+### Local TRUNCATE on a subscriber
+
+The default subscriber guard rejects a local `TRUNCATE` if any named table is registered. The whole statement fails before any table is emptied. Publisher-originated truncation still replicates, and local tables can be truncated independently. The superuser override `pg_ddlsync.allow_subscriber_ddl` also covers local truncation.
+
+After accidental data loss, check `confl_update_missing` in `pg_stat_subscription_stats` even if `apply_error_count` is zero. A later update can skip a missing row. Reconcile the affected rows before resuming writes.
+
 ### Common Topologies
 
 - **Multi-Hop Cascading (`A -> B -> C`)**: Create a downstream publication on transit node `B` (e.g. `CREATE PUBLICATION p_down FOR ALL TABLES;`) and subscribe `C` to `PUBLICATION p_ddl, p_down`. Node `B` forwards matching DDL events to `C` automatically.
