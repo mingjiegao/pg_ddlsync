@@ -2074,10 +2074,20 @@ check_subscription_pre(Node *stmt, Oid channel, Oid registry)
 			 as->kind == ALTER_SUBSCRIPTION_SET_PUBLICATION) &&
 			pub_list_has_channel_pub(as->publication))
 		{
+			DefElem    *refresh = find_defelem(as->options, "refresh");
+
 			if (!superuser())
 				ereport(ERROR,
 						(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
 						 errmsg("only a superuser can attach p_ddl to a subscription")));
+
+			/* Without a refresh, apply skips channel rows with no local mapping. */
+			if (refresh != NULL && !defGetBoolean(refresh))
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("cannot attach p_ddl to subscription \"%s\" with refresh = false",
+								as->subname),
+						 errhint("Omit the refresh option or set refresh = true to initialize the DDL channel.")));
 
 			check_core_objects(channel, registry);
 			LockRelationOid(channel, ShareUpdateExclusiveLock);

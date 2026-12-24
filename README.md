@@ -124,6 +124,7 @@ The publisher checks the active senders' `START_REPLICATION` commands before wri
   ALTER SUBSCRIPTION existing_sub SET (streaming = off);
   ALTER SUBSCRIPTION existing_sub ADD PUBLICATION p_ddl;
   ```
+  When first attaching `p_ddl` with `ADD PUBLICATION` or `SET PUBLICATION`, keep the default refresh. The extension rejects `refresh = false` because the subscriber needs a local channel mapping to apply DDL. Wait for replication to resume before registering tables. Refreshing an older, incomplete subscription cannot recover events it already skipped.
 - **Channel Maintenance** (on publisher and transit nodes):
   ```sql
   DELETE FROM ddlsync.ddl_channel WHERE stored_at < now() - interval '7 days';
