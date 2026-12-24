@@ -142,6 +142,8 @@ On a registered table with existing rows, `ADD COLUMN` backfills and implicit `A
 
 To use a time-dependent default for future inserts only, add a nullable column first and then use `ALTER COLUMN ... SET DEFAULT now()`. On an empty table you can specify the default directly.
 
+The extension uses ISO dates and full floating-point precision when it generates and replays DDL. This preserves constant defaults during table creation and backfill even if the migration session uses a different `DateStyle` or a low `extra_float_digits` setting. If an earlier migration used those settings, compare rows that existed before the migration on both nodes. New inserts can match even when older values differ.
+
 | Category | Behavior | Covered Operations |
 | :--- | :--- | :--- |
 | **Set B: Synchronized** | Deparsed from `pg_catalog` into canonical SQL and replayed on subscribers | `ALTER TABLE` (`ADD/DROP COLUMN`, `ALTER TYPE [COLLATE]`, `SET/DROP DEFAULT`, `SET/DROP NOT NULL`, `SET/DROP EXPRESSION`, `ADD/SET/DROP IDENTITY`, `ADD/VALIDATE/DROP CONSTRAINT` for `PRIMARY KEY` / `UNIQUE` / `CHECK`, `REPLICA IDENTITY`, multi-subcommand `ALTER TABLE`), `CREATE/ALTER RENAME/DROP INDEX`, `RENAME TABLE/COLUMN/CONSTRAINT`, `COMMENT ON TABLE/COLUMN/INDEX/CONSTRAINT`, single-table `DROP TABLE`, `unregister_table()` |
@@ -240,3 +242,4 @@ make -C contrib/pg_ddlsync check PROVE_TESTS=t/002_failures.pl
 - [t/003_historical_rows.pl](./t/003_historical_rows.pl) checks historical row values, schema parity, and rejection of unsafe rewrites across time zones.
 - [t/004_concurrency.pl](./t/004_concurrency.pl) checks concurrent registration, unregistration, index builds, and DDL on unrelated tables.
 - [t/005_subscription_coverage.pl](./t/005_subscription_coverage.pl) checks publication coverage, quoted identifiers, unavailable sender activity, and DDL and DML replay.
+- [t/006_ddl_constants.pl](./t/006_ddl_constants.pl) checks date and floating-point defaults, backfilled rows, and restoration of session settings.
