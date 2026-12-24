@@ -1,0 +1,75 @@
+# Copyright (c) 2026, PostgreSQL Global Development Group
+
+# The subscriber must compute its own generated values.
+use strict;
+use warnings FATAL => 'all';
+use Test::More;
+use t::DDLSync qw(node subscribe);
+
+my $stored = q{(publish_generated_columns = 'stored')};
+my $pub = node('pub', "CREATE PUBLICATION p_biz FOR ALL TABLES WITH $stored");
+my $sub = node('sub');
+subscribe($pub, $sub, 'sub_generated');
+
+sub reject
+{
+	my ($sql, $publication, $table) = @_;
+	my ($ret, $stdout, $stderr) = $pub->psql('postgres', $sql);
+	isnt($ret, 0, "reject $sql")
+	  or BAIL_OUT('incompatible generated column publication was accepted');
+	like($stderr, qr/\Q$publication\E.*\Qpublic.$table\E.*total/,
+		'diagnostic identifies the publication, table and stored column');
+}
+
+my $formula = 'total int GENERATED ALWAYS AS (qty * 100) STORED';
+$pub->safe_psql('postgres', qq{
+CREATE TABLE invoice (id int PRIMARY KEY, qty int, $formula);
+CREATE TABLE orders (id int PRIMARY KEY, qty int);
+});
+reject(q{SELECT ddlsync.register_table('invoice')}, 'p_biz', 'invoice');
+is($pub->safe_psql('postgres', q{
+SELECT (SELECT count(*) FROM ddlsync.managed_tables),
+       (SELECT count(*) FROM ddlsync.ddl_channel)}), '0|0',
+	'incompatible registration leaves no registration or event');
+
+$pub->safe_psql('postgres', q{SELECT ddlsync.register_table('orders')});
+my $alter = "ALTER TABLE orders ADD COLUMN $formula";
+reject($alter, 'p_biz', 'orders');
+is($pub->safe_psql('postgres', q{
+SELECT (SELECT count(*) FROM pg_attribute
+        WHERE attrelid = 'orders'::regclass AND attname = 'total'),
+       (SELECT count(*) FROM ddlsync.ddl_channel WHERE op_type = 'ddl')}), '0|0',
+	'rejected ADD COLUMN leaves no column or event');
+
+$pub->safe_psql('postgres', q{
+ALTER PUBLICATION p_biz SET (publish_generated_columns = 'none');
+SELECT ddlsync.register_table('invoice');
+});
+reject("ALTER PUBLICATION p_biz SET $stored", 'p_biz', 'invoice');
+is($pub->safe_psql('postgres', q{
+SELECT pubgencols FROM pg_publication WHERE pubname = 'p_biz'}), 'n',
+	'incompatible option change rolls back');
+reject("CREATE PUBLICATION p_other FOR TABLE invoice WITH $stored",
+	'p_other', 'invoice');
+$pub->safe_psql('postgres', "CREATE PUBLICATION p_other WITH $stored");
+reject('ALTER PUBLICATION p_other ADD TABLE invoice', 'p_other', 'invoice');
+is($pub->safe_psql('postgres', q{
+SELECT count(*) FROM pg_publication_tables WHERE pubname = 'p_other'}), '0',
+	'incompatible publication membership rolls back');
+
+$pub->safe_psql('postgres', $alter);
+for my $table ('invoice', 'orders')
+{
+	$pub->safe_psql('postgres', "INSERT INTO $table (id, qty) VALUES (1, 3)");
+	$pub->wait_for_catchup('sub_generated');
+	is($sub->safe_psql('postgres', "SELECT total FROM $table"), '300',
+		"$table computes its own generated value after insert");
+	$pub->safe_psql('postgres', "UPDATE $table SET qty = 7 WHERE id = 1");
+	$pub->wait_for_catchup('sub_generated');
+	is($sub->safe_psql('postgres', "SELECT total FROM $table"), '700',
+		"$table recomputes the generated value after update");
+}
+
+$sub->stop;
+$pub->stop;
+done_testing();

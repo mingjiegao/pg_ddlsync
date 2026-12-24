@@ -1093,8 +1093,60 @@ build_register_payload(Relation rel, const char *schema, const char *table)
 					empty ? build_bootstrap_sql(rel, schema, table) : "");
 }
 
+/*
+ * Subscribers create the same generated columns and compute them locally.
+ * Sending stored values as well would stop native apply on the first write.
+ */
 static void
-check_table_pub_filters(Oid relid, const char *schema, const char *table)
+check_generated_columns(Oid relid, const Publication *pub)
+{
+	Relation	rel;
+	TupleDesc	desc;
+	int			i;
+
+	if (pub->pubgencols_type != PUBLISH_GENCOLS_STORED)
+		return;
+
+	rel = try_table_open(relid, AccessShareLock);
+	if (!rel)
+		return;
+	desc = RelationGetDescr(rel);
+	for (i = 0; i < desc->natts; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(desc, i);
+
+		if (!att->attisdropped && att->attgenerated == ATTRIBUTE_GENERATED_STORED)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("publication \"%s\" would send stored generated values for table \"%s.%s\", column \"%s\"",
+							pub->name, get_namespace_name(RelationGetNamespace(rel)),
+							RelationGetRelationName(rel), NameStr(att->attname)),
+					 errhint("Set publish_generated_columns = 'none' so the subscriber computes generated values locally.")));
+	}
+	table_close(rel, AccessShareLock);
+}
+
+/* Also check the reverse direction when a publication changes. */
+static void
+check_publication_tables(const char *pubname, Oid registry)
+{
+	Publication *pub = GetPublicationByName(pubname, false);
+	ListCell   *lc;
+
+	if (pub->pubgencols_type != PUBLISH_GENCOLS_STORED)
+		return;
+
+	foreach(lc, read_managed_relids(registry))
+	{
+		Oid			relid = lfirst_oid(lc);
+
+		if (list_member_oid(relation_all_puboids(relid), pub->oid))
+			check_generated_columns(relid, pub);
+	}
+}
+
+static void
+check_table_publications(Oid relid, const char *schema, const char *table)
 {
 	ListCell   *lc;
 
@@ -1130,6 +1182,7 @@ check_table_pub_filters(Oid relid, const char *schema, const char *table)
 						 errmsg("publication \"%s\" has a row filter or column list on table \"%s.%s\", which is not supported by pg_ddlsync",
 								pub->name, schema, table)));
 		}
+		check_generated_columns(relid, pub);
 	}
 }
 
@@ -1199,7 +1252,7 @@ validate_managed_table(Relation rel)
 	systable_endscan(scan);
 	table_close(conRel, AccessShareLock);
 
-	check_table_pub_filters(relid, schema, table);
+	check_table_publications(relid, schema, table);
 }
 
 static bool
@@ -1438,6 +1491,7 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 					 event->schema, event->table);
 
 			LockRelationOid(relid, AccessShareLock);
+			check_table_publications(relid, event->schema, event->table);
 			AddSubscriptionRelState(MySubscription->oid, relid,
 									SUBREL_STATE_READY, InvalidXLogRecPtr,
 									false);
@@ -1536,6 +1590,8 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 
 		if (event->op == DDL_DROP_TABLE)
 			registry_remove_relid(relid);
+		else if (forward_pubs != NIL && IsA(raw->stmt, AlterTableStmt))
+			check_table_publications(relid, event->schema, event->table);
 
 		if (forward_pubs != NIL)
 			write_event(channel, event, forward_pubs, slot);
@@ -2817,6 +2873,9 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 	int			ncols = 0;
 	int			i;
 
+	if (desc->constr && desc->constr->has_generated_stored)
+		check_table_publications(relid, schema, table);
+
 	for (i = 0; i < desc->natts; i++)
 	{
 		Form_pg_attribute att = TupleDescAttr(desc, i);
@@ -3824,6 +3883,7 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 									  params, queryEnv, dest, qc);
 				CommandCounterIncrement();
 				check_core_objects(channel, registry);
+				check_publication_tables(cp->pubname, registry);
 				return;
 			}
 
@@ -3855,6 +3915,7 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 									  params, queryEnv, dest, qc);
 				CommandCounterIncrement();
 				check_core_objects(channel, registry);
+				check_publication_tables(ap->pubname, registry);
 				return;
 			}
 
