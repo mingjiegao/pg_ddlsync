@@ -4,14 +4,11 @@ Lightweight, zero-core-patch, trigger-free incremental DDL replication for Postg
 
 `pg_ddlsync` tracks schema changes on explicitly registered tables and replays them in exact WAL LSN order across single-subscriber (`A -> B`), selective fan-out (`A -> B1, B2`), and multi-hop cascading (`A -> B -> C`) topologies.
 
-## Why pg_ddlsync?
+## How it fits into PostgreSQL
 
-- **Zero Core Patch & Trigger-Free**: Pure C extension (`ProcessUtility_hook` + custom `ddlsync_am` Table Access Method) over native `pgoutput` logical replication. No core patches, event triggers, or background daemons.
-- **Exact Transactional Ordering**: Interleaved `DML -> DDL -> DML` inside a single `BEGIN ... COMMIT` block is decoded and replayed in strict LSN order. `ROLLBACK` and `SAVEPOINT` aborts discard DDL events automatically with zero subscriber traffic.
-- **Zero-Touch Subscribers**: Install the extension and create one subscription once. Calling `ddlsync.register_table()` on an empty published table automatically creates missing schemas, tables, sequences, constraints, indexes, and comments on subscribers and marks `pg_subscription_rel` `READY` without `REFRESH PUBLICATION` (pre-existing synced tables are also supported).
-- **Zero-Config Cascading & Fan-Out**: Routes DDL events by publication membership (`FOR ALL TABLES`, `FOR TABLES IN SCHEMA`, `FOR TABLE`) and forwards them hop-by-hop on transit nodes automatically.
-- **Selective DDL capture** — The hook can check registration for a DDL command, but unregistered tables emit no DDL events. Routine operations on registered tables (`autovacuum`, `fillfactor`, `SET STATISTICS`, `OWNER TO`, publisher triggers/RLS) stay local.
-- **Built-in Guardrails**: Blocks accidental local schema edits on subscribers, detects replication loops, and supports >8 KB DDL payloads via `heap` TOAST.
+Keep your application tables on the standard heap. A `ProcessUtility` hook captures supported changes to registered tables. Only the internal DDL channel uses the `ddlsync_am` table access method. Native logical replication carries data and schema events together in transaction order. No core patch, trigger or extra worker is required.
+
+Register an empty published table once. Subscribers can create the table, indexes, constraints, sequences and comments automatically. For a populated table, [finish native initial sync](./docs/operations.md#before-registration) before registering. See the [architecture diagram](#how-it-works) and [supported DDL](#supported-ddl-matrix).
 
 ---
 
@@ -66,7 +63,7 @@ CREATE SUBSCRIPTION sub_demo
     PUBLICATION p_ddl, p_biz;
 ```
 
-From the extension repository root, use administrator connection strings for `PUBLISHER` and `SUBSCRIBER`.
+From the extension repository root, set `PUBLISHER` and `SUBSCRIBER` to administrator connection strings for the two databases.
 
 ```sh
 psql -X -d "$PUBLISHER" -f tools/status.sql
@@ -170,7 +167,7 @@ Keep `publish_generated_columns = 'none'` (the default) so each node computes st
 
 When registering a table that already exists on a subscriber, pg_ddlsync compares the SQL expressions for stored and virtual generated columns. If the expressions differ, replay stops before the subscriber registers the table or forwards the event. Correct the column named in the error on the subscriber and retry the original transaction. If the subscription disabled itself on error, enable it again after the correction.
 
-Keep the definitions of referenced functions consistent across nodes. The check compares the expressions that call those functions and does not inspect their bodies. Before upgrading, let pending registrations finish. Upgrade all nodes before registering more tables with generated columns because older registration events lack the expressions.
+Keep the definitions of referenced functions consistent across nodes. The check compares the expressions that call those functions and does not inspect their bodies. Older events can lack these expressions. Follow the [upgrade steps](#upgrading-from-10) before registering more tables.
 
 ### Local TRUNCATE on a subscriber
 
@@ -187,11 +184,7 @@ After accidental data loss, check `confl_update_missing` in `pg_stat_subscriptio
   ALTER SUBSCRIPTION existing_sub ADD PUBLICATION p_ddl;
   ```
   When first attaching `p_ddl` with `ADD PUBLICATION` or `SET PUBLICATION`, keep the default refresh. The extension rejects `refresh = false` because the subscriber needs a local channel mapping to apply DDL. Wait for replication to resume before registering tables. Refreshing an older, incomplete subscription cannot recover events it already skipped.
-- **Channel Maintenance** (on publisher and transit nodes):
-  ```sql
-  DELETE FROM ddlsync.ddl_channel WHERE stored_at < now() - interval '7 days';
-  VACUUM ddlsync.ddl_channel;
-  ```
+- [Preview and clean up local channel history](./docs/operations.md#retain-channel-history) on publishers and transit nodes.
 
 ---
 
@@ -316,11 +309,4 @@ make -C contrib/pg_ddlsync check PROVE_TESTS=t/001_basic.pl
 make -C contrib/pg_ddlsync check PROVE_TESTS=t/002_failures.pl
 ```
 
-- [sql/pg_ddlsync.sql](./sql/pg_ddlsync.sql): Single-node metadata, registration, DDL synthesis, and guardrail regression tests.
-- [t/001_basic.pl](./t/001_basic.pl): End-to-end functional, full DDL syntax, 3-node cascading (`A -> B -> C`), and selective fan-out routing tests.
-- [t/002_failures.pl](./t/002_failures.pl): Guardrail rejections, `ROLLBACK` / `SAVEPOINT` aborts, subscriber conflict auto-recovery, and `SKIP (lsn = ...)` tests.
-- [t/003_historical_rows.pl](./t/003_historical_rows.pl) checks historical row values, schema parity, and rejection of unsafe rewrites across time zones.
-- [t/004_concurrency.pl](./t/004_concurrency.pl) checks concurrent registration, unregistration, index builds, and DDL on unrelated tables.
-- [t/005_subscription_coverage.pl](./t/005_subscription_coverage.pl) checks publication coverage, quoted identifiers, unavailable sender activity, and DDL and DML replay.
-- [t/006_ddl_constants.pl](./t/006_ddl_constants.pl) checks date and floating-point defaults, backfilled rows, and restoration of session settings.
-- [t/007_generated_expressions.pl](./t/007_generated_expressions.pl) checks generated expressions across databases, rejection before forwarding, and replay after correction.
+The [SQL suite](./sql/pg_ddlsync.sql) checks registration, DDL generation and rejected commands. The [TAP suites](./t) cover replication, concurrency, schema and data parity, recovery, upgrades, subscriber onboarding and the operations scripts.

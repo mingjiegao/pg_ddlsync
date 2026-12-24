@@ -22,7 +22,7 @@ The report is read-only. It shows the incoming channel subscription, local table
 
 - **Incoming** — `no incoming channel` is normal on a publisher. Unrelated native subscriptions do not count. For `disabled`, check why it was disabled before enabling it. For `stopped`, check worker capacity and PostgreSQL logs. For `waiting for lock`, check the blocking transaction.
 - **Mappings** — `local only` means there is no channel subscription. A `ready` mapping can exist even with a stopped worker. Wait for `sync pending` to finish. For `missing mapping`, verify publication membership and reconcile any missed changes before resuming migrations. The channel itself has no registration timestamp. A terminal node usually has no local business publications.
-- **Progress** — Run the report again while writes are arriving. Compare the worker's received position with the subscription origin's applied position. Check cumulative apply and table sync errors, and `confl_update_missing` for updates that could not find their target row. Positions cover the whole subscription. They cannot identify the last DDL applied or prove schema parity. A terminal subscriber stores no channel history.
+- **Progress** — An idle worker can show unknown or unequal positions. Run the report again after a published write. Compare the worker's received position with the subscription origin's applied position. Check cumulative apply and table sync errors, and `confl_update_missing` for updates that could not find their target row. Positions cover the whole subscription. They cannot identify the last DDL applied or prove schema parity. A terminal subscriber stores no channel history.
 - **Outgoing** — Match slot names to subscribers. Check connectivity and `wal_status` for an inactive slot. The list includes unrelated `pgoutput` streams. Verify coverage at each hop separately. Never compare LSNs from different publishers.
 
 `unknown` means the local catalog or statistics view supplied no value.
@@ -42,7 +42,7 @@ ORDER BY 1;
 
 Look for `r` on the channel and the existing table. If a published table was added after subscription creation, use `ALTER SUBSCRIPTION sub_demo REFRESH PUBLICATION` to discover it. The default copies rows for newly subscribed tables. Only use `WITH (copy_data = false)` if the existing data already matches. A new empty source table can instead be created by registration.
 
-For A → B → C, run these checks for A → B and again for B → C, using B's business publication on the second link. Confirm both the registration and the resulting schema at C. A successful check at A only covers its immediate subscribers.
+For A → B → C, run these checks for A → B and again for B → C, using B's business publication on the second link. Confirm both the registration and the resulting schema at C. Run [`ddlsync.check_downstream`](../README.md#checking-a-cascade) on A and B once the table exists there. Each call checks one hop.
 
 ## Compare definitions
 
@@ -97,7 +97,7 @@ If disabled, run `ALTER SUBSCRIPTION sub_demo ENABLE`. Let replay add the column
 
 If later rows have arrived but a registration, column or index is missing, inspect the publication list, channel mapping and local history at the sending node. Stop the affected link with `ALTER SUBSCRIPTION sub_demo DISABLE` before repairing it. Turning off `pg_ddlsync.enabled` controls local capture and does not pause incoming replay.
 
-Reconcile the affected schemas and data at a consistent point. If you cannot establish which rows were missed, resynchronize from a verified source snapshot. Keep application writes paused. To restore a missing route, first enable the subscription with `ALTER SUBSCRIPTION sub_demo ENABLE` when safe. PostgreSQL requires an enabled subscription for `REFRESH PUBLICATION`. Refreshing membership cannot rewind acknowledged transactions. Verify all mappings and refresh any missing registration once the link is streaming.
+Reconcile the affected schemas and data at a consistent point. If you cannot establish which rows were missed, resynchronize from a verified source snapshot. Keep application writes paused. To restore a missing route, first enable the subscription with `ALTER SUBSCRIPTION sub_demo ENABLE` when safe. PostgreSQL requires an enabled subscription for `REFRESH PUBLICATION`. Refreshing membership cannot rewind acknowledged transactions. Verify all mappings. If the source still has the registration, [refresh it on the original publisher](../README.md#adding-a-subscriber-to-a-registered-table) once the link is streaming.
 
 **Skipping a transaction** with `ALTER SUBSCRIPTION sub_demo SKIP (lsn = '...')` discards the entire remote transaction, including DDL and rows for other tables. Reserve this for a transaction whose effects you have fully reconciled. Use its exact finish LSN from the subscriber log.
 
