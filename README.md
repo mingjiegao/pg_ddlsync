@@ -106,7 +106,7 @@ shared_preload_libraries = 'pg_ddlsync'
 
 | Parameter | Default | Description |
 | :--- | :---: | :--- |
-| `pg_ddlsync.enabled` | `on` | Master switch for DDL capture and replay. |
+| `pg_ddlsync.enabled` | `on` | Controls local DDL capture and guards. Matching incoming events still replay. To pause both data and DDL, use `ALTER SUBSCRIPTION sub_demo DISABLE` and resume with `ALTER SUBSCRIPTION sub_demo ENABLE`. |
 | `pg_ddlsync.require_ready_slot` | `on` | Check slot readiness and publication coverage at registration. Set `off` for single-node offline testing. |
 | `pg_ddlsync.allow_subscriber_ddl` | `off` | Emergency override allowing superusers to force local DDL on a subscriber's managed table without emitting downstream events. |
 

@@ -1,0 +1,87 @@
+# Copyright (c) 2026, PostgreSQL Global Development Group
+
+use strict;
+use warnings FATAL => 'all';
+use t::DDLSync qw(node subscribe);
+use Test::More;
+
+my $pub = node('pub', 'CREATE PUBLICATION p_biz FOR ALL TABLES');
+my $sub = node('sub');
+subscribe($pub, $sub, 's');
+
+$pub->safe_psql('postgres', q{
+CREATE TABLE orders (id int PRIMARY KEY);
+CREATE TABLE heartbeat (id int PRIMARY KEY);
+SELECT ddlsync.register_table('orders');
+SELECT ddlsync.register_table('heartbeat');
+});
+$pub->wait_for_catchup('s');
+
+# Local capture settings also reach new apply workers after a restart.
+$sub->append_conf('postgresql.conf', 'pg_ddlsync.enabled = off');
+$sub->restart;
+$pub->safe_psql('postgres', q{
+BEGIN;
+ALTER TABLE orders ADD COLUMN qty int;
+INSERT INTO heartbeat VALUES (1);
+COMMIT;
+});
+$pub->wait_for_catchup('s');
+my $columns = q{SELECT attname FROM pg_attribute
+  WHERE attrelid = 'orders'::regclass AND attnum > 0 ORDER BY attnum};
+is($sub->safe_psql('postgres', $columns), "id\nqty",
+	'turning off local capture still replays incoming DDL')
+  or BAIL_OUT('subscriber acknowledged a missing column');
+is($sub->safe_psql('postgres', 'SELECT * FROM heartbeat'), '1',
+	'the transaction commits its business row too');
+
+$sub->append_conf('postgresql.conf', 'pg_ddlsync.enabled = on');
+$sub->restart;
+$sub->safe_psql('postgres', 'ALTER SUBSCRIPTION s DISABLE');
+$sub->poll_query_until('postgres', q{
+SELECT NOT EXISTS (SELECT FROM pg_stat_subscription WHERE subname = 's' AND pid IS NOT NULL)})
+  or die 'subscription did not stop';
+$pub->safe_psql('postgres', q{
+BEGIN;
+ALTER TABLE orders ADD COLUMN price int;
+INSERT INTO orders VALUES (1, 2, 3);
+COMMIT;
+});
+is($sub->safe_psql('postgres', $columns), "id\nqty",
+	'pausing the subscription queues the schema change');
+$sub->safe_psql('postgres', 'ALTER SUBSCRIPTION s ENABLE');
+$pub->wait_for_catchup('s');
+is($sub->safe_psql('postgres', $columns), $pub->safe_psql('postgres', $columns),
+	'resuming catches up to the same schema');
+is($sub->safe_psql('postgres', 'SELECT * FROM orders'), '1|2|3',
+	'the queued order uses the new column');
+
+$pub->safe_psql('postgres', q{
+CREATE INDEX qty_idx ON orders(qty);
+ALTER TABLE qty_idx RENAME TO qty_v2;
+ALTER INDEX qty_v2 RENAME TO qty_v3;
+});
+$pub->wait_for_catchup('s');
+my $renames = q{SELECT count(*) FROM ddlsync.ddl_channel
+  WHERE ddl_sql LIKE 'ALTER INDEX % RENAME TO %'};
+is($pub->safe_psql('postgres', $renames), '2', 'each index spelling emits one rename');
+is($sub->safe_psql('postgres', "SELECT to_regclass('qty_v3')"), 'qty_v3',
+	'index renames use the actual target kind') or BAIL_OUT('cannot drop missing index');
+$pub->safe_psql('postgres', q{
+DROP INDEX qty_v3;
+ALTER INDEX orders RENAME TO purchases;
+ALTER TABLE purchases RENAME TO orders;
+CREATE TABLE local_only (v int);
+CREATE INDEX local_idx ON local_only(v);
+ALTER TABLE local_idx RENAME TO local_idx2;
+INSERT INTO heartbeat VALUES (2);
+});
+$pub->wait_for_catchup('s');
+is($pub->safe_psql('postgres', $renames), '2', 'unmanaged index stays local');
+is($sub->safe_psql('postgres',
+	q{SELECT to_regclass('qty_v3'), to_regclass('orders'), max(id) FROM heartbeat}),
+	'|orders|2', 'DROP, table renames and unrelated DML all reach the subscriber');
+
+$sub->stop;
+$pub->stop;
+done_testing();
