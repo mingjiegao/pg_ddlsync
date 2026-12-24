@@ -393,7 +393,7 @@ read_managed_relids(Oid registry)
 		Datum		d = slot_getattr(slot, 1, &isnull);
 
 		if (!isnull)
-			relids = list_append_unique_oid(relids, DatumGetObjectId(d));
+			relids = lappend_oid(relids, DatumGetObjectId(d));
 	}
 
 	ExecDropSingleTupleTableSlot(slot);
@@ -404,13 +404,53 @@ read_managed_relids(Oid registry)
 	return relids;
 }
 
+/*
+ * The target table lock serializes membership changes. Look up just its
+ * registry row using a fresh snapshot after any wait. A DROP authorized by
+ * core can remove that row without giving the caller registry DML rights.
+ */
 static bool
-is_managed_relid(Oid registry, Oid relid)
+registry_lookup(Oid registry, Oid relid, bool remove)
 {
+	LOCKMODE	mode = remove ? RowExclusiveLock : AccessShareLock;
+	Relation	rel;
+	Oid			indexid;
+	ScanKeyData key;
+	SysScanDesc scan;
+	Snapshot	snap;
+	HeapTuple	tuple;
+	bool		found;
+
 	if (!OidIsValid(registry) || !OidIsValid(relid))
 		return false;
 
-	return list_member_oid(read_managed_relids(registry), relid);
+	rel = table_open(registry, mode);
+	indexid = RelationGetPrimaryKeyIndex(rel, false);
+	ScanKeyInit(&key, 1, BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(relid));
+	snap = RegisterSnapshot(GetLatestSnapshot());
+	scan = systable_beginscan(rel, indexid, OidIsValid(indexid), snap, 1, &key);
+	tuple = systable_getnext(scan);
+	found = HeapTupleIsValid(tuple);
+	if (found && remove)
+		simple_table_tuple_delete(rel, &tuple->t_self, snap);
+	systable_endscan(scan);
+	UnregisterSnapshot(snap);
+	table_close(rel, remove ? NoLock : mode);
+	if (found && remove)
+		CommandCounterIncrement();
+	return found;
+}
+
+static bool
+is_managed_relid(Oid registry, Oid relid)
+{
+	return registry_lookup(registry, relid, false);
+}
+
+static void
+registry_remove_relid(Oid relid)
+{
+	(void) registry_lookup(ddlsync_registry_oid(), relid, true);
 }
 
 static bool
@@ -428,14 +468,12 @@ relation_is_empty(Relation rel)
 }
 
 static void
-exec_internal_spi_oid(const char *sql, Oid arg_oid)
+registry_add_relid(Oid relid)
 {
 	Oid			argtypes[1] = {OIDOID};
-	Datum		values[1];
+	Datum		values[1] = {ObjectIdGetDatum(relid)};
 	bool		prev = ddlsync_internal;
-	int			rc;
 
-	values[0] = ObjectIdGetDatum(arg_oid);
 	ddlsync_internal = true;
 	PG_TRY();
 	{
@@ -443,39 +481,22 @@ exec_internal_spi_oid(const char *sql, Oid arg_oid)
 
 		if (SPI_connect() != SPI_OK_CONNECT)
 			elog(ERROR, "pg_ddlsync: SPI_connect failed");
-		/* A DELETE must see the same registration as the post-lock lookup. */
-		plan = SPI_prepare(sql, 1, argtypes);
+		plan = SPI_prepare("INSERT INTO ddlsync.managed_tables (relid) "
+						   "VALUES ($1) ON CONFLICT (relid) DO NOTHING",
+						   1, argtypes);
 		if (plan == NULL)
 			elog(ERROR, "pg_ddlsync: could not prepare registry SQL");
-		rc = SPI_execute_snapshot(plan, values, NULL, GetLatestSnapshot(),
-								  InvalidSnapshot, false, true, 0);
-		if (rc < 0)
+		if (SPI_execute_snapshot(plan, values, NULL, GetLatestSnapshot(),
+								 InvalidSnapshot, false, true, 0) < 0)
 			elog(ERROR, "pg_ddlsync: internal registry SQL failed");
 		SPI_finish();
-		ddlsync_internal = prev;
 	}
-	PG_CATCH();
+	PG_FINALLY();
 	{
 		ddlsync_internal = prev;
-		PG_RE_THROW();
 	}
 	PG_END_TRY();
 	CommandCounterIncrement();
-}
-
-static void
-registry_add_relid(Oid relid)
-{
-	exec_internal_spi_oid("INSERT INTO ddlsync.managed_tables (relid) "
-						  "VALUES ($1) ON CONFLICT (relid) DO NOTHING",
-						  relid);
-}
-
-static void
-registry_remove_relid(Oid relid)
-{
-	exec_internal_spi_oid("DELETE FROM ddlsync.managed_tables WHERE relid = $1",
-						  relid);
 }
 
 /*
