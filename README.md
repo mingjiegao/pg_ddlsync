@@ -14,12 +14,15 @@ Register an empty published table once. Subscribers can create the table, indexe
 
 ## Installation
 
-Place the extension under `contrib/pg_ddlsync` in a configured and built PostgreSQL 19 source tree. From its root, build and install on every server with an OS account that can write to the PostgreSQL installation.
+On each server, install the PostgreSQL 19 development files and put that installation's `pg_config` on your `PATH`. From the extension directory, run the following commands with an account that can write to the PostgreSQL installation.
 
 ```sh
-make -C contrib/pg_ddlsync
-make -C contrib/pg_ddlsync install
+pg_config --version  # Expect PostgreSQL 19
+make USE_PGXS=1
+make USE_PGXS=1 install
 ```
+
+If you already build PostgreSQL from source, you can also place the extension in `contrib/pg_ddlsync` and run `make -C contrib/pg_ddlsync install` from the built source tree.
 
 Set these values in `postgresql.conf` on each node. Append `pg_ddlsync` to any existing preload list. Allow enough replication slots, WAL senders and logical replication workers for your subscriptions and initial table copies.
 
@@ -39,23 +42,25 @@ SELECT module_name FROM pg_get_loaded_modules() WHERE module_name = 'pg_ddlsync'
 
 ## Quick Start
 
-Use two fresh databases on different servers. Run setup, registration and unregistration as a database superuser. Ordinary table migrations can run as the table owner. The subscription connects back to the publisher as a role with `LOGIN`, `REPLICATION`, database access and read access for any initial copies. Configure authentication for that role before creating the subscription.
+Start with two fresh PostgreSQL 19 databases on separate servers. Use a database superuser for setup and registration. Table owners can run subsequent migrations. If you already have data or a publication, follow [the existing database steps](./docs/operations.md#existing-databases) first.
+
+The subscriber needs a connection to the publisher. This example assumes a role named `repl` with `LOGIN`, `REPLICATION` and database access. If necessary, create it on the publisher with `CREATE ROLE repl LOGIN REPLICATION;` and configure PostgreSQL authentication. Grant read access to any tables that need an initial copy.
 
 ### 1. Connect the two nodes
 
-On both databases, install the extension before creating the business publication. This creates the `p_ddl` publication automatically.
+**On both nodes**, run this once per database. It installs version 1.0 and creates the `p_ddl` publication automatically.
 
 ```sql
 CREATE EXTENSION pg_ddlsync;
 ```
 
-On the publisher, publish the business tables.
+**On the publisher**, create the business publication after the extension.
 
 ```sql
 CREATE PUBLICATION p_biz FOR ALL TABLES;
 ```
 
-On the subscriber, replace the connection details below with the publisher address, database and replication role. Subscribe to both publications in **one subscription**.
+**On the subscriber**, replace the connection details and subscribe to both publications in one command. Run this outside a transaction. The extension sets `streaming = off` automatically.
 
 ```sql
 CREATE SUBSCRIPTION sub_demo
@@ -63,16 +68,15 @@ CREATE SUBSCRIPTION sub_demo
     PUBLICATION p_ddl, p_biz;
 ```
 
-From the extension repository root, set `PUBLISHER` and `SUBSCRIBER` to administrator connection strings for the two databases.
+**On the publisher**, wait for the following query to return `streaming`. If it returns no rows, check the connection in the subscriber log. You can also run [the status report](./docs/operations.md#check-one-node) on the subscriber to verify the worker and channel mapping.
 
-```sh
-psql -X -d "$PUBLISHER" -f tools/status.sql
-psql -X -d "$SUBSCRIBER" -f tools/status.sql
+```sql
+SELECT state FROM pg_stat_replication WHERE application_name = 'sub_demo';
 ```
 
-Wait for `sub_demo` to be streaming on the publisher. On the subscriber, check for a running worker, both requested publications and a ready `ddlsync.ddl_channel` mapping. For existing tables or cascades, [check each link before registration](./docs/operations.md#before-registration).
-
 ### 2. Create, register and evolve a table on the publisher
+
+Register each table **while it is empty**, before the first insert. This creates the missing schema and table on the subscriber. After registration, use ordinary SQL on the publisher.
 
 ```sql
 CREATE SCHEMA app;
@@ -82,7 +86,6 @@ CREATE TABLE app.orders (
     amount int DEFAULT 0
 );
 
--- Automatically creates schema + table and marks it READY on Subscriber
 SELECT ddlsync.register_table('app.orders');
 
 -- Interleaved DML -> DDL -> DML in a single transaction
@@ -100,7 +103,7 @@ ALTER TABLE app.orders RENAME TO vip_orders;
 
 ### 3. Verify the subscriber
 
-Wait for replay. On the subscriber, the status report should show `app.vip_orders` as registered and ready. Then query the rows.
+After replay, query the renamed table on the subscriber. The first row picks up the new default and the second row keeps its explicit value.
 
 ```sql
 SELECT * FROM app.vip_orders ORDER BY id;
@@ -173,6 +176,8 @@ After accidental data loss, check `confl_update_missing` in `pg_stat_subscriptio
 
 ### Common Topologies
 
+[Check existing publications](./docs/operations.md#existing-databases) before attaching the channel.
+
 - **Multi-Hop Cascading (`A -> B -> C`)**: Create a downstream publication on transit node `B` (e.g. `CREATE PUBLICATION p_down FOR ALL TABLES;`) and subscribe `C` to `PUBLICATION p_ddl, p_down`. Node `B` forwards matching DDL events to `C` automatically.
 - **Attaching to a Running Native Subscription Online**:
   ```sql
@@ -190,6 +195,8 @@ Registration and unregistration take an exclusive lock on the target table until
 
 ## Supported DDL Matrix
 
+See [migration caveats](./docs/operations.md#migration-caveats) before reusing constraint names, changing serial defaults or customizing identity sequences.
+
 On a registered table with existing rows, `ADD COLUMN` backfills and implicit `ALTER COLUMN ... TYPE` conversions must be immutable. Both nodes evaluate these expressions independently. For example, `DEFAULT now()` can produce different timestamps, and converting `date` to `timestamptz` depends on the session time zone. The check includes defaults inherited from domains.
 
 To use a time-dependent default for future inserts only, add a nullable column first and then use `ALTER COLUMN ... SET DEFAULT now()`. On an empty table you can specify the default directly.
@@ -200,7 +207,7 @@ The extension uses ISO dates and full floating-point precision when it generates
 | :--- | :--- | :--- |
 | **Set B: Synchronized** | Deparsed from `pg_catalog` into canonical SQL and replayed on subscribers | `ALTER TABLE` (`ADD/DROP COLUMN`, `ALTER TYPE [COLLATE]`, `SET/DROP DEFAULT`, `SET/DROP NOT NULL`, `SET/DROP EXPRESSION`, `ADD/SET/DROP IDENTITY`, `ADD/VALIDATE/DROP CONSTRAINT` for `PRIMARY KEY` / `UNIQUE` / `CHECK` / named `NOT NULL`, `REPLICA IDENTITY`, multi-subcommand `ALTER TABLE`), `CREATE/ALTER RENAME/DROP INDEX`, `RENAME TABLE/COLUMN/CONSTRAINT`, `COMMENT ON TABLE/COLUMN/INDEX/CONSTRAINT`, single-table `DROP TABLE`, `unregister_table()` |
 | **Set A: Pass-Through** | Allowed locally on publisher with zero channel overhead | `ALTER TABLE SET/RESET (...)` (`fillfactor`, `autovacuum_*`), `ALTER COLUMN SET STATISTICS/STORAGE/COMPRESSION/OPTIONS`, `OWNER TO`, `GRANT/REVOKE`, publisher triggers/rules/RLS, `CLUSTER`, `REINDEX`, `VACUUM` |
-| **Set C: Guarded** | Rejected pre-execution to preserve replication invariants | Unpublished tables, unready slots, partitioned/inherited/unlogged/temp/foreign/zero-column tables, foreign keys/exclusion/deferrable constraints, publication row/column filters, `SET SCHEMA`, `SET UNLOGGED`, `ALTER COLUMN TYPE ... USING`, `ADD COLUMN` with `serial`/`IDENTITY`, publisher `CREATE/DROP INDEX CONCURRENTLY`, `DROP ... CASCADE`, `DROP OWNED BY`, and unapproved subscriber local DDL |
+| **Set C: Guarded** | Rejected during registration or migration | Unpublished tables, unready slots, partitioned/inherited/unlogged/temp/foreign/zero-column tables, foreign keys/exclusion/deferrable constraints, publication row/column filters, `SET SCHEMA`, `SET UNLOGGED`, `ALTER COLUMN TYPE ... USING`, `ADD COLUMN` with `serial`/`IDENTITY`, publisher `CREATE/DROP INDEX CONCURRENTLY`, `DROP ... CASCADE`, `DROP OWNED BY`, and unapproved subscriber local DDL |
 
 ---
 
