@@ -10,7 +10,7 @@ Lightweight, zero-core-patch, trigger-free incremental DDL replication for Postg
 - **Exact Transactional Ordering**: Interleaved `DML -> DDL -> DML` inside a single `BEGIN ... COMMIT` block is decoded and replayed in strict LSN order. `ROLLBACK` and `SAVEPOINT` aborts discard DDL events automatically with zero subscriber traffic.
 - **Zero-Touch Subscribers**: Install the extension and create one subscription once. Calling `ddlsync.register_table()` on an empty published table automatically creates missing schemas, tables, sequences, constraints, indexes, and comments on subscribers and marks `pg_subscription_rel` `READY` without `REFRESH PUBLICATION` (pre-existing synced tables are also supported).
 - **Zero-Config Cascading & Fan-Out**: Routes DDL events by publication membership (`FOR ALL TABLES`, `FOR TABLES IN SCHEMA`, `FOR TABLE`) and forwards them hop-by-hop on transit nodes automatically.
-- **Non-Intrusive Blacklist Model**: Unregistered tables run with zero overhead. Routine DBA operations on registered tables (`autovacuum`, `fillfactor`, `SET STATISTICS`, `OWNER TO`, publisher triggers/RLS) pass through locally without blocking.
+- **Selective DDL capture** — The hook can check registration for a DDL command, but unregistered tables emit no DDL events. Routine operations on registered tables (`autovacuum`, `fillfactor`, `SET STATISTICS`, `OWNER TO`, publisher triggers/RLS) stay local.
 - **Built-in Guardrails**: Blocks accidental local schema edits on subscribers, detects replication loops, and supports >8 KB DDL payloads via `heap` TOAST.
 
 ---
@@ -100,7 +100,7 @@ shared_preload_libraries = 'pg_ddlsync'
 | `ddlsync.register_table(target_table regclass)` | Enroll an already-published table into DDL tracking. Auto-creates missing empty tables on subscribers, or attaches to pre-existing `READY` tables with matching columns. Transactional (`BEGIN...COMMIT` and `DO` loops supported). |
 | `ddlsync.unregister_table(target_table regclass)` | Stop DDL tracking for `target_table` across publisher and subscribers without altering publications or interrupting native DML replication. |
 | `ddlsync.managed_tables` | Local metadata registry `(relid oid PRIMARY KEY, registered_at timestamptz)` of tracked tables. |
-| `ddlsync.ddl_channel` | Symmetric transport table (`USING ddlsync_am`) published via auto-created `PUBLICATION p_ddl` (`publish = 'insert'`). Terminal subscribers write zero heap blocks. |
+| `ddlsync.ddl_channel` | Channel table (`USING ddlsync_am`) published through the insert-only publication `p_ddl`. Terminal subscribers consume events without storing local channel rows. |
 
 ### GUC Parameters (`PGC_SUSET`)
 
@@ -161,7 +161,18 @@ The extension uses ISO dates and full floating-point precision when it generates
 
 ## How It Works
 
-Instead of patching PostgreSQL's `ReorderBuffer` or logical wire protocol, `pg_ddlsync` writes each validated structural DDL on a registered table as a transactional tuple into `ddlsync.ddl_channel` (`USING ddlsync_am`) immediately after `standard_ProcessUtility` updates the publisher catalogs. This piggybacks directly on PostgreSQL's native WAL LSN ordering, historic snapshots, relcache invalidations, and single-stream Apply Worker:
+A transaction adds `qty` to the registered table `orders(id)` and inserts an order using the new column. The publisher records the DDL as a row in `ddlsync.ddl_channel`. That row and the order enter the same WAL stream.
+
+![The publisher writes a DDL event and an order to WAL. One logical subscription delivers both changes. The subscriber adds qty before inserting order 7 with quantity 3.](./docs/images/pg-ddlsync-flow.svg)
+
+Only the channel uses `ddlsync_am`, a custom table access method based on PostgreSQL's heap AM. Business tables keep their existing access methods. The publisher writes channel rows through the native heap insert routine. On the subscriber, the apply worker calls `channel_insert()` to replay the DDL before inserting the order. Both changes commit together.
+
+If the affected table belongs to a local business publication, the subscriber writes a channel row with the local publication names for the next hop. A terminal subscriber consumes the event without storing a channel row.
+
+<details>
+<summary>How PostgreSQL replays inserts on both sides of an ALTER TABLE</summary>
+
+In this example, the first insert uses the old schema and the second uses the new one. The LSNs are illustrative. The stream shows relation messages for tables whose definitions have not yet been sent or have changed.
 
 ```text
 ========================================================================================
@@ -211,7 +222,11 @@ Instead of patching PostgreSQL's `ReorderBuffer` or logical wire protocol, `pg_d
 3. SINGLE LOGICAL REPLICATION STREAM (PUBLICATION p_ddl, p_biz; streaming = off)
 ========================================================================================
 
-  [ 'B' ] -> [ 'R'(2c) ] -> [ 'I'(1,'old') ] -> [ 'I'(ddl_channel) ] -> [ 'R'(3c) ] -> [ 'I'(2,'new',7) ] -> [ 'C' ]
+  'B'  BEGIN
+  'R'  customers (2 columns)  -> 'I' (1, 'old')
+  'R'  ddl_channel            -> 'I' (ALTER TABLE event)
+  'R'  customers (3 columns)  -> 'I' (2, 'new', 7)
+  'C'  COMMIT
 
 
 ========================================================================================
@@ -223,11 +238,13 @@ Instead of patching PostgreSQL's `ReorderBuffer` or logical wire protocol, `pg_d
                           1) Executes canonical ALTER TABLE ... ADD COLUMN score ...
                           2) CommandCounterIncrement() invalidates LogicalRepRelMap
                              (customers->localrelvalid = false).
-                          3) Terminal subscriber writes 0 heap blocks; cascading
-                             transit node appends forwarded event for downstream hops.
+                          3) A terminal subscriber stores no channel row.
+                             A transit node writes the event for the next hop.
   (c) 'R'(3c) + 'I'    -> Rebuilds 3-column attrmap and inserts (2, 'new', 7).
   (d) 'C' (COMMIT)     -> Commits row 1, the ALTER TABLE, and row 2 atomically.
 ```
+
+</details>
 
 ---
 
