@@ -2970,6 +2970,7 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 	Oid			relid = RelationGetRelid(rel);
 	TupleDesc	desc = RelationGetDescr(rel);
 	List	   *dropped_cons = pre->implicit_drops;
+	List	   *attached_cons = NIL;
 	List	   *other_constraints = NIL;
 	bool		has_ri = false;
 	ListCell   *lc;
@@ -2995,7 +2996,7 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("zero-column tables are not supported by pg_ddlsync")));
 
-	/* Phase 1: Explicit constraint drops */
+	/* Phase 1: Explicit constraint drops and pending index attachments. */
 	foreach(lc, alter->cmds)
 	{
 		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
@@ -3011,6 +3012,29 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 										   quote_identifier(cmd->name));
 
 				emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+			}
+		}
+		else if (cmd->subtype == AT_AddConstraint)
+		{
+			Constraint *spec = castNode(Constraint, cmd->def);
+
+			/*
+			 * pg_get_constraintdef loses USING INDEX.  Keep the original
+			 * index name and command order, since one attachment can rename
+			 * an index to free the name for the next one.
+			 */
+			if (spec->indexname)
+			{
+				char	   *name = spec->conname ? spec->conname : spec->indexname;
+				char	   *sql = psprintf("ALTER TABLE ONLY %s.%s ADD CONSTRAINT %s %s USING INDEX %s",
+										   quote_identifier(schema),
+										   quote_identifier(table),
+										   quote_identifier(name),
+										   spec->contype == CONSTR_PRIMARY ? "PRIMARY KEY" : "UNIQUE",
+										   quote_identifier(spec->indexname));
+
+				attached_cons = lappend(attached_cons, name);
+				other_constraints = lappend(other_constraints, sql);
 			}
 		}
 		else if (cmd->subtype == AT_ReplicaIdentity)
@@ -3152,6 +3176,8 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 		const char *name = NameStr(con->conname);
 		char	   *sql;
 
+		if (str_list_member(attached_cons, name))
+			continue;
 		if (!str_list_member(pre->connames, name) ||
 			str_list_member(dropped_cons, name))
 			sql = format_add_constraint(schema, table, con);
