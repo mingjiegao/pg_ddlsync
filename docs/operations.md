@@ -26,3 +26,36 @@ The report is read-only. It shows the incoming channel subscription, local table
 - **Outgoing** — Match slot names to subscribers. Check connectivity and `wal_status` for an inactive slot. The list includes unrelated `pgoutput` streams. Verify coverage at each hop separately. Never compare LSNs from different publishers.
 
 `unknown` means the local catalog or statistics view supplied no value.
+
+## Compare definitions
+
+Wait for catch-up and avoid concurrent DDL. Each node supplies an independent, read-only snapshot. Compare only tables that belong on both nodes, especially with selective fan-out.
+
+```sh
+psql -X -d publisher  -f tools/schema.sql > publisher.jsonl &&
+psql -X -d subscriber -f tools/schema.sql > subscriber.jsonl &&
+diff -u publisher.jsonl subscriber.jsonl
+```
+
+The default is all registered tables. To investigate an entry present on only one side, run both commands with `-v table=public.invoice`. Use the schema-qualified name. The report distinguishes `missing table` from `not registered` and includes existing definitions even for an unregistered target.
+
+Each line identifies the table, object, property and value. Matching reports produce no diff. A running worker and ready mappings can still accompany these differences.
+
+```diff
+-["public.invoice", "column due", "default", "'2025-01-02'::date"]
++["public.invoice", "column due", "default", "'2025-02-01'::date"]
+-["public.invoice", "column total", "generated stored", "(qty * 100)"]
++["public.invoice", "column total", "generated stored", "(qty * 90)"]
+```
+
+**Manual review required.** Check differing expressions and index or constraint definitions before changing either node. The report compares catalog SQL, including object names. Matching text cannot prove equivalent function bodies, type definitions, collation implementations or sequence state.
+
+Check data separately on both nodes. Pick the same keys for a row that existed before the migration and one inserted afterwards. For example, with IDs 1 and 2, compare both dates, the exact `float8` bytes and the calculated totals.
+
+```sql
+SET DateStyle = 'ISO, YMD';
+SELECT id, due, encode(float8send(fee), 'hex') AS fee_bytes, qty, total
+FROM public.invoice WHERE id IN (1, 2) ORDER BY id;
+```
+
+A corrected default changes future inserts. Check for earlier backfill differences even if the reports now match.
