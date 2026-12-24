@@ -59,15 +59,13 @@ Look for `r` on the channel and the existing table. If a published table was add
 
 For A → B → C, run these checks for A → B and again for B → C, using B's business publication on the second link. Confirm both the registration and the resulting schema at C. Run [`ddlsync.check_downstream`](../README.md#checking-a-cascade) on A and B once the table exists there. Each call checks one hop.
 
-## Migration caveats
+## Defaults and sequences
 
-Check these changes before running a migration. Sequence definitions can differ even when the worker reports zero errors.
+When registration creates a table, it preserves owned sequences and the current column defaults. You can rename a `serial` sequence or change or drop the default before registration. After registration, both `DROP DEFAULT` and `SET DEFAULT NULL` follow the resulting PostgreSQL definition.
 
-| Change | What to do |
-| --- | --- |
-| Remove a column default | Use `DROP DEFAULT`. On an ordinary column, `SET DEFAULT NULL` can fail with `missing default expression`. |
-| Override or remove a `serial` default | Register the empty table first, then change the default. Automatic table creation can otherwise restore `nextval(...)` on the subscriber. |
-| Customize an identity sequence | Compare `start_value`, `increment_by` and `cache_size` in `pg_sequences` on both nodes. Bootstrap and incremental changes can leave different sequence options even when row values match. The schema report omits sequence options and current values. |
+The [schema report](#compare-definitions) compares the identity mode, start, increment, minimum, maximum, cache and cycle settings. These settings replicate when registration creates a table and when you use `ALTER TABLE ... ALTER COLUMN` to add or change an identity. For tables already present on both nodes, compare the definitions before registration. Registration does not repair earlier differences.
+
+Replicated rows carry their assigned IDs. They do not advance the local sequence. The extension leaves `RESTART` and live counters local. If a new identity bound excludes the subscriber's current counter, PostgreSQL needs a valid value to apply the change. In that case the subscriber restarts at the new definition's start value. Check sequence positions before allowing local inserts after a failover.
 
 ## Compare definitions
 
