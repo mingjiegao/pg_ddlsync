@@ -63,6 +63,7 @@
 #include "utils/array.h"
 #include "utils/backend_status.h"
 #include "utils/builtins.h"
+#include "utils/bytea.h"
 #include "utils/float.h"
 #include "utils/fmgroids.h"
 #include "utils/fmgrprotos.h"
@@ -591,6 +592,10 @@ push_ddlsync_search_path(void)
 	(void) set_config_option("search_path", DDLSYNC_SEARCH_PATH,
 							 PGC_USERSET, PGC_S_SESSION,
 							 GUC_ACTION_SAVE, true, 0, false);
+	if (quote_all_identifiers)
+		(void) set_config_option("quote_all_identifiers", "off",
+								 PGC_USERSET, PGC_S_SESSION,
+								 GUC_ACTION_SAVE, true, 0, false);
 	return nestlevel;
 }
 
@@ -649,6 +654,15 @@ deparse_catalog_expr(Node *expr, Relation rel)
 			? deparse_context_for(RelationGetRelationName(rel), RelationGetRelid(rel))
 			: NIL;
 
+		/* Generated expressions are compared as SQL, including literals. */
+		if (rel != NULL)
+		{
+			(void) set_config_option("TimeZone", "UTC", PGC_USERSET, PGC_S_SESSION,
+									 GUC_ACTION_SAVE, true, 0, false);
+			if (bytea_output != BYTEA_OUTPUT_HEX)
+				(void) set_config_option("bytea_output", "hex", PGC_USERSET, PGC_S_SESSION,
+										 GUC_ACTION_SAVE, true, 0, false);
+		}
 		res = deparse_expression(expr, dpctx, false, false);
 	}
 	PG_FINALLY();
@@ -756,6 +770,17 @@ append_nondefault_collation(Form_pg_attribute att, StringInfo buf)
 	}
 }
 
+/* Resolve local OIDs to SQL names before comparing expressions across nodes. */
+static char *
+generation_expression(Relation rel, AttrNumber attnum)
+{
+	const char *adbin = find_attr_adbin(RelationGetDescr(rel), attnum);
+
+	if (adbin == NULL)
+		elog(ERROR, "missing generation expression for attribute %d", attnum);
+	return deparse_catalog_expr(stringToNode(adbin), rel);
+}
+
 /*
  * Format canonical SQL column definition for CREATE TABLE or ADD COLUMN.
  */
@@ -800,14 +825,8 @@ format_column_def(Relation rel, Form_pg_attribute att, bool for_create_table,
 
 	if (att->attgenerated != '\0')
 	{
-		const char *adbin = find_attr_adbin(desc, att->attnum);
-		char	   *genstr;
-
-		if (adbin == NULL)
-			elog(ERROR, "missing generation expression for attribute %d", att->attnum);
-		genstr = deparse_catalog_expr(stringToNode(adbin), rel);
 		appendStringInfo(buf, " GENERATED ALWAYS AS (%s) %s",
-						 genstr,
+						 generation_expression(rel, att->attnum),
 						 att->attgenerated == ATTRIBUTE_GENERATED_STORED ? "STORED" : "VIRTUAL");
 	}
 	else if (att->atthasdef)
@@ -826,11 +845,13 @@ format_column_def(Relation rel, Form_pg_attribute att, bool for_create_table,
 }
 
 /*
- * Build a deterministic column layout signature ("name:type:notnull:gen;...")
- * to verify publisher and subscriber table columns match upon registration.
+ * The signature starts with the column layout. Append generated expressions
+ * in live column order, length-prefixed because SQL may contain delimiters.
+ * During replay compare each field as we build it to identify the first
+ * differing formula. The local lengths suffice for each comparison.
  */
 static char *
-build_column_signature(Relation rel)
+build_column_signature(Relation rel, const char *expected)
 {
 	TupleDesc	desc = RelationGetDescr(rel);
 	StringInfoData sig;
@@ -849,7 +870,47 @@ build_column_signature(Relation rel)
 						 att->attnotnull ? 1 : 0,
 						 att->attgenerated ? att->attgenerated : '-');
 	}
+
+	if (expected && strncmp(expected, sig.data, sig.len) != 0)
+		goto layout_mismatch;
+
+	for (i = 0; i < desc->natts; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(desc, i);
+		int			start = sig.len;
+		char	   *expr;
+
+		if (att->attisdropped || att->attgenerated == '\0')
+			continue;
+		/* Older publishers only included the layout in their signatures. */
+		if (expected && expected[start] == '\0')
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("registration for table \"%s.%s\" lacks the generated expression for column \"%s\"",
+							get_namespace_name(RelationGetNamespace(rel)),
+							RelationGetRelationName(rel), NameStr(att->attname)),
+					 errhint("Check the pg_ddlsync versions on the publisher and subscriber.")));
+		expr = generation_expression(rel, att->attnum);
+		appendStringInfo(&sig, "%zu:%s", strlen(expr), expr);
+		if (expected && strncmp(expected + start, sig.data + start, sig.len - start) != 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("subscriber table \"%s.%s\" generated expression for column \"%s\" does not match publisher",
+							get_namespace_name(RelationGetNamespace(rel)),
+							RelationGetRelationName(rel), NameStr(att->attname)),
+					 errhint("Match the subscriber expression to the publisher and retry the registration transaction.")));
+	}
+
+	if (expected && expected[sig.len] != '\0')
+		goto layout_mismatch;
 	return sig.data;
+
+layout_mismatch:
+	ereport(ERROR,
+			(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+			 errmsg("subscriber table \"%s.%s\" column layout does not match publisher",
+					get_namespace_name(RelationGetNamespace(rel)),
+					RelationGetRelationName(rel))));
 }
 
 /*
@@ -863,7 +924,7 @@ build_register_payload(Relation rel, const char *schema, const char *table)
 	Oid			relid = RelationGetRelid(rel);
 	TupleDesc	desc = RelationGetDescr(rel);
 	bool		is_empty = relation_is_empty(rel);
-	char	   *col_sig = build_column_signature(rel);
+	char	   *col_sig = build_column_signature(rel, NULL);
 	Relation	conRel;
 	ScanKeyData key;
 	SysScanDesc scan;
@@ -1341,14 +1402,7 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 			LockRelationOid(relid, AccessShareLock);
 			subrel = table_open(relid, NoLock);
 			validate_managed_table(subrel);
-			if (strcmp(build_column_signature(subrel), col_sig) != 0)
-			{
-				table_close(subrel, NoLock);
-				ereport(ERROR,
-						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-						 errmsg("subscriber table \"%s.%s\" column layout does not match publisher",
-								event->schema, event->table)));
-			}
+			(void) build_column_signature(subrel, col_sig);
 
 			srstate = GetSubscriptionRelState(MySubscription->oid, relid, &lsn);
 			if (srstate == SUBREL_STATE_UNKNOWN && pub_is_empty &&
@@ -2765,13 +2819,9 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 		if (cmd->subtype == AT_SetExpression)
 		{
 			AttrNumber	attnum = get_attnum(relid, cmd->name);
-			const char *adbin = find_attr_adbin(desc, attnum);
-			char	   *exprstr;
+			char	   *exprstr = generation_expression(rel, attnum);
 			char	   *sql;
 
-			if (adbin == NULL)
-				elog(ERROR, "missing generation expression for \"%s\"", cmd->name);
-			exprstr = deparse_catalog_expr(stringToNode(adbin), rel);
 			sql = psprintf("ALTER TABLE ONLY %s.%s ALTER COLUMN %s SET EXPRESSION AS (%s)",
 						   quote_identifier(schema),
 						   quote_identifier(table),

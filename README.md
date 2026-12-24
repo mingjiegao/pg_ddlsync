@@ -116,6 +116,12 @@ With the default settings, at least one active `pgoutput` stream must subscribe 
 
 The publisher checks the active senders' `START_REPLICATION` commands before writing the registry or channel. Keep `track_activities` enabled and allow enough space in `track_activity_query_size` for the full command, including long publication lists. If any sender's publication list cannot be verified, registration fails with the slot name and a configuration hint. Recheck coverage when changing subscriptions after registration.
 
+### Generated columns on existing tables
+
+When registering a table that already exists on a subscriber, pg_ddlsync compares the SQL expressions for stored and virtual generated columns. If the expressions differ, replay stops before the subscriber registers the table or forwards the event. Correct the column named in the error on the subscriber and retry the original transaction. If the subscription disabled itself on error, enable it again after the correction.
+
+Keep the definitions of referenced functions consistent across nodes. The check compares the expressions that call those functions and does not inspect their bodies. Before upgrading, let pending registrations finish. Upgrade all nodes before registering more tables with generated columns because older registration events lack the expressions.
+
 ### Common Topologies
 
 - **Multi-Hop Cascading (`A -> B -> C`)**: Create a downstream publication on transit node `B` (e.g. `CREATE PUBLICATION p_down FOR ALL TABLES;`) and subscribe `C` to `PUBLICATION p_ddl, p_down`. Node `B` forwards matching DDL events to `C` automatically.
@@ -244,3 +250,4 @@ make -C contrib/pg_ddlsync check PROVE_TESTS=t/002_failures.pl
 - [t/004_concurrency.pl](./t/004_concurrency.pl) checks concurrent registration, unregistration, index builds, and DDL on unrelated tables.
 - [t/005_subscription_coverage.pl](./t/005_subscription_coverage.pl) checks publication coverage, quoted identifiers, unavailable sender activity, and DDL and DML replay.
 - [t/006_ddl_constants.pl](./t/006_ddl_constants.pl) checks date and floating-point defaults, backfilled rows, and restoration of session settings.
+- [t/007_generated_expressions.pl](./t/007_generated_expressions.pl) checks generated expressions across databases, rejection before forwarding, and replay after correction.
