@@ -61,10 +61,11 @@ For A → B → C, run these checks for A → B and again for B → C, using B's
 
 ## Migration caveats
 
-These cases need manual checks even if the apply worker reports zero errors.
+Check these changes before running a migration. Attaching an existing index can stop replay. Other changes can leave different definitions even when the worker reports zero errors.
 
 | Change | What to do |
 | --- | --- |
+| Convert a unique index to a constraint | Prefer `ADD CONSTRAINT code_uq UNIQUE (code)` from the start. With an existing index named `code_uq`, `ADD CONSTRAINT code_uq UNIQUE USING INDEX code_uq` can stop replay because the subscriber tries to create a second index with the same name. |
 | Drop a column and reuse the name of its dependent constraint | Use two `ALTER TABLE` statements in one transaction. A single statement can leave the replacement constraint missing on the subscriber. |
 | Remove a column default | Use `DROP DEFAULT`. On an ordinary column, `SET DEFAULT NULL` can fail with `missing default expression`. |
 | Override or remove a `serial` default | Register the empty table first, then change the default. Automatic table creation can otherwise restore `nextval(...)` on the subscriber. |

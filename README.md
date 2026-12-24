@@ -195,7 +195,7 @@ Registration and unregistration take an exclusive lock on the target table until
 
 ## Supported DDL Matrix
 
-See [migration caveats](./docs/operations.md#migration-caveats) before reusing constraint names, changing serial defaults or customizing identity sequences.
+See [migration caveats](./docs/operations.md#migration-caveats) before attaching existing indexes to constraints, reusing constraint names, changing serial defaults or customizing identity sequences.
 
 On a registered table with existing rows, `ADD COLUMN` backfills and implicit `ALTER COLUMN ... TYPE` conversions must be immutable. Both nodes evaluate these expressions independently. For example, `DEFAULT now()` can produce different timestamps, and converting `date` to `timestamptz` depends on the session time zone. The check includes defaults inherited from domains.
 
