@@ -1,14 +1,36 @@
 # pg_ddlsync
 
-Lightweight, zero-core-patch, trigger-free incremental DDL replication for PostgreSQL 19 logical replication.
+**Trigger-free DDL replication for PostgreSQL 19.** Add a column on the publisher and write to it in the same transaction. The subscriber applies both changes in order.
 
-`pg_ddlsync` tracks schema changes on explicitly registered tables and replays them in exact WAL LSN order across single-subscriber (`A -> B`), selective fan-out (`A -> B1, B2`), and multi-hop cascading (`A -> B -> C`) topologies.
+After [connecting the two nodes](#1-connect-the-two-nodes), run this on the **publisher**.
 
-## How it fits into PostgreSQL
+```sql
+CREATE TABLE orders (id int PRIMARY KEY);
+SELECT ddlsync.register_table('orders');
 
-Keep your application tables on the standard heap. A `ProcessUtility` hook captures supported changes to registered tables. Only the internal DDL channel uses the `ddlsync_am` table access method. Native logical replication carries data and schema events together in transaction order. No core patch, trigger or extra worker is required.
+BEGIN;
+  ALTER TABLE orders ADD COLUMN qty int;
+  INSERT INTO orders VALUES (7, 3);
+COMMIT;
+```
 
-Register an empty published table once. Subscribers can create the table, indexes, constraints, sequences and comments automatically. For a populated table, [finish native initial sync](./docs/operations.md#before-registration) before registering. See the [architecture diagram](#how-it-works) and [supported DDL](#supported-ddl-matrix).
+On the **subscriber**, query the new column after replication catches up.
+
+```sql
+SELECT id, qty FROM orders WHERE id = 7;  -- returns (7, 3)
+```
+
+## How It Works
+
+![One subscription carries the DDL event and order 7 in WAL order. The subscriber adds qty before inserting the order with quantity 3.](./docs/images/pg-ddlsync-flow.svg)
+
+**No event triggers or table triggers are required.** Only the internal DDL channel uses `ddlsync_am`, a custom table access method (Table AM) based on PostgreSQL's heap. Application tables keep their existing access methods.
+
+1. **Capture** — A `ProcessUtility` hook captures [supported DDL](#supported-ddl-matrix) on registered tables. It uses PostgreSQL's heap insert routine to write an event to `ddlsync.ddl_channel`.
+2. **Replicate** — The DDL event and the order enter the same WAL stream. One native logical subscription delivers the event first.
+3. **Replay** — The apply worker calls the channel's Table AM callback, `channel_insert()`. It runs the `ALTER TABLE` before the worker inserts order 7. Both changes commit together.
+
+No PostgreSQL patch or extra worker is needed.
 
 ---
 
@@ -76,7 +98,7 @@ SELECT state FROM pg_stat_replication WHERE application_name = 'sub_demo';
 
 ### 2. Create, register and evolve a table on the publisher
 
-Register each table **while it is empty**, before the first insert. This creates the missing schema and table on the subscriber. After registration, use ordinary SQL on the publisher.
+Register each published table **while it is empty**, before the first insert. Registration can create the schema, table, indexes, constraints, sequences and comments on the subscriber. For a populated table, [finish native initial sync](./docs/operations.md#before-registration) first. After registration, use ordinary SQL on the publisher.
 
 ```sql
 CREATE SCHEMA app;
@@ -213,13 +235,9 @@ The extension uses ISO dates and full floating-point precision when it generates
 
 ---
 
-## How It Works
+## Transaction Replay
 
-A transaction adds `qty` to the registered table `orders(id)` and inserts an order using the new column. The publisher records the DDL as a row in `ddlsync.ddl_channel`. That row and the order enter the same WAL stream.
-
-![The publisher writes a DDL event and an order to WAL. One logical subscription delivers both changes. The subscriber adds qty before inserting order 7 with quantity 3.](./docs/images/pg-ddlsync-flow.svg)
-
-Only the channel uses `ddlsync_am`, a custom table access method based on PostgreSQL's heap AM. Business tables keep their existing access methods. The publisher writes channel rows through the native heap insert routine. On the subscriber, the apply worker calls `channel_insert()` to replay the DDL before inserting the order. Both changes commit together.
+The same ordering holds for a single subscriber (`A → B`), selective fan-out (`A → B1, B2`) and [multi-hop cascades](#common-topologies) (`A → B → C`).
 
 If the affected table belongs to a local business publication, the subscriber writes a channel row with the local publication names for the next hop. A terminal subscriber consumes the event without storing a channel row.
 
