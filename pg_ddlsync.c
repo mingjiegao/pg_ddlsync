@@ -11,6 +11,7 @@
 #include "access/genam.h"
 #include "access/htup_details.h"
 #include "access/relation.h"
+#include "access/relscan.h"
 #include "access/table.h"
 #include "access/tableam.h"
 #include "access/transam.h"
@@ -934,6 +935,27 @@ layout_mismatch:
 					RelationGetRelationName(rel))));
 }
 
+static SysScanDesc
+begin_constraint_scan(Oid relid)
+{
+	Relation	catalog = table_open(ConstraintRelationId, AccessShareLock);
+	ScanKeyData key;
+
+	ScanKeyInit(&key, Anum_pg_constraint_conrelid, BTEqualStrategyNumber,
+				F_OIDEQ, ObjectIdGetDatum(relid));
+	return systable_beginscan(catalog, ConstraintRelidTypidNameIndexId, true,
+							  NULL, 1, &key);
+}
+
+static void
+end_constraint_scan(SysScanDesc scan)
+{
+	Relation	catalog = scan->heap_rel;
+
+	systable_endscan(scan);
+	table_close(catalog, AccessShareLock);
+}
+
 static char *
 format_add_constraint(const char *schema, const char *table, Form_pg_constraint con)
 {
@@ -949,8 +971,6 @@ build_bootstrap_sql(Relation rel, const char *schema, const char *table)
 {
 	Oid			relid = RelationGetRelid(rel);
 	TupleDesc	desc = RelationGetDescr(rel);
-	Relation	conRel;
-	ScanKeyData key;
 	SysScanDesc scan;
 	HeapTuple	tup;
 	List	   *con_indexes = NIL;
@@ -987,11 +1007,7 @@ build_bootstrap_sql(Relation rel, const char *schema, const char *table)
 	 * NOT VALID only survives as a later ADD CONSTRAINT.
 	 */
 	initStringInfo(&post);
-	conRel = table_open(ConstraintRelationId, AccessShareLock);
-	ScanKeyInit(&key, Anum_pg_constraint_conrelid, BTEqualStrategyNumber,
-				F_OIDEQ, ObjectIdGetDatum(relid));
-	scan = systable_beginscan(conRel, ConstraintRelidTypidNameIndexId, true,
-							  NULL, 1, &key);
+	scan = begin_constraint_scan(relid);
 	while (HeapTupleIsValid(tup = systable_getnext(scan)))
 	{
 		Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(tup);
@@ -1017,8 +1033,7 @@ build_bootstrap_sql(Relation rel, const char *schema, const char *table)
 							 quote_identifier(table),
 							 quote_literal_cstr(cmt));
 	}
-	systable_endscan(scan);
-	table_close(conRel, AccessShareLock);
+	end_constraint_scan(scan);
 
 	appendStringInfoChar(&ddl, ')');
 
@@ -1197,8 +1212,6 @@ validate_managed_table(Relation rel)
 	TupleDesc	desc = RelationGetDescr(rel);
 	const char *schema = get_namespace_name(RelationGetNamespace(rel));
 	const char *table = RelationGetRelationName(rel);
-	Relation	conRel;
-	ScanKeyData key;
 	SysScanDesc scan;
 	HeapTuple	tup;
 	int			ncols = 0;
@@ -1225,11 +1238,7 @@ validate_managed_table(Relation rel)
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("zero-column tables are not supported by pg_ddlsync")));
 
-	conRel = table_open(ConstraintRelationId, AccessShareLock);
-	ScanKeyInit(&key, Anum_pg_constraint_conrelid, BTEqualStrategyNumber,
-				F_OIDEQ, ObjectIdGetDatum(relid));
-	scan = systable_beginscan(conRel, ConstraintRelidTypidNameIndexId, true,
-							  NULL, 1, &key);
+	scan = begin_constraint_scan(relid);
 	while (HeapTupleIsValid(tup = systable_getnext(scan)))
 	{
 		Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(tup);
@@ -1240,8 +1249,7 @@ validate_managed_table(Relation rel)
 		{
 			char	   *cname = pstrdup(NameStr(con->conname));
 
-			systable_endscan(scan);
-			table_close(conRel, AccessShareLock);
+			end_constraint_scan(scan);
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("constraint \"%s\" on table \"%s\" is not supported by pg_ddlsync",
@@ -1249,8 +1257,7 @@ validate_managed_table(Relation rel)
 					 errhint("Foreign keys, exclusion constraints, and deferrable constraints are not supported.")));
 		}
 	}
-	systable_endscan(scan);
-	table_close(conRel, AccessShareLock);
+	end_constraint_scan(scan);
 
 	check_table_publications(relid, schema, table);
 }
@@ -1271,17 +1278,11 @@ str_list_member(List *list, const char *str)
 static void
 capture_constraints(Oid relid, AlterTablePreInfo *info)
 {
-	Relation	conRel;
-	ScanKeyData key;
 	SysScanDesc scan;
 	HeapTuple	tup;
 
 	info->notnull_names = palloc0_array(char *, info->desc->natts + 1);
-	conRel = table_open(ConstraintRelationId, AccessShareLock);
-	ScanKeyInit(&key, Anum_pg_constraint_conrelid, BTEqualStrategyNumber,
-				F_OIDEQ, ObjectIdGetDatum(relid));
-	scan = systable_beginscan(conRel, ConstraintRelidTypidNameIndexId, true,
-							  NULL, 1, &key);
+	scan = begin_constraint_scan(relid);
 	while (HeapTupleIsValid(tup = systable_getnext(scan)))
 	{
 		Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(tup);
@@ -1293,8 +1294,7 @@ capture_constraints(Oid relid, AlterTablePreInfo *info)
 		if (con->contype == CONSTRAINT_NOTNULL)
 			info->notnull_names[extractNotNullColumn(tup)] = name;
 	}
-	systable_endscan(scan);
-	table_close(conRel, AccessShareLock);
+	end_constraint_scan(scan);
 }
 
 /* -------------------------------------------------------------------------
@@ -2866,8 +2866,6 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 	List	   *other_constraints = NIL;
 	bool		has_ri = false;
 	ListCell   *lc;
-	Relation	conRel;
-	ScanKeyData key;
 	SysScanDesc scan;
 	HeapTuple	tup;
 	int			ncols = 0;
@@ -3022,17 +3020,33 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 		}
 	}
 
+	/* Rewrite generated values before enforcing new NOT NULL constraints. */
+	foreach(lc, alter->cmds)
+	{
+		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
+
+		if (cmd->subtype == AT_SetExpression)
+		{
+			AttrNumber	attnum = get_attnum(relid, cmd->name);
+			char	   *exprstr = generation_expression(rel, attnum);
+			char	   *sql;
+
+			sql = psprintf("ALTER TABLE ONLY %s.%s ALTER COLUMN %s SET EXPRESSION AS (%s)",
+						   quote_identifier(schema),
+						   quote_identifier(table),
+						   quote_identifier(cmd->name),
+						   exprstr);
+			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+		}
+	}
+
 	/*
 	 * A column's attnotnull flag does not describe the name or validation
 	 * state. Replay the catalog change once, whether it came from a column
 	 * clause, SET NOT NULL or ADD CONSTRAINT. Install NOT NULL constraints
 	 * before PRIMARY KEY and IDENTITY can create one with a different name.
 	 */
-	conRel = table_open(ConstraintRelationId, AccessShareLock);
-	ScanKeyInit(&key, Anum_pg_constraint_conrelid, BTEqualStrategyNumber,
-				F_OIDEQ, ObjectIdGetDatum(relid));
-	scan = systable_beginscan(conRel, ConstraintRelidTypidNameIndexId, true,
-							  NULL, 1, &key);
+	scan = begin_constraint_scan(relid);
 	while (HeapTupleIsValid(tup = systable_getnext(scan)))
 	{
 		Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(tup);
@@ -3054,28 +3068,14 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 		else
 			other_constraints = lappend(other_constraints, sql);
 	}
-	systable_endscan(scan);
-	table_close(conRel, AccessShareLock);
+	end_constraint_scan(scan);
 
-	/* Phase 4: SET EXPRESSION, SET DEFAULT, ADD/SET IDENTITY */
+	/* Phase 4: SET DEFAULT, ADD/SET IDENTITY */
 	foreach(lc, alter->cmds)
 	{
 		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
 
-		if (cmd->subtype == AT_SetExpression)
-		{
-			AttrNumber	attnum = get_attnum(relid, cmd->name);
-			char	   *exprstr = generation_expression(rel, attnum);
-			char	   *sql;
-
-			sql = psprintf("ALTER TABLE ONLY %s.%s ALTER COLUMN %s SET EXPRESSION AS (%s)",
-						   quote_identifier(schema),
-						   quote_identifier(table),
-						   quote_identifier(cmd->name),
-						   exprstr);
-			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
-		}
-		else if (cmd->subtype == AT_ColumnDefault && cmd->def != NULL)
+		if (cmd->subtype == AT_ColumnDefault && cmd->def != NULL)
 		{
 			AttrNumber	attnum = get_attnum(relid, cmd->name);
 			const char *adbin = find_attr_adbin(desc, attnum);
