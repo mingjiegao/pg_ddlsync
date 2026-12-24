@@ -275,22 +275,6 @@ relation_all_puboids(Oid relid)
 	return list_concat_unique_oid(pubs, allpubs);
 }
 
-static List *
-relation_pubnames(Oid relid)
-{
-	List	   *names = NIL;
-	ListCell   *lc;
-
-	foreach(lc, relation_all_puboids(relid))
-	{
-		Publication *pub = GetPublication(lfirst_oid(lc));
-
-		if (strcmp(pub->name, DDLSYNC_PUBLICATION) != 0)
-			names = lappend(names, pstrdup(pub->name));
-	}
-	return names;
-}
-
 static void
 check_channel(Relation rel)
 {
@@ -1201,13 +1185,22 @@ check_publication_member(Oid relid, const Publication *pub)
 	check_generated_columns(relid, pub);
 }
 
-static void
-check_table_publications(Oid relid)
+static List *
+relation_pubnames(Oid relid, bool validate)
 {
+	List	   *names = NIL;
 	ListCell   *lc;
 
 	foreach(lc, relation_all_puboids(relid))
-		check_publication_member(relid, GetPublication(lfirst_oid(lc)));
+	{
+		Publication *pub = GetPublication(lfirst_oid(lc));
+
+		if (validate)
+			check_publication_member(relid, pub);
+		if (strcmp(pub->name, DDLSYNC_PUBLICATION) != 0)
+			names = lappend(names, pstrdup(pub->name));
+	}
+	return names;
 }
 
 /* Enforce the same rules when a publication changes after registration. */
@@ -1298,8 +1291,6 @@ validate_managed_table(Relation rel)
 		}
 	}
 	end_constraint_scan(scan);
-
-	check_table_publications(relid);
 }
 
 static bool
@@ -1482,7 +1473,7 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 		const char *bootstrap_sql;
 		Oid			nspoid;
 		Oid			relid;
-		XLogRecPtr	lsn;
+		bool		needs_mapping = false;
 
 		if (strncmp(p, "EMPTY=", 6) != 0 ||
 			(p[6] != '0' && p[6] != '1') ||
@@ -1531,15 +1522,12 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 					 event->schema, event->table);
 
 			LockRelationOid(relid, AccessShareLock);
-			check_table_publications(relid);
-			AddSubscriptionRelState(MySubscription->oid, relid,
-									SUBREL_STATE_READY, InvalidXLogRecPtr,
-									false);
-			CommandCounterIncrement();
+			needs_mapping = true;
 		}
 		else
 		{
 			Relation	subrel;
+			XLogRecPtr	lsn;
 			char		srstate;
 
 			LockRelationOid(relid, AccessShareLock);
@@ -1550,12 +1538,7 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 			srstate = GetSubscriptionRelState(MySubscription->oid, relid, &lsn);
 			if (srstate == SUBREL_STATE_UNKNOWN && pub_is_empty &&
 				relation_is_empty(subrel))
-			{
-				AddSubscriptionRelState(MySubscription->oid, relid,
-										SUBREL_STATE_READY, InvalidXLogRecPtr,
-										false);
-				CommandCounterIncrement();
-			}
+				needs_mapping = true;
 			else if (srstate != SUBREL_STATE_READY)
 			{
 				table_close(subrel, NoLock);
@@ -1568,14 +1551,17 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 			table_close(subrel, NoLock);
 		}
 
+		forward_pubs = relation_pubnames(relid, true);
+		if (needs_mapping)
+		{
+			AddSubscriptionRelState(MySubscription->oid, relid,
+									SUBREL_STATE_READY, InvalidXLogRecPtr,
+									false);
+			CommandCounterIncrement();
+		}
 		registry_add_relid(relid);
-		forward_pubs = relation_pubnames(relid);
-		if (forward_pubs != NIL)
-			write_event(channel, event, forward_pubs, slot);
-		return;
 	}
-
-	if (event->op == DDL_UNREGISTER_TABLE)
+	else if (event->op == DDL_UNREGISTER_TABLE)
 	{
 		Oid			nspoid = get_namespace_oid(event->schema, true);
 		Oid			relid = OidIsValid(nspoid)
@@ -1583,16 +1569,11 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 
 		if (OidIsValid(relid) && is_managed_relid(registry, relid))
 		{
-			forward_pubs = relation_pubnames(relid);
+			forward_pubs = relation_pubnames(relid, false);
 			registry_remove_relid(relid);
 		}
-
-		if (forward_pubs != NIL)
-			write_event(channel, event, forward_pubs, slot);
-		return;
 	}
-
-	/* Replay DDL_DROP_TABLE or DDL_EXEC */
+	else						/* DDL_DROP_TABLE or DDL_EXEC */
 	{
 		List	   *stmts = raw_parser(event->sql, RAW_PARSE_DEFAULT);
 		RawStmt    *raw;
@@ -1624,18 +1605,18 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 					 errmsg("table \"%s.%s\" is not in READY state on subscriber",
 							event->schema, event->table)));
 
-		forward_pubs = relation_pubnames(relid);
+		forward_pubs = relation_pubnames(relid, false);
 		raw = linitial_node(RawStmt, stmts);
 		run_replay_ddl(raw, event->sql);
 
 		if (event->op == DDL_DROP_TABLE)
 			registry_remove_relid(relid);
 		else if (forward_pubs != NIL && IsA(raw->stmt, AlterTableStmt))
-			check_table_publications(relid);
-
-		if (forward_pubs != NIL)
-			write_event(channel, event, forward_pubs, slot);
+			(void) relation_pubnames(relid, true);
 	}
+
+	if (forward_pubs != NIL)
+		write_event(channel, event, forward_pubs, slot);
 }
 
 static Datum
@@ -1918,7 +1899,7 @@ check_publication_coverage(const ReadyStream *streams, int count, List *table_pu
 						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 						 errmsg("logical replication slot \"%s\" streams publication \"%s\" without \"%s\"",
 								NameStr(streams[i].slot), pub, DDLSYNC_PUBLICATION),
-						 errhint("Set streaming = off and add p_ddl to the same subscription. Wait for replication to resume and retry registration.")));
+						 errhint("Set streaming = off and add p_ddl to the same subscription. Wait for replication to resume and retry.")));
 			covered = true;
 			break;
 		}
@@ -2021,7 +2002,7 @@ check_replication_streams(List *table_pubs, bool require_match)
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("logical replication slot \"%s\" is not ready",
 						unready_slot),
-				 errhint("Wait until all subscriptions are enabled, synced, and streaming before calling ddlsync.register_table().")));
+				 errhint("Wait until all subscriptions are enabled, synced, and streaming, then retry.")));
 
 	if (require_match && ready_slots == 0 && !has_unready_walsnd)
 		ereport(ERROR,
@@ -2064,7 +2045,7 @@ check_replication_streams(List *table_pubs, bool require_match)
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("a logical replication subscriber connection in database \"%s\" is not yet in streaming state",
 						get_database_name(MyDatabaseId)),
-				 errhint("Wait until subscription setup and initial table sync finish streaming before calling ddlsync.register_table().")));
+				 errhint("Wait for subscription setup and initial table sync to finish, then retry.")));
 
 	covered = check_publication_coverage(streams, ready_slots, table_pubs);
 	pfree(streams);
@@ -2091,7 +2072,7 @@ ddlsync_check_downstream(PG_FUNCTION_ARGS)
 				 errmsg("only a superuser can check downstream replication")));
 
 	rel = table_open(relid, AccessShareLock);
-	pubs = relation_pubnames(relid);
+	pubs = relation_pubnames(relid, false);
 	covered = pubs != NIL && check_replication_streams(pubs, false);
 	table_close(rel, AccessShareLock);
 	PG_RETURN_BOOL(covered);
@@ -2139,7 +2120,8 @@ open_table_for_reg_op(Oid relid, const char *fnname,
 		ereport(ERROR,
 				(errcode(ERRCODE_DUPLICATE_OBJECT),
 				 errmsg("table \"%s.%s\" is already registered in pg_ddlsync",
-						schema, table)));
+						schema, table),
+				 errhint("To enroll a new subscriber, call ddlsync.refresh_table() on the publisher.")));
 	}
 
 	return rel;
@@ -2160,8 +2142,7 @@ send_registration(Oid relid, bool refresh)
 	schema = get_namespace_name(RelationGetNamespace(rel));
 	table = pstrdup(RelationGetRelationName(rel));
 
-	/* Step 1: Verify the table is already published */
-	pubs = relation_pubnames(relid);
+	pubs = relation_pubnames(relid, true);
 	if (pubs == NIL)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
@@ -2169,12 +2150,10 @@ send_registration(Oid relid, bool refresh)
 						schema, table),
 				 errhint("Add the table to a publication and ensure subscribers are ready before calling ddlsync.register_table().")));
 
-	/* Step 2: Check the table and its actual replication streams. */
 	validate_managed_table(rel);
 	if (ddlsync_require_ready_slot)
 		check_replication_streams(pubs, true);
 
-	/* Step 3: Build and emit the registration event. */
 	payload = build_register_payload(rel, schema, table);
 
 	if (!refresh)
@@ -2213,7 +2192,7 @@ ddlsync_unregister_table(PG_FUNCTION_ARGS)
 	schema = get_namespace_name(RelationGetNamespace(rel));
 	table = pstrdup(RelationGetRelationName(rel));
 
-	pubs = relation_pubnames(relid);
+	pubs = relation_pubnames(relid, false);
 	registry_remove_relid(relid);
 	emit_event(channel, DDL_UNREGISTER_TABLE, schema, table, pubs, "");
 
@@ -2896,7 +2875,7 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 	int			i;
 
 	if (desc->constr && desc->constr->has_generated_stored)
-		check_table_publications(relid);
+		(void) relation_pubnames(relid, true);
 
 	for (i = 0; i < desc->natts; i++)
 	{
@@ -3293,7 +3272,7 @@ save_target(DDLCommand *cmd, Oid relid)
 	cmd->relid = relid;
 	cmd->schema = get_namespace_name(get_rel_namespace(relid));
 	cmd->table = get_rel_name(relid);
-	cmd->pubnames = relation_pubnames(relid);
+	cmd->pubnames = relation_pubnames(relid, false);
 }
 
 static void
@@ -3325,7 +3304,7 @@ prepare_alter_table(DDLCommand *cmd, AlterTableStmt *alter)
 		return;
 	cmd->relid = relid;
 	cmd->alter = capture_alter_pre_info(relid);
-	cmd->pubnames = relation_pubnames(relid);
+	cmd->pubnames = relation_pubnames(relid, false);
 	cmd->after = finish_alter_table;
 }
 
