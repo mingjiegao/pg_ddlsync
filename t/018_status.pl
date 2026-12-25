@@ -19,11 +19,28 @@ CREATE SUBSCRIPTION offline CONNECTION '$conn' PUBLICATION p_ddl, p_biz
 });
 my $report = $sub->safe_psql('postgres', $status);
 unlike($report, qr/unrelated/, 'unrelated native subscription is ignored');
-like($report, qr/offline\|disabled/, 'disabled subscription');
+like($report, qr/offline\|disabled/, 'OPS-01.disabled subscription');
 like($report, qr/ddlsync.ddl_channel\|unknown\|missing mapping/,
-	'missing channel mapping is visible even with no registrations');
+	'OPS-01.missing-mapping channel mapping is visible even with no registrations');
 $sub->safe_psql('postgres', 'DROP SUBSCRIPTION offline');
-subscribe($pub, $sub, 'live');
+# Keep the initial copy pending until we have inspected the report.
+# The target is registered locally before attaching the new upstream.
+$pub->safe_psql('postgres', q{
+CREATE TABLE history(id int PRIMARY KEY);
+INSERT INTO history VALUES (1)});
+$sub->safe_psql('postgres', q{
+CREATE TABLE history(id int PRIMARY KEY);
+CREATE PUBLICATION p_history FOR TABLE history;
+SET pg_ddlsync.require_ready_slot = off;
+SELECT ddlsync.register_table('history')});
+$sub->safe_psql('postgres',
+	"CREATE SUBSCRIPTION live CONNECTION '$conn' PUBLICATION p_ddl, p_biz WITH (enabled=false)");
+like($sub->safe_psql('postgres', $status), qr/public.history\|[^|]+\|sync pending/,
+	'OPS-01.initial-copy registration alone does not mean the copy is ready');
+$sub->safe_psql('postgres', 'ALTER SUBSCRIPTION live ENABLE');
+$sub->wait_for_subscription_sync($pub, 'live');
+is($sub->safe_psql('postgres', 'SELECT id FROM history'), '1',
+	'initial copy finishes after enabling the subscription');
 $pub->safe_psql('postgres', q{
 CREATE TABLE orders (id int PRIMARY KEY);
 SELECT ddlsync.register_table('orders');
@@ -31,16 +48,31 @@ INSERT INTO orders VALUES (1);
 });
 $pub->wait_for_catchup('live');
 $report = $pub->safe_psql('postgres', $status);
-like($report, qr/no incoming channel/, 'publisher has no inbound worker');
+like($report, qr/no incoming channel/, 'OPS-01.publisher-only has no inbound worker');
 like($report, qr/public.orders\|[^|]+\|local only\|\{p_biz\}/,
 	'qualified publisher table, registration time and publication');
 like($report, qr/live\|t\|streaming\|[0-9A-F]+\/[0-9A-F]+/,
 	'sender and confirmed slot progress');
 $report = $sub->safe_psql('postgres', $status);
 like($report, qr/live\|running\|.*\|[0-9A-F]+\/[0-9A-F]+\|0\|0\|0/,
-	'subscriber reports applied progress and counters');
+	'OPS-01.healthy subscriber reports applied progress and counters');
 like($report, qr/ddlsync.ddl_channel\|unknown\|ready/, 'ready channel');
 like($report, qr/public.orders\|[^|]+\|ready/, 'ready business table');
+
+my $reader = $sub->background_psql('postgres');
+$reader->query_safe('BEGIN; SELECT * FROM orders');
+my $pid = $reader->query_safe('SELECT pg_backend_pid()');
+$pub->safe_psql('postgres', 'ALTER TABLE orders ADD COLUMN qty int DEFAULT 4');
+$sub->poll_query_until('postgres', qq{
+SELECT EXISTS (SELECT FROM pg_stat_subscription
+ WHERE subname = 'live' AND $pid = ANY(pg_blocking_pids(pid)))})
+  or die 'subscriber reader did not block the change';
+like($sub->safe_psql('postgres', $status), qr/live\|waiting for lock/,
+	'OPS-01.lock-wait identifies the affected subscription');
+$reader->query_safe('COMMIT');
+$reader->quit;
+$pub->wait_for_catchup('live');
+is($sub->safe_psql('postgres', 'SELECT * FROM orders'), '1|4', 'migration resumed');
 
 $sub->append_conf('postgresql.conf', 'max_logical_replication_workers = 0');
 $sub->restart;
