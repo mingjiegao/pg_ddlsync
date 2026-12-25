@@ -110,15 +110,29 @@ for my $mode (qw(one-transaction separate-commits))
 	my $name = $mode eq 'one-transaction' ? 'single' : 'multi';
 	start_orders($name);
 	my $table = "orders_$name";
-	my $sql = qq{
-ALTER TABLE $table ADD COLUMN note int;
-ALTER TABLE $table RENAME COLUMN note TO tag;
-UPDATE $table SET tag = 9;
-ALTER TABLE $table DROP COLUMN tag;
-ALTER TABLE $table ADD COLUMN tag text DEFAULT 'new';
-INSERT INTO $table VALUES (2, 5, 'fresh');
-};
-	publish($name eq 'single' ? "BEGIN; $sql COMMIT;" : $sql);
+	my @steps = (
+		["ALTER TABLE $table ADD COLUMN note int", '{"id":1,"qty":4,"note":null}'],
+		["ALTER TABLE $table RENAME COLUMN note TO tag", '{"id":1,"qty":4,"tag":null}'],
+		["UPDATE $table SET tag = 9", '{"id":1,"qty":4,"tag":9}'],
+		["ALTER TABLE $table DROP COLUMN tag", '{"id":1,"qty":4}'],
+		["ALTER TABLE $table ADD COLUMN tag text DEFAULT 'new'", '{"id":1,"qty":4,"tag":"new"}']);
+	my $insert = "INSERT INTO $table VALUES (2, 5, 'fresh')";
+	if ($mode eq 'one-transaction')
+	{
+		publish(join('; ', 'BEGIN', (map { $_->[0] } @steps), $insert, 'COMMIT'));
+	}
+	else
+	{
+		for my $step (@steps)
+		{
+			my ($sql, $expected) = @$step;
+			publish($sql);
+			catch_up();
+			is(target("SELECT row_to_json(o) FROM $table o"), $expected,
+				"TX-03.$mode visible after $sql");
+		}
+		publish($insert);
+	}
 	catch_up();
 	is(target("SELECT *, pg_typeof(tag) FROM $table ORDER BY id"),
 		"1|4|new|text\n2|5|fresh|text", "TX-03.$mode reusing a name replaces the old values and type");
@@ -128,6 +142,14 @@ for my $case (
 	['insert', 'INSERT INTO orders_insert VALUES (3, 6, 30);', "1|4|10\n2|5|10\n3|6|30"],
 	['update', 'UPDATE orders_update SET cost = 20 WHERE id = 2;', "1|4|10\n2|5|20"],
 	['delete', 'DELETE FROM orders_delete WHERE cost = 10 AND id = 2;', '1|4|10'],
+	['upsert', q{
+INSERT INTO orders_upsert VALUES (2, 5, 20), (3, 6, 30)
+ON CONFLICT (id) DO UPDATE SET cost = excluded.cost;}, "1|4|10\n2|5|20\n3|6|30"],
+	['merge', q{
+MERGE INTO orders_merge o USING (VALUES (2, 5, 20), (3, 6, 30)) s(id, qty, cost)
+ON o.id = s.id
+WHEN MATCHED THEN UPDATE SET cost = s.cost
+WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.qty, s.cost);}, "1|4|10\n2|5|20\n3|6|30"],
 	['bulk-copy', "COPY orders_bulk_copy FROM STDIN;\n3\t6\t30\n4\t7\t40\n\\.\n",
 	 "1|4|10\n2|5|10\n3|6|30\n4|7|40"])
 {
@@ -145,6 +167,51 @@ COMMIT;
 	is(target("SELECT * FROM orders_$name ORDER BY id"), $expected,
 		"TX-04.$variant new definition applies to the exact keys and values");
 }
+
+# Keep the application connection and its prepared statement open while
+# another session migrates the table.
+publish('CREATE ROLE app_writer');
+for my $case (
+	['add', 'ADD COLUMN cost int DEFAULT 10', 5, '1|11|10'],
+	['type', 'ALTER COLUMN qty TYPE bigint', 3000000000, '1|3000000006'])
+{
+	my ($kind, $change, $delta, $expected) = @$case;
+	my $name = "prepared_$kind";
+	start_orders($name);
+	publish("GRANT SELECT, UPDATE ON orders_$name TO app_writer");
+	my $app = $pub->background_psql('postgres');
+	$app->query_safe(qq{
+SET ROLE app_writer;
+PREPARE bump(bigint) AS UPDATE orders_$name SET qty=qty+\$1 WHERE id=1;
+EXECUTE bump(2)});
+	catch_up();
+	my $read = "SELECT * FROM orders_$name";
+	is(target($read), '1|6', "TX-09.prepared-$kind first execution reached the subscriber");
+	publish("ALTER TABLE orders_$name $change");
+	$app->query_safe("EXECUTE bump($delta)");
+	$app->quit;
+	catch_up();
+	is(target($read), $expected, "TX-09.prepared-$kind same statement uses the migrated table");
+}
+
+# Compare the full document even when the UPDATE sends only changed fields.
+start_orders('payload');
+my $doc = q{(SELECT jsonb_build_object('data', string_agg(md5(n::text), '' ORDER BY n))
+FROM generate_series(1,4000) n)};
+publish(qq{
+ALTER TABLE orders_payload ADD COLUMN doc jsonb;
+UPDATE orders_payload SET doc=$doc WHERE id=1});
+catch_up();
+is(target("SELECT length(doc->>'data'), doc=$doc FROM orders_payload"), '128000|t',
+	'TX-10.unchanged-jsonb the original large document arrives intact');
+publish(q{
+BEGIN;
+ALTER TABLE orders_payload ADD COLUMN cost int DEFAULT 10;
+UPDATE orders_payload SET qty=5, cost=20 WHERE id=1;
+COMMIT});
+catch_up();
+is(target("SELECT id, qty, cost, doc=$doc FROM orders_payload"), '1|5|20|t',
+	'TX-10.unchanged-jsonb updating other fields preserves the complete document');
 
 for my $variant (qw(commit rollback second-invalid))
 {

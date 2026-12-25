@@ -80,7 +80,39 @@ is($sub->safe_psql('postgres', 'INSERT INTO orders DEFAULT VALUES RETURNING id')
 	'REC-07.serial the new writer follows keys 1 through 3');
 is($sub->safe_psql('postgres', 'INSERT INTO tickets DEFAULT VALUES RETURNING id'), '20',
 	'REC-07.identity-step-five the new writer follows keys 10 and 15');
+
+# Disabling apply is reversible and leaves the subscriber guard in force.
+my $migration = 'ALTER TABLE orders ADD COLUMN qty int DEFAULT 4';
+my ($rc, undef, $err) = $sub->psql('postgres', $migration);
+isnt($rc, 0, 'REC-09.paused a disabled subscription still guards local DDL');
+like($err, qr/cannot locally modify replicated .*orders.* on subscriber/,
+	'the guard identifies the managed table');
+
+# Retire the incoming stream permanently while its publisher is offline.
+my $slot = $sub->safe_psql('postgres', q{
+SELECT subslotname FROM pg_subscription WHERE subname = 'sub_demo'});
+is($slot, 'sub_demo', 'record the slot for cleanup on the former writer');
+my $inventory = 'SELECT relid, registered_at FROM ddlsync.managed_tables ORDER BY relid::text';
+my $before = $sub->safe_psql('postgres', $inventory);
+$sub->safe_psql('postgres', 'ALTER SUBSCRIPTION sub_demo SET (slot_name = NONE)');
+$sub->safe_psql('postgres', 'DROP SUBSCRIPTION sub_demo');
+is($sub->safe_psql('postgres', 'SELECT relid::text FROM ddlsync.managed_tables ORDER BY 1'),
+	"orders\ntickets", 'REC-09.retired both tables remain registered');
+is($sub->safe_psql('postgres', $inventory), $before, 'registration timestamps are unchanged');
+$sub->safe_psql('postgres', $migration);
+is($sub->safe_psql('postgres', q{
+INSERT INTO orders(qty) VALUES (9);
+SELECT * FROM orders ORDER BY id}), "1|4\n2|4\n3|4\n4|4\n5|9",
+	'REC-09.retired the first migration backfills prior orders and accepts the next key');
 $sub->stop;
+
+# Bring the former writer up in isolation only to release the retired slot.
+$pub->start;
+my $slot_state = "SELECT active FROM pg_replication_slots WHERE slot_name = '$slot'";
+is($pub->safe_psql('postgres', $slot_state), 'f', 'the old slot remains inactive');
+$pub->safe_psql('postgres', "SELECT pg_drop_replication_slot('$slot')");
+is($pub->safe_psql('postgres', $slot_state), '', 'the retired slot no longer retains WAL');
+$pub->stop;
 
 # Unplanned loss of a different publisher. An external ledger records a
 # committed order and subsequent reservations during a subscription outage.

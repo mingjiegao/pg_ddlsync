@@ -44,7 +44,8 @@ INSERT INTO $table VALUES (2, 7)});
 my $marker = 0;
 sub repair_enrollment
 {
-	my ($id, $source, $target, $diagnostic, $fix, $populated) = @_;
+	my ($id, $source, $target, $diagnostic, $fix, $populated, $probe) = @_;
+	$probe //= 'DEFAULT';
 	my $table = 'orders_' . ++$marker;
 	my $seed = $populated ? "INSERT INTO $table (id) VALUES (1);" : '';
 	my $create = "CREATE TABLE $table (id int PRIMARY KEY, ";
@@ -78,7 +79,7 @@ SELECT (SELECT count(*) FROM ddlsync.managed_tables WHERE relid = to_regclass('$
 	}
 	$pub->wait_for_catchup('enroll');
 	is($sub->safe_psql('postgres', $state), '1|1', "$id registration and payment resume once");
-	$pub->safe_psql('postgres', "INSERT INTO $table (id) VALUES (2)");
+	$pub->safe_psql('postgres', "INSERT INTO $table VALUES (2, $probe)");
 	$pub->wait_for_catchup('enroll');
 	my $rows = "SELECT id, qty FROM $table ORDER BY id";
 	is($sub->safe_psql('postgres', $rows), $pub->safe_psql('postgres', $rows),
@@ -97,6 +98,19 @@ for my $case (
 	repair_enrollment("JOIN-05.$kind", $quantity, $target,
 		'column layout does not match', $fix, 0);
 }
+for my $case (
+	['length', 'varchar(32)', 'varchar(8)', "'larger than eight'"],
+	['precision', 'numeric(12,2)', 'numeric(5,2)', '123456.78'])
+{
+	my ($kind, $type, $narrow, $value) = @$case;
+	repair_enrollment("TYPE-03.$kind", "qty $type", "qty $narrow",
+		'column layout does not match', "ALTER COLUMN qty TYPE $type", 0, $value);
+}
+$_->safe_psql('postgres', 'CREATE DOMAIN label AS text COLLATE "C"') for ($pub, $sub);
+repair_enrollment('DOMAIN-02.existing', 'qty label COLLATE "default"', 'qty label',
+	'column layout does not match', 'ALTER COLUMN qty TYPE label COLLATE "default"', 0, "'sample'");
+repair_enrollment('ARRAY-02.existing', 'qty integer[]', 'qty integer[][]',
+	'multidimensional array declaration', 'ALTER COLUMN qty TYPE integer[]', 0, 'ARRAY[[1,2],[3,4]]');
 for my $kind ('stored', 'virtual')
 {
 	my $column = 'qty int GENERATED ALWAYS AS';
