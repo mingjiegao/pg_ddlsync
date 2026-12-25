@@ -3634,8 +3634,7 @@ check_truncate_acl(const RangeVar *rv, Oid oid, Oid oldoid, void *arg)
 {
 	if (OidIsValid(oid))
 	{
-		AclResult	acl = object_aclcheck(RelationRelationId, oid, GetUserId(),
-										 ACL_TRUNCATE);
+		AclResult	acl = pg_class_aclcheck(oid, GetUserId(), ACL_TRUNCATE);
 
 		if (acl != ACLCHECK_OK)
 			aclcheck_error(acl, OBJECT_TABLE, rv->relname);

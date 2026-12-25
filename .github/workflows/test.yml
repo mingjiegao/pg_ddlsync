@@ -17,7 +17,7 @@ jobs:
       PG_DDLSYNC_LOAD: '1'
     steps:
       - name: Check out PostgreSQL 19
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           repository: postgres/postgres
           ref: 6c0cd5f849a3c4203fb9773aa641c76403fdfb38
@@ -25,7 +25,7 @@ jobs:
           persist-credentials: false
 
       - name: Check out pg_ddlsync
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           path: postgres/contrib/pg_ddlsync
           persist-credentials: false
@@ -39,7 +39,7 @@ jobs:
       - name: Build PostgreSQL 19
         working-directory: postgres
         run: |
-          ./configure --enable-tap-tests --with-libxml --without-readline --with-icu
+          ./configure --enable-cassert --enable-tap-tests --with-libxml --without-readline --with-icu
           make -j"$(nproc)"
 
       - name: Run SQL regression and TAP tests

@@ -134,9 +134,15 @@ my $counts = 'SELECT (SELECT count(*) FROM scratch), (SELECT count(*) FROM order
 is($sub->safe_psql('postgres', $counts), '1|1', 'both tables survive a rejected TRUNCATE');
 $sub->safe_psql('postgres', 'TRUNCATE scratch');
 is($sub->safe_psql('postgres', $counts), '0|1', 'unmanaged table can be truncated locally');
-$pub->safe_psql('postgres', 'TRUNCATE orders');
+$pub->safe_psql('postgres', 'CREATE ROLE operator_role');
+my $truncate = 'SET ROLE operator_role; TRUNCATE orders';
+my ($denied, undef, $detail) = $pub->psql('postgres', $truncate);
+isnt($denied, 0, 'TX-06.denied unprivileged role cannot truncate');
+like($detail, qr/permission denied for table orders/, 'ordinary PostgreSQL error');
+is($pub->safe_psql('postgres', 'SELECT count(*) FROM orders'), '1', 'original row survives');
+$pub->safe_psql('postgres', "GRANT TRUNCATE ON orders TO operator_role; $truncate");
 $pub->wait_for_catchup('s');
-is($sub->safe_psql('postgres', $counts), '0|0', 'publisher TRUNCATE still replicates');
+is($sub->safe_psql('postgres', $counts), '0|0', 'TX-06.delegated publisher TRUNCATE still replicates');
 
 $sub->stop;
 $pub->stop;
