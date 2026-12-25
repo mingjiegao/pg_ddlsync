@@ -71,6 +71,7 @@ Assume a healthy subscription. For a missing or unmapped target, start the subsc
 | JOIN-09 | P0 | Same table name in two schemas, only one selected for tracking | qualified-name, quoted-mixed-case, changed-search-path | Register and rename the chosen table. **Sync** changes exactly that object. Verify the other table by name and data. |
 | JOIN-10 | P0 | Both encodings represent `café`. Use that column in a generated expression. | utf8-latin1-new, latin1-utf8-new, utf8-latin1-existing, latin1-utf8-existing, utf8-utf8-existing | Register a missing empty target or a ready populated one. **Sync** preserves the identifier, formula, computed values and next write. |
 | JOIN-11 | P1 | A user tries to register from a subscriber or enroll an already registered table | subscriber, duplicate | **Reject**. Preserve the existing registration set and timestamps. Use `refresh_table` for a new destination. |
+| JOIN-12 | P0 | Native copy is still in progress while A updates an old row and inserts another. | during-copy, after-copy | Attempt registration with a short lock timeout during COPY. **Reject** without registering on either node. Wait for READY, compare both rows and retry. **Sync** one registration, a new column and a fresh write. |
 
 ## Schema changes
 
@@ -264,6 +265,9 @@ In **fan-out**, B and C receive orders, only B receives payments, and only C rec
 | ROUTE-08 | P1 | After detachment, independently reconcile definitions and rows. Reattach and register again. | previously-empty, previously-populated | **Sync** resumes from the verified baseline. No historical data is copied twice. |
 | ROUTE-09 | P1 | Check downstream coverage from a selected node. | covered-relay, terminal, unrelated-stream, missing-ddl, offline-slot | **Check**. Covered relay returns true. Terminal and unrelated-only return false. Missing DDL or an unverifiable slot yields a diagnostic. Check the next hop independently. |
 | ROUTE-10 | P1 | Pause and resume replication or change the local capture setting on B. | disable-enable, local-capture-off | A disabled subscription queues both DDL and rows while its slot retains them. Disabling local capture alone still allows incoming changes. |
+| ROUTE-11 | P0 | Use `origin = none` on both links of a cascade. Restore `origin = any` on the second link. | source, relay, restored | **Check**. B receives A's changes. C receives B's local marker but misses A's table. The relay warns and returns false. After reconnection a new registration, column and row arrive. Earlier changes stay missing. |
+| ROUTE-12 | P0 | Limit business publication actions on one fan-out branch. Restore them with an overlapping publication. Remove one row on B and update it on A during a rename. | delete, truncate, writes, overlap, missing-update | **Check** the slot warning and the omitted operations. DDL and the other branch still progress. Restoring coverage affects future writes. A missing update increments `confl_update_missing` while the rename and insert commit. Repair the row and update again. |
+| ROUTE-13 | P1 | Use binary COPY and replication with enum, array, JSONB and bytea columns. Switch to text and rename a column. | binary, text | **Sync**. Compare old and new rows including array lower bounds and zero bytes. Verify a later update and insert through the renamed column. |
 
 ## Operations and recovery
 

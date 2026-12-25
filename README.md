@@ -183,7 +183,14 @@ On the subscriber, keep the default refresh when removing publications so Postgr
 
 ### Checking a cascade
 
-For A → B → C, run `SELECT ddlsync.check_downstream('app.orders');` on A and B as a superuser. Each call checks only the streams leaving that node. Expect `true` on both. A terminal node or a node with only unrelated streams returns `false`. A matching stream missing `p_ddl` raises an error naming the slot and publication. Wait for inactive or unverifiable slots to be ready before retrying. Verify the table, indexes and rows on C.
+For A → B → C, run `SELECT ddlsync.check_downstream('app.orders');` on A and B as a superuser. Each call checks the streams leaving that node. Expect `true` on both. A terminal node or a node with only unrelated streams returns `false`. A matching stream missing `p_ddl` raises an error naming the slot and publication. Wait for inactive or unverifiable slots to be ready before retrying.
+
+The check returns `false` with a warning for either of these filters on a matching stream. Registration still allows intentional filters.
+
+- If C subscribes with `origin = none`, B filters out A's DDL and rows. Use `origin = any` to forward them.
+- For each stream, the business publications covering the table must together publish `INSERT`, `UPDATE`, `DELETE` and `TRUNCATE` for full coverage. The warning lists missing operations.
+
+Changing a filter affects future delivery. [Reconcile missed changes](docs/operations.md#did-replay-already-pass-the-change) and verify the registration, schema and rows on C.
 
 ### Generated columns
 

@@ -2128,28 +2128,28 @@ typedef struct ReadyStream
 	pid_t		pid;
 	NameData	slot;
 	List	   *pubs;
+	bool		origin_none;
 } ReadyStream;
 
 /*
- * START_REPLICATION supplies the publication list for each connection.
+ * START_REPLICATION supplies the publications and origin filter for each stream.
  * The sender reports that command for the lifetime of the stream. Read live
  * activity (a transaction's cached statistics may predate a reconnect), then
  * use the same command parser and identifier splitting as the sender.
  */
-static List *
-stream_publications(const ReadyStream *stream)
+static bool
+read_stream_options(ReadyStream *stream)
 {
 	const char *activity = pgstat_get_backend_current_activity(stream->pid, false);
 	yyscan_t	scanner;
 	Node	   *node = NULL;
 	StartReplicationCmd *cmd;
 	DefElem    *option;
-	List	   *pubs = NIL;
 
 	/* Clipping can discard a partial multibyte character at the limit. */
 	if (activity[0] == '<' ||
 		strlen(activity) + pg_database_encoding_max_length() >= pgstat_track_activity_query_size)
-		return NIL;
+		return false;
 
 	replication_scanner_init(activity, &scanner);
 	if (!replication_scanner_is_replication_command(scanner) ||
@@ -2158,17 +2158,20 @@ stream_publications(const ReadyStream *stream)
 	replication_scanner_finish(scanner);
 
 	if (node == NULL || !IsA(node, StartReplicationCmd))
-		return NIL;
+		return false;
 	cmd = (StartReplicationCmd *) node;
 	if (cmd->kind != REPLICATION_KIND_LOGICAL ||
 		strcmp(cmd->slotname, NameStr(stream->slot)) != 0)
-		return NIL;
+		return false;
 
 	option = find_defelem(cmd->options, "publication_names");
 	if (option == NULL ||
-		!SplitIdentifierString(pstrdup(defGetString(option)), ',', &pubs))
-		return NIL;
-	return pubs;
+		!SplitIdentifierString(pstrdup(defGetString(option)), ',', &stream->pubs))
+		return false;
+	option = find_defelem(cmd->options, "origin");
+	stream->origin_none = option &&
+		pg_strcasecmp(defGetString(option), LOGICALREP_ORIGIN_NONE) == 0;
+	return stream->pubs != NIL;
 }
 
 static bool
@@ -2303,8 +2306,7 @@ ready_replication_streams(int *count)
 
 	for (i = 0; i < ready_slots; i++)
 	{
-		streams[i].pubs = stream_publications(&streams[i]);
-		if (streams[i].pubs == NIL)
+		if (!read_stream_options(&streams[i]))
 			ereport(ERROR,
 					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 					 errmsg("cannot verify publications for logical replication slot \"%s\"",
@@ -2315,6 +2317,48 @@ ready_replication_streams(int *count)
 	return streams;
 }
 
+/* pgoutput combines actions only within one stream for this table. */
+static bool
+stream_is_unfiltered(const ReadyStream *stream, List *table_pubs)
+{
+	PublicationActions actions = {0};
+	bool		filters_origin = stream->origin_none &&
+		OidIsValid(find_incoming_ddlsync_sub(InvalidOid));
+	ListCell   *lc;
+
+	if (filters_origin)
+		ereport(WARNING,
+				(errmsg("logical replication slot \"%s\" filters upstream DDL and rows with origin = none",
+						NameStr(stream->slot)),
+				 errhint("Set origin = any on the downstream subscription to forward upstream changes.")));
+
+	foreach(lc, table_pubs)
+	{
+		const char *name = lfirst(lc);
+		Publication *pub;
+
+		if (!str_list_member(stream->pubs, name))
+			continue;
+		pub = GetPublicationByName(name, false);
+		actions.pubinsert |= pub->pubactions.pubinsert;
+		actions.pubupdate |= pub->pubactions.pubupdate;
+		actions.pubdelete |= pub->pubactions.pubdelete;
+		actions.pubtruncate |= pub->pubactions.pubtruncate;
+		if (actions.pubinsert && actions.pubupdate &&
+			actions.pubdelete && actions.pubtruncate)
+			return !filters_origin;
+	}
+
+	ereport(WARNING,
+			(errmsg("logical replication slot \"%s\" does not publish all changes for this table",
+					NameStr(stream->slot)),
+			 errdetail("The stream omits%s%s%s%s.",
+					   actions.pubinsert ? "" : " INSERT", actions.pubupdate ? "" : " UPDATE",
+					   actions.pubdelete ? "" : " DELETE", actions.pubtruncate ? "" : " TRUNCATE"),
+			 errhint("Check the publish setting of the subscribed business publications.")));
+	return false;
+}
+
 /* A diagnostic may have no downstream route. Registration requires a match. */
 static bool
 check_replication_streams(List *table_pubs, bool require_match)
@@ -2322,6 +2366,7 @@ check_replication_streams(List *table_pubs, bool require_match)
 	int			count;
 	ReadyStream *streams = ready_replication_streams(&count);
 	bool		covered = false;
+	bool		complete = true;
 	int			i;
 
 	if (require_match && count == 0)
@@ -2345,6 +2390,10 @@ check_replication_streams(List *table_pubs, bool require_match)
 							NameStr(streams[i].slot), pub, DDLSYNC_PUBLICATION),
 					 errhint("Set streaming = off and add p_ddl to the same subscription. Wait for replication to resume and retry.")));
 		covered = true;
+
+		/* Intentional filters are allowed at registration. */
+		if (!require_match && !stream_is_unfiltered(&streams[i], table_pubs))
+			complete = false;
 	}
 
 	pfree(streams);
@@ -2353,7 +2402,7 @@ check_replication_streams(List *table_pubs, bool require_match)
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("no active pgoutput stream subscribes to a publication for this table"),
 				 errhint("Subscribe to p_ddl and a publication containing this table in the same subscription, then retry registration.")));
-	return covered;
+	return covered && complete;
 }
 
 /* Run on any hop, including a subscriber, without changing its registry. */
