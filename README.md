@@ -22,15 +22,15 @@ SELECT id, qty FROM orders WHERE id = 7;  -- returns (7, 3)
 
 ## How It Works
 
-![One subscription carries the DDL event and order 7 in WAL order. The subscriber adds qty before inserting the order with quantity 3.](./docs/images/pg-ddlsync-flow.svg)
+![Heap inserts put the DDL event and the order in one WAL stream. On the subscriber, ddlsync_am adds qty before heap inserts order 7 with quantity 3.](./docs/images/pg-ddlsync-flow.svg)
 
-**No event triggers or table triggers are required.** Only the internal DDL channel uses `ddlsync_am`, a custom table access method (Table AM) based on PostgreSQL's heap. Application tables keep their existing access methods.
+In PostgreSQL, a **table access method (Table AM)** is a table's storage engine. On both nodes, `orders` uses the built-in `heap` AM. The extension builds its custom `ddlsync_am` on top of heap and uses it only for `ddlsync.ddl_channel`.
 
-1. **Capture** — A `ProcessUtility` hook captures [supported DDL](#supported-ddl-matrix) on registered tables. It uses PostgreSQL's heap insert routine to write an event to `ddlsync.ddl_channel`.
-2. **Replicate** — The DDL event and the order enter the same WAL stream. One native logical subscription delivers the event first.
-3. **Replay** — The apply worker calls the channel's Table AM callback, `channel_insert()`. It runs the `ALTER TABLE` before the worker inserts order 7. Both changes commit together.
+1. **Heap writes** — A `ProcessUtility` hook captures [supported DDL](#supported-ddl-matrix) on registered tables. The publisher uses the heap insert routine for both the DDL event in `ddl_channel` and the row in `orders`.
+2. **One WAL stream** — PostgreSQL decodes both changes from WAL. The `pgoutput` plugin sends them in order through one logical subscription.
+3. **Table AM replay** — The apply worker calls `channel_insert()` in `ddlsync_am` to replay the `ALTER TABLE`. It then uses `heap` to insert order 7. Both changes commit together.
 
-No PostgreSQL patch or extra worker is needed.
+**No event triggers or table triggers are required.** Application tables keep their existing storage engines. No PostgreSQL patch or extra worker is needed.
 
 ---
 
