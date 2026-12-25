@@ -125,10 +125,10 @@ both('SELECT * FROM stock', '1|tea|in stock', 'FORM-03.storage row copied');
 publish(q{
 CREATE TABLE sales(
     tenant int, id int, tag text NULL, units int CHECK(units>0), tax int,
-    PRIMARY KEY(tenant,id), UNIQUE NULLS NOT DISTINCT (tag,tenant) INCLUDE(id),
+    PRIMARY KEY(tenant,id) INCLUDE(tax), UNIQUE NULLS NOT DISTINCT (tag,tenant) INCLUDE(id),
     CONSTRAINT required NOT NULL units NO INHERIT,
     CONSTRAINT local_check CHECK(units<100) NO INHERIT,
-    CONSTRAINT optional CHECK(tax>0) NOT ENFORCED);
+    CONSTRAINT optional CHECK(tax>0) NOT ENFORCED) WITHOUT OIDS;
 SELECT ddlsync.register_table('sales');
 INSERT INTO sales VALUES(1,1,NULL,10,-1),(2,1,NULL,15,-2),(2,2,'new',13,2);
 UPDATE sales SET units=21 WHERE tenant=2 AND id=1;
@@ -136,7 +136,11 @@ DELETE FROM sales WHERE tenant=2 AND id=2;
 CREATE TABLE bookings(room int4range, stay daterange,
     UNIQUE(room, stay WITHOUT OVERLAPS));
 SELECT ddlsync.register_table('bookings');
-INSERT INTO bookings VALUES('[1,2)','[2026-01-01,2026-01-09)')});
+INSERT INTO bookings VALUES('[1,2)','[2026-01-01,2026-01-09)');
+CREATE TABLE stays(room int4range, stay daterange,
+    PRIMARY KEY(room, stay WITHOUT OVERLAPS));
+SELECT ddlsync.register_table('stays');
+INSERT INTO stays SELECT * FROM bookings});
 progress();
 both(q{SELECT * FROM sales ORDER BY tenant}, "1|1||10|-1\n2|1||21|-2",
 	'FORM-04.keys update and delete by the composite key with unenforced CHECK');
@@ -144,7 +148,7 @@ both(q{SELECT conname, connoinherit, conenforced FROM pg_constraint
 WHERE conrelid='sales'::regclass AND conname IN ('required','local_check','optional')
 ORDER BY conname}, "local_check|t|t\noptional|f|f\nrequired|t|t",
 	'FORM-04.checks CHECK and NOT NULL preserve inheritance and enforcement');
-for my $table (qw(sales bookings))
+for my $table (qw(sales bookings stays))
 {
 	my $schema = "\\set table public.$table\n\\i tools/schema.sql";
 	is(target($schema), publish($schema), "$table preserves complete key definitions");
@@ -154,8 +158,11 @@ for my $node ($pub, $sub)
 	rejected($node, "INSERT INTO stock VALUES (2,'tea')", qr/duplicate key/, 'FORM-03.storage');
 	rejected($node, 'INSERT INTO sales VALUES (1,3,NULL,20,1)', qr/duplicate key/, 'FORM-04.keys');
 	rejected($node, "INSERT INTO sales VALUES (1,3,'bad',0,1)", qr/check constraint/, 'FORM-04.checks');
-	rejected($node, "INSERT INTO bookings VALUES ('[1,2)','[2026-01-04,2026-01-12)')",
-		qr/conflicting key/, 'FORM-04.period');
+	for my $table (qw(bookings stays))
+	{
+		rejected($node, "INSERT INTO $table VALUES ('[1,2)','[2026-01-04,2026-01-12)')",
+			qr/conflicting key/, 'FORM-04.period');
+	}
 }
 
 # Leaves are ordinary relations too. They must not bypass the partition guard.
@@ -163,6 +170,8 @@ publish(q{
 CREATE TABLE regions(id int) PARTITION BY RANGE (id);
 CREATE TABLE range_leaf PARTITION OF regions FOR VALUES FROM (1) TO (10);
 CREATE TABLE default_leaf PARTITION OF regions DEFAULT;
+CREATE TABLE list_parent(id int) PARTITION BY LIST (id);
+CREATE TABLE list_leaf PARTITION OF list_parent FOR VALUES IN (10,20);
 CREATE TABLE hash_parent(id int) PARTITION BY HASH (id);
 CREATE TABLE hash_leaf PARTITION OF hash_parent FOR VALUES WITH (MODULUS 2, REMAINDER 1);
 CREATE TABLE inline_fk(id int CONSTRAINT bad REFERENCES stock(id) MATCH FULL
@@ -172,7 +181,8 @@ CREATE TABLE period_fk(room int4range, stay daterange,
 CREATE TABLE nonheap(id int) USING ddlsync_am;
 CREATE UNLOGGED TABLE unlogged_ctas AS SELECT 1 AS id WITH NO DATA});
 $before = publish($events);
-my @unsupported = qw(range_leaf default_leaf hash_parent hash_leaf inline_fk period_fk nonheap unlogged_ctas);
+my @unsupported = qw(range_leaf default_leaf list_parent list_leaf hash_parent hash_leaf
+  inline_fk period_fk nonheap unlogged_ctas);
 for my $name (@unsupported)
 {
 	(my $key = $name) =~ tr/_/-/;

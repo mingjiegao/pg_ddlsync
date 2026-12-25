@@ -26,7 +26,7 @@ my $events = 'SELECT count(*) FROM ddlsync.ddl_channel';
 my $before = publish($events);
 for my $variant (qw(key plain))
 {
-	my $key = $variant eq 'key' ? '(PRIMARY KEY (id))' : '';
+	my $key = $variant eq 'key' ? '(id WITH OPTIONS NOT NULL, PRIMARY KEY (id))' : '';
 	my $table = "typed_$variant";
 	publish("CREATE TABLE $table OF payload $key");
 	rejected("BOUND-01.$variant", "SELECT ddlsync.register_table('$table')",
@@ -103,6 +103,12 @@ WHERE inhparent IN ('regions'::regclass, 'regions_idx'::regclass)}),
 publish('ALTER TABLE regions DETACH PARTITION pending');
 is(publish(q{SELECT relispartition FROM pg_class WHERE oid='pending'::regclass}),
 	'f', 'ordinary detach works');
+publish('ALTER TABLE regions ATTACH PARTITION pending FOR VALUES FROM (1) TO (10)');
+rejected('BOUND-02.finalize', 'ALTER TABLE regions DETACH PARTITION pending FINALIZE',
+	qr/cannot complete detaching partition/);
+publish('ALTER TABLE regions DETACH PARTITION pending CONCURRENTLY');
+is(publish(q{SELECT relispartition FROM pg_class WHERE oid='pending'::regclass}),
+	'f', 'BOUND-02.concurrent native concurrent detach completes');
 
 publish(q{
 ALTER TABLE items ADD COLUMN qty int DEFAULT 3;

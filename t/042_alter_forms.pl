@@ -162,6 +162,7 @@ for my $spec (
 	['AMEND-02.default', "$table SET ACCESS METHOD DEFAULT"],
 	['AMEND-02.inherit', "$table INHERIT parent_order"],
 	['AMEND-02.detach', "$table NO INHERIT parent_order"],
+	['AMEND-02.deferrable', "$table ALTER CONSTRAINT orders_pkey DEFERRABLE"],
 	['AMEND-02.enforced', "$table ALTER CONSTRAINT positive NOT ENFORCED"],
 	['AMEND-02.named', "$table ALTER CONSTRAINT required NO INHERIT"],
 	['AMEND-02.foreign', "$table ADD FOREIGN KEY (id) REFERENCES parent_order(id) NOT VALID"],
