@@ -16,27 +16,29 @@ sub topology
 {
 	my ($name, $route) = @_;
 	my $publication = 'CREATE PUBLICATION p_biz FOR ALL TABLES';
+	my $payments = 'CREATE TABLE payments(id int PRIMARY KEY);';
 	my $pub = node($name . '_a', qq{
 CREATE ROLE owner LOGIN;
 GRANT CREATE ON SCHEMA public TO owner;
+$payments
 $publication});
+
 	# The default TAP cluster has just seven unreserved connections.
 	if (defined $route)
 	{
 		$pub->append_conf('postgresql.conf', 'max_connections = 24');
 		$pub->restart;
 	}
+	my $relay = ($route // '') eq 'cascade';
 	my @dest;
 	for my $suffix (defined $route ? qw(b c) : qw(b))
 	{
-		my $relay = defined $route && $route eq 'cascade';
-		my $sub = node($name . '_' . $suffix, $relay && !@dest ? $publication : undef);
+		my $sub = node($name . '_' . $suffix, $payments . ($relay && !@dest ? $publication : ''));
 		subscribe($relay && @dest ? $dest[0] : $pub, $sub, $sub->name, undef,
 			'WITH (disable_on_error = true)');
 		push @dest, $sub;
 	}
 	$pub->safe_psql('postgres', q{
-CREATE TABLE payments(id int PRIMARY KEY);
 SELECT ddlsync.register_table('payments');
 INSERT INTO payments VALUES(0)});
 	check_payment($_, $_->name, 0) for @dest;
@@ -70,13 +72,13 @@ sub inventory
 	  ? "a.attnotnull AND a.atttypid = 'integer'::regtype AND pg_get_expr(d.adbin,d.adrelid) = ($default)::text"
 	  : 'a.attnum IS NULL';
 	is($node->safe_psql('postgres', qq{
-SELECT count(*) FROM ddlsync.managed_tables;
+SELECT count(*), count(*) FILTER (WHERE relid='payments'::regclass) FROM ddlsync.managed_tables;
 SELECT count(*) FROM generate_series(1,$tables) AS i
 JOIN ddlsync.managed_tables m ON m.relid = to_regclass($name)
 JOIN pg_index k ON k.indrelid=m.relid AND k.indisprimary AND k.indisvalid AND k.indkey='1'::int2vector
 LEFT JOIN pg_attribute a ON a.attrelid=m.relid AND a.attname='fee'
 LEFT JOIN pg_attrdef d ON d.adrelid=m.relid AND d.adnum=a.attnum
-WHERE $column}), ($tables + 1) . "\n$tables", "$case registrations, keys and defaults on " . $node->name);
+WHERE $column}), ($tables + 1) . "|1\n$tables", "$case registrations, keys and defaults on " . $node->name);
 }
 
 # Use one transaction per table in each phase. The variable default and
