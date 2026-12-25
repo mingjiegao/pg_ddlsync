@@ -750,12 +750,18 @@ format_column_type(Form_pg_attribute att)
 	int			nestlevel;
 	char	   *res = NULL;
 
-	/* format_type_with_typemod cannot distinguish int[] from int[][]. */
-	if (att->attndims > 1)
+	/*
+	 * format_type emits exactly one [] for a regular array. LIKE and
+	 * CREATE TABLE AS can record zero dimensions. Plain storage types
+	 * such as oidvector are printed by name and need no such restriction.
+	 */
+	if (att->attndims != 1 && type_is_array(att->atttypid) &&
+		TypeIsToastable(att->atttypid))
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("table \"%s\" has an unsupported multidimensional array declaration for column \"%s\"",
+				 errmsg("table \"%s\" has an unsupported array declaration for column \"%s\"",
 						get_rel_name(att->attrelid), NameStr(att->attname)),
+				 errdetail("The column has %d declared dimensions, but replay would declare one.", att->attndims),
 				 errhint("Declare a single array dimension. PostgreSQL still accepts multidimensional values.")));
 
 	nestlevel = push_ddlsync_search_path();

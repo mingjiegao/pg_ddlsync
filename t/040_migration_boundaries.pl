@@ -70,36 +70,55 @@ FROM $table ORDER BY id};
 }
 
 # PostgreSQL stores the declared dimension count separately from the type.
-publish('CREATE TABLE grid (id int PRIMARY KEY, cells integer[][])');
-my ($rc, undef, $err) = $pub->psql('postgres', "SELECT ddlsync.register_table('grid')");
-isnt($rc, 0, 'ARRAY-01.register refuses an unsupported declaration');
-like($err, qr/multidimensional.*"cells"/, 'identify the array column');
-progress();
-is(publish(q{SELECT count(*) FROM ddlsync.managed_tables WHERE relid='grid'::regclass}),
-	'0', 'no local registration');
-is(target(q{SELECT to_regclass('grid') IS NULL}), 't', 'no target table');
-my $report = "\\set table public.grid\n\\i tools/schema.sql";
-like(publish($report), qr/"column cells", "array dimensions", "2"/,
-	'ARRAY-01.register the schema report identifies the declared dimensions');
+publish('CREATE TABLE template_grid (id int, cells integer[])');
+for my $case (
+	['register', 'grid', '(id int PRIMARY KEY, cells integer[][])', 2],
+	['like', 'copied', '(LIKE template_grid)', 0],
+	['ctas', 'derived', 'AS SELECT 1 AS id, ARRAY[1] AS cells WITH NO DATA', 0])
+{
+	my ($key, $table, $create, $dimensions) = @$case;
+	my $id = "ARRAY-01.$key";
+	publish("CREATE TABLE $table $create");
+	my $register = "SELECT ddlsync.register_table('$table')";
+	my ($rc, undef, $err) = $pub->psql('postgres', $register);
+	isnt($rc, 0, "$id refuses an unsupported declaration");
+	like($err, qr/array declaration.*"cells".*$dimensions declared dimensions/s,
+		"$id identifies the column and dimension count");
+	progress();
+	is(publish("SELECT count(*) FROM ddlsync.managed_tables WHERE relid='$table'::regclass"),
+		'0', "$id no local registration");
+	is(target("SELECT to_regclass('$table') IS NULL"), 't', "$id no target table");
+	my $schema = "\\set table public.$table\n\\i tools/schema.sql";
+	like(publish($schema), qr/"column cells", "array dimensions", "$dimensions"/,
+		"$id the schema report identifies the declared dimensions");
 
-# A one-dimensional declaration still allows multidimensional values.
+	# A single declared dimension still allows multidimensional values.
+	publish(qq{
+ALTER TABLE $table ALTER COLUMN cells TYPE integer[];
+$register;
+INSERT INTO $table VALUES (1,ARRAY[[1,2],[3,4]])});
+	progress();
+	is(target("SELECT id, array_ndims(cells), cells FROM $table"),
+		'1|2|{{1,2},{3,4}}', "ARRAY-01.value all four elements arrive after $key");
+	like(target($schema), qr/"column cells", "array dimensions", "1"/,
+		"$id the array value does not change the declaration");
+}
+
 publish(q{
-ALTER TABLE grid ALTER COLUMN cells TYPE integer[];
-SELECT ddlsync.register_table('grid');
-INSERT INTO grid VALUES (1,ARRAY[[1,2],[3,4]]);
+CREATE TABLE vectors(id int PRIMARY KEY, oids oidvector, keys int2vector);
+SELECT ddlsync.register_table('vectors');
+INSERT INTO vectors VALUES (1, '22 33', '4 5');
 ALTER TABLE grid ADD COLUMN note text DEFAULT 'old'});
 progress();
+is(target('SELECT * FROM vectors'), '1|22 33|4 5', 'plain catalog vectors keep their own types');
 my $grid = q{SELECT id, array_ndims(cells), cells, note FROM grid ORDER BY id};
-is(target($grid), '1|2|{{1,2},{3,4}}|old', 'ARRAY-01.value all four elements arrive');
-like(target($report), qr/"column cells", "array dimensions", "1"/,
-	'ARRAY-01.value a two-dimensional value does not change the declaration');
-
+my $report = "\\set table public.grid\n\\i tools/schema.sql";
 # Every rejected migration must leave the whole table intact, even with
 # another valid subcommand in the statement.
 my $before = publish("$report\n$grid");
 my $events = 'SELECT count(*) FROM ddlsync.ddl_channel';
 my $count = publish($events);
-my $dims = qr/multidimensional.*"cells/;
+my $dims = qr/unsupported array declaration.*"cells/;
 my $deferred = qr/deferrable constraints.*"code"/i;
 my $split = qr/column "note".*separate ALTER TABLE statements/s;
 for my $case (

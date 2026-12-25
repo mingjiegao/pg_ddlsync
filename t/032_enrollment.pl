@@ -110,7 +110,7 @@ $_->safe_psql('postgres', 'CREATE DOMAIN label AS text COLLATE "C"') for ($pub, 
 repair_enrollment('DOMAIN-02.existing', 'qty label COLLATE "default"', 'qty label',
 	'column layout does not match', 'ALTER COLUMN qty TYPE label COLLATE "default"', 0, "'sample'");
 repair_enrollment('ARRAY-02.existing', 'qty integer[]', 'qty integer[][]',
-	'multidimensional array declaration', 'ALTER COLUMN qty TYPE integer[]', 0, 'ARRAY[[1,2],[3,4]]');
+	'unsupported array declaration', 'ALTER COLUMN qty TYPE integer[]', 0, 'ARRAY[[1,2],[3,4]]');
 for my $kind ('stored', 'virtual')
 {
 	my $column = 'qty int GENERATED ALWAYS AS';
