@@ -67,6 +67,17 @@ The [schema report](#compare-definitions) compares the identity mode, start, inc
 
 Replicated rows carry their assigned IDs. They do not advance the local sequence. The extension leaves `RESTART` and live counters local. If a new identity bound excludes the subscriber's current counter, PostgreSQL needs a valid value to apply the change. In that case the subscriber restarts at the new definition's start value. Check sequence positions before allowing local inserts after a failover.
 
+### Switch writers on PostgreSQL 19
+
+Keep the subscriber free of local writes. PostgreSQL copies sequence counters on request. After **each** copy, use the [subscription query](#before-registration) to confirm every expected sequence appears with state `r`.
+
+1. On the publisher, run `CREATE PUBLICATION p_seq FOR ALL SEQUENCES;` once. This includes **all persistent sequences in the database**, even unrelated ones. Before copying, check `pg_publication_sequences` for `p_seq`. Each sequence must have a matching name and definition on the subscriber and be safe to overwrite.
+2. On the subscriber, run `ALTER SUBSCRIPTION sub_demo ADD PUBLICATION p_seq;` for the initial copy. After later registrations replay, run `ALTER SUBSCRIPTION sub_demo REFRESH PUBLICATION;` to discover new sequences. This can also copy new tables. Existing counters stay unchanged.
+3. Stop writes, DDL and sequence use on the publisher. Drain sessions holding cached values. Verify the last published transaction arrived, then run `ALTER SUBSCRIPTION sub_demo REFRESH SEQUENCES;` on the subscriber to copy all known counters again.
+4. Compare `last_value` and `is_called` on both nodes for each sequence, e.g. `SELECT last_value, is_called FROM public.orders_id_seq;`. Check for conflicts with manually assigned IDs. Run `ALTER SUBSCRIPTION sub_demo DISABLE;`, wait for apply to stop and redirect writes. Keep the old writer offline.
+
+If the publisher is unavailable, refresh cannot recover its counters. Keep writes paused until the old writer is isolated, missing rows reconciled and safe next values established from trusted records. Deleted rows and reserved values can make `max(id)` misleading.
+
 ## Compare definitions
 
 Wait for catch-up and avoid concurrent DDL. Each node supplies an independent, read-only snapshot. Compare only tables that belong on both nodes, especially with selective fan-out.

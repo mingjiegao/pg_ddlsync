@@ -224,7 +224,7 @@ On the subscriber, ordinary index builds can proceed alongside readers. Writes t
 
 ## Supported DDL Matrix
 
-You can change or remove a `serial` default before registration and use `SET DEFAULT NULL` on a registered column. [Identity sequence settings](./docs/operations.md#defaults-and-sequences) replicate with the column definition. Each node keeps its own sequence counter.
+You can change or remove a `serial` default before registration and use `SET DEFAULT NULL` on a registered column. [Identity sequence settings](./docs/operations.md#defaults-and-sequences) replicate with the column definition. Each node keeps its own sequence counter. [Synchronize counters before switching writers](./docs/operations.md#switch-writers-on-postgresql-19).
 
 Use `ADD CONSTRAINT ... UNIQUE USING INDEX` or `PRIMARY KEY USING INDEX` to attach an existing unique index on both nodes. A multi-action `ALTER TABLE` can also reuse the name of a constraint removed by `DROP COLUMN`. Related type changes replay together before new generated columns, in either input order.
 
