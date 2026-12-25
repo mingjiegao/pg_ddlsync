@@ -129,6 +129,10 @@ CREATE TABLE sales(
     CONSTRAINT required NOT NULL units NO INHERIT,
     CONSTRAINT local_check CHECK(units<100) NO INHERIT,
     CONSTRAINT optional CHECK(tax>0) NOT ENFORCED) WITHOUT OIDS;
+COMMENT ON CONSTRAINT sales_pkey ON sales IS 'identity';
+COMMENT ON INDEX sales_pkey IS 'lookup';
+COMMENT ON CONSTRAINT sales_tax_key ON sales IS 'unique tax';
+COMMENT ON INDEX sales_tax_key IS 'tax lookup';
 SELECT ddlsync.register_table('sales');
 INSERT INTO sales VALUES(1,1,NULL,10,-1),(2,1,NULL,15,-2),(2,2,'new',13,2);
 UPDATE sales SET units=21 WHERE tenant=2 AND id=1;
@@ -165,6 +169,21 @@ for my $node ($pub, $sub)
 			qr/conflicting key/, 'FORM-04.period');
 	}
 }
+
+my $comments = q{
+SELECT conname, obj_description(oid,'pg_constraint'), obj_description(conindid,'pg_class')
+FROM pg_constraint WHERE conrelid='sales'::regclass AND conname IN
+    ('sales_pkey','sales_tax_key','order_key') ORDER BY conname};
+both($comments, "sales_pkey|identity|lookup\nsales_tax_key|unique tax|tax lookup",
+	'NOTE-01.keys separate comments for each constraint and its backing index');
+publish(q{
+ALTER TABLE sales RENAME CONSTRAINT sales_pkey TO order_key;
+COMMENT ON INDEX order_key IS 'updated';
+COMMENT ON CONSTRAINT sales_tax_key ON sales IS NULL;
+COMMENT ON INDEX sales_tax_key IS NULL});
+progress();
+both($comments, "order_key|identity|updated\nsales_tax_key||",
+	'NOTE-01.rename rename, replace and clear independent comments');
 
 # Leaves are ordinary relations too. They must not bypass the partition guard.
 publish(q{

@@ -1129,7 +1129,6 @@ build_bootstrap_sql(Relation rel, const char *schema, const char *table)
 	SysScanDesc scan;
 	HeapTuple	tup;
 	List	   *con_indexes = NIL;
-	List	   *sec_indexes = NIL;
 	ListCell   *lc;
 	char	   *cmt;
 	StringInfoData ddl;
@@ -1188,12 +1187,13 @@ build_bootstrap_sql(Relation rel, const char *schema, const char *table)
 
 	appendStringInfoChar(&ddl, ')');
 	appendStringInfoString(&ddl, post.data);
-	sec_indexes = list_difference_oid(RelationGetIndexList(rel), con_indexes);
-	foreach(lc, sec_indexes)
+	/* Constraints create their own indexes, but comments are independent. */
+	foreach(lc, RelationGetIndexList(rel))
 	{
 		Oid			idxoid = lfirst_oid(lc);
 
-		appendStringInfo(&ddl, "; %s", deparse_indexdef_safe(idxoid));
+		if (!list_member_oid(con_indexes, idxoid))
+			appendStringInfo(&ddl, "; %s", deparse_indexdef_safe(idxoid));
 		cmt = GetComment(idxoid, RelationRelationId, 0);
 		if (cmt != NULL)
 			appendStringInfo(&ddl, "; COMMENT ON INDEX %s.%s IS %s",
