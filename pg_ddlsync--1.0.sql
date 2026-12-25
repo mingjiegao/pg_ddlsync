@@ -25,9 +25,13 @@ CREATE TABLE ddlsync.ddl_channel (
 
 -- Metadata registry of explicitly managed tables on this node
 CREATE TABLE ddlsync.managed_tables (
-    relid         oid         PRIMARY KEY,
+    relid         regclass    PRIMARY KEY,
     registered_at timestamptz NOT NULL DEFAULT now()
 );
+
+-- regclass stores OIDs locally but COPY writes qualified names in pg_dump.
+-- Only registrations are configuration. Never restore historical channel rows.
+SELECT pg_catalog.pg_extension_config_dump('ddlsync.managed_tables', '');
 
 -- Cover FOR ALL TABLES publications created before the extension.
 CREATE FUNCTION ddlsync._exclude_internal_tables() RETURNS void

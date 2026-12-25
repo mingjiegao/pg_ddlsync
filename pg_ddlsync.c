@@ -412,7 +412,7 @@ check_core_objects(Oid channel, Oid registry)
 		RelationGetForm(regrel)->relam != HEAP_TABLE_AM_OID ||
 		regrel->trigdesc != NULL ||
 		RelationGetDescr(regrel)->natts != 2 ||
-		TupleDescAttr(RelationGetDescr(regrel), 0)->atttypid != OIDOID)
+		TupleDescAttr(RelationGetDescr(regrel), 0)->atttypid != REGCLASSOID)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("invalid ddlsync.managed_tables definition")));
@@ -561,7 +561,7 @@ relation_is_empty(Relation rel)
 static void
 registry_add_relid(Oid relid)
 {
-	Oid			argtypes[1] = {OIDOID};
+	Oid			argtypes[1] = {REGCLASSOID};
 	Datum		values[1] = {ObjectIdGetDatum(relid)};
 	bool		prev = ddlsync_internal;
 
@@ -3922,6 +3922,61 @@ prepare_publication(DDLCommand *cmd, const char *name, bool all_tables,
 	cmd->after = finish_publication;
 }
 
+/*
+ * Publications cannot belong to extensions. A full pg_dump therefore
+ * declares p_ddl and its member separately after CREATE EXTENSION has
+ * already installed both. Accept only those two redundant declarations.
+ */
+static bool
+is_redundant_channel_declaration(Node *stmt, DDLCommand *cmd)
+{
+	Oid			pubid;
+
+	if (IsA(stmt, CreatePublicationStmt))
+	{
+		CreatePublicationStmt *cp = castNode(CreatePublicationStmt, stmt);
+		DefElem    *opt;
+
+		if (strcmp(cp->pubname, DDLSYNC_PUBLICATION) != 0 ||
+			cp->for_all_tables || cp->for_all_sequences ||
+			cp->pubobjects || list_length(cp->options) != 1)
+			return false;
+		opt = linitial_node(DefElem, cp->options);
+		if (strcmp(opt->defname, "publish") != 0 ||
+			opt->arg == NULL || !IsA(opt->arg, String) ||
+			strcmp(strVal(opt->arg), "insert") != 0)
+			return false;
+	}
+	else if (IsA(stmt, AlterPublicationStmt))
+	{
+		AlterPublicationStmt *ap = castNode(AlterPublicationStmt, stmt);
+		PublicationObjSpec *spec;
+		PublicationTable *pt;
+
+		if (strcmp(ap->pubname, DDLSYNC_PUBLICATION) != 0 ||
+			ap->action != AP_AddObjects || ap->options ||
+			ap->for_all_tables || ap->for_all_sequences ||
+			list_length(ap->pubobjects) != 1)
+			return false;
+		spec = linitial_node(PublicationObjSpec, ap->pubobjects);
+		pt = spec->pubtable;
+		if (spec->pubobjtype != PUBLICATIONOBJ_TABLE || !pt ||
+			pt->except || pt->whereClause || pt->columns || pt->relation->inh ||
+			!pt->relation->schemaname ||
+			RangeVarGetRelid(pt->relation, AccessShareLock, true) != cmd->channel)
+			return false;
+	}
+	else
+		return false;
+
+	pubid = get_publication_oid(DDLSYNC_PUBLICATION, false);
+	LockDatabaseObject(PublicationRelationId, pubid, 0, AccessShareLock);
+	if (!object_ownercheck(PublicationRelationId, pubid, GetUserId()))
+		aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_PUBLICATION, DDLSYNC_PUBLICATION);
+	check_core_objects(cmd->channel, cmd->registry);
+	return true;
+}
+
 /* Commands that may modify a read-only parse tree. */
 static bool
 needs_private_tree(Node *stmt)
@@ -4033,6 +4088,12 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 		cmd.registry = ddlsync_registry_oid();
 		if (OidIsValid(cmd.channel) && OidIsValid(cmd.registry))
 		{
+			if (is_redundant_channel_declaration(pstmt->utilityStmt, &cmd))
+			{
+				if (qc)
+					SetQueryCompletion(qc, CreateCommandTag(pstmt->utilityStmt), 0);
+				return;
+			}
 			if (readOnlyTree && needs_private_tree(pstmt->utilityStmt))
 			{
 				pstmt = copyObject(pstmt);

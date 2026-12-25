@@ -100,6 +100,27 @@ FROM public.invoice WHERE id IN (1, 2) ORDER BY id;
 
 A corrected default changes future inserts. Check for earlier backfill differences even if the reports now match.
 
+## Restore a publisher
+
+A full `pg_dump` includes registered tables by qualified name and preserves registration timestamps. PostgreSQL resolves the names to the new local OIDs. The dump omits historical channel rows. Restoring creates a new origin ID. The extension accepts the two redundant declarations of the insert-only `p_ddl` channel emitted by `pg_dump`.
+
+For a planned cutover, pause DDL and writes on the old publisher and let the subscriber catch up. Keep the old writer fenced. Install the matching build and preload it on the destination server. Restore into an empty database with the required roles in place.
+
+```sh
+pg_dump -Fc -d "$PUBLISHER" -f publisher.dump
+pg_restore --exit-on-error -d "$RESTORED" publisher.dump
+```
+
+Compare the following list on both publishers, then [check publication membership](#existing-databases) and [compare definitions](#compare-definitions) with the subscriber.
+
+```sql
+SELECT relid::text, registered_at FROM ddlsync.managed_tables ORDER BY 1;
+```
+
+Logical slots do not move with a dump. Establish a new subscription to the restored publisher with the same business publications and `p_ddl`. Use `copy_data = false` only if all target rows and schemas already match the backup. If writes continued past the backup or the target differs, reconcile the data first. Verify the [recovered link](#verify-the-recovered-link) before allowing application traffic.
+
+Older dumps that omitted registrations cannot recover them automatically. Compare against an independent inventory and register missing tables after verifying the data and subscription mappings.
+
 ## Recover replication
 
 Pause migrations and coordinate writes across affected tables. Compare the [status reports](#check-one-node) on both ends. Check the subscriber's PostgreSQL log for the subscription name, first error and transaction finish LSN. Compare [schemas and sample rows](#compare-definitions) before choosing a recovery path. If the cause is unclear, keep writes paused.

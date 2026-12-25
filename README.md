@@ -154,7 +154,7 @@ For day-to-day checks, [inspect replication](./tools/status.sql), [compare schem
 | `ddlsync.check_downstream(target_table regclass)` | Check outgoing replication coverage for a table on this node. |
 | `ddlsync.unregister_table(target_table regclass)` | Stop DDL tracking for `target_table` across publisher and subscribers without altering publications or interrupting native DML replication. |
 | `ddlsync.local_node_id()` | Return the replication origin ID. A database cloned from a template gets its own ID. A physical standby retains the original ID. |
-| `ddlsync.managed_tables` | Local metadata registry `(relid oid PRIMARY KEY, registered_at timestamptz)` of tracked tables. |
+| `ddlsync.managed_tables` | Local metadata registry `(relid regclass PRIMARY KEY, registered_at timestamptz)` of tracked tables. A [full database backup](./docs/operations.md#restore-a-publisher) preserves registrations by name. |
 | `ddlsync.ddl_channel` | Channel table (`USING ddlsync_am`) published through the insert-only publication `p_ddl`. Terminal subscribers consume events without storing local channel rows. |
 
 ### GUC Parameters (`PGC_SUSET`)
