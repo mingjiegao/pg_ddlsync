@@ -17,6 +17,7 @@
 #include "access/transam.h"
 #include "access/tupdesc.h"
 #include "access/xact.h"
+#include "access/xlog.h"
 #include "catalog/dependency.h"
 #include "catalog/index.h"
 #include "catalog/namespace.h"
@@ -29,7 +30,6 @@
 #include "catalog/pg_extension.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_namespace_d.h"
-#include "catalog/pg_proc.h"
 #include "catalog/pg_publication.h"
 #include "catalog/pg_publication_rel.h"
 #include "catalog/pg_sequence.h"
@@ -53,6 +53,7 @@
 #include "optimizer/optimizer.h"
 #include "parser/parse_coerce.h"
 #include "parser/parse_collate.h"
+#include "parser/parse_func.h"
 #include "parser/parser.h"
 #include "replication/slot.h"
 #include "replication/walsender.h"
@@ -91,6 +92,7 @@ PG_MODULE_MAGIC_EXT(
 );
 
 PG_FUNCTION_INFO_V1(ddlsync_tableam_handler);
+PG_FUNCTION_INFO_V1(ddlsync_local_node_id);
 PG_FUNCTION_INFO_V1(ddlsync_exclude_internal_tables);
 PG_FUNCTION_INFO_V1(ddlsync_register_table);
 PG_FUNCTION_INFO_V1(ddlsync_unregister_table);
@@ -215,25 +217,25 @@ ddlsync_ext_nspoid(void)
 	return get_namespace_oid(DDLSYNC_SCHEMA, true);
 }
 
+/*
+ * A database template copies the installation salt, but the clone gets
+ * a new database OID. Physical standbys retain all three components.
+ */
 static char *
 local_origin_node(void)
 {
-	Oid			nsp = ddlsync_ext_nspoid();
+	Oid			salt = LookupFuncName(list_make2(makeString(DDLSYNC_SCHEMA),
+												 makeString("_node_salt")),
+								  0, NULL, false);
 
-	if (OidIsValid(nsp))
-	{
-		oidvector  *noargs = buildoidvector(NULL, 0);
-		Oid			fnoid = GetSysCacheOid3(PROCNAMEARGSNSP,
-											Anum_pg_proc_oid,
-											CStringGetDatum("local_node_id"),
-											PointerGetDatum(noargs),
-											ObjectIdGetDatum(nsp));
+	return psprintf(UINT64_FORMAT ":%u:%s", GetSystemIdentifier(), MyDatabaseId,
+					TextDatumGetCString(OidFunctionCall0(salt)));
+}
 
-		pfree(noargs);
-		if (OidIsValid(fnoid))
-			return TextDatumGetCString(OidFunctionCall0(fnoid));
-	}
-	return psprintf(UINT64_FORMAT ":%u", GetSystemIdentifier(), MyDatabaseId);
+Datum
+ddlsync_local_node_id(PG_FUNCTION_ARGS)
+{
+	PG_RETURN_TEXT_P(cstring_to_text(local_origin_node()));
 }
 
 static Oid
