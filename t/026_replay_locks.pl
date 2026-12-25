@@ -31,21 +31,22 @@ COMMENT ON TABLE orders IS 'sales';
 COMMENT ON COLUMN orders.qty IS 'units';
 COMMENT ON CONSTRAINT positive ON orders IS 'minimum';
 ALTER TABLE orders VALIDATE CONSTRAINT positive;
-INSERT INTO payments VALUES (1);
+INSERT INTO payments SELECT generate_series(1, 10000);
+ALTER TABLE orders ALTER COLUMN qty TYPE bigint;
 ALTER TABLE orders ADD COLUMN note text;
 INSERT INTO orders VALUES (2, 3, 'after');
 });
 
 # Wait for a real conflict, then inspect catalogs without joining the lock
-# queue. Only ADD COLUMN should wait, after the payment has committed.
+# queue. Only the type change should wait, after the payment has committed.
 $sub->poll_query_until('postgres', qq{
 SELECT EXISTS (
     SELECT FROM pg_locks l JOIN pg_stat_subscription s USING (pid)
     WHERE s.subname = 's' AND l.relation = 'orders'::regclass
       AND NOT l.granted AND l.mode = 'AccessExclusiveLock'
       AND $pid = ANY(pg_blocking_pids(l.pid)))})
-  or die 'ADD COLUMN did not wait for the subscriber reader';
-is($sub->safe_psql('postgres', 'SELECT id FROM payments'), '1',
+  or die 'ALTER TYPE did not wait for the subscriber reader';
+is($sub->safe_psql('postgres', 'SELECT count(*) FROM payments'), '10000',
 	'unrelated writes reach the subscriber while the reader is active');
 is($sub->safe_psql('postgres', q{
 SELECT obj_description(to_regclass('orders_qty'), 'pg_class'),
@@ -58,8 +59,8 @@ FROM pg_constraint WHERE conrelid = 'orders'::regclass AND conname = 'positive'}
 $reader->query_safe('COMMIT');
 $reader->quit;
 $pub->wait_for_catchup('s');
-is($sub->safe_psql('postgres', 'SELECT note FROM orders WHERE id = 2'),
-	'after', 'ADD COLUMN and its dependent write finish after the reader commits');
+is($sub->safe_psql('postgres', 'SELECT pg_typeof(qty), note FROM orders WHERE id = 2'),
+	'bigint|after', 'rewrite, ADD COLUMN and its dependent write finish after the reader commits');
 
 $sub->stop;
 $pub->stop;

@@ -155,6 +155,14 @@ CREATE SUBSCRIPTION sub_bc
     PUBLICATION p_ddl, p_down;
 });
 
+# Logical apply may commit asynchronously on the relay. Its last written
+# WAL position can still precede a commit already acknowledged to node_a.
+sub wait_for_cascade
+{
+	$node_a->wait_for_catchup('sub_ab');
+	$node_b->wait_for_catchup('sub_bc', 'replay', $node_b->lsn('insert'));
+}
+
 # node_d starts as a pre-existing native subscription WITHOUT p_ddl (brownfield pipeline!),
 # then upgrades online via ALTER SUBSCRIPTION ... SET (streaming = off) + ADD PUBLICATION p_ddl!
 $node_d->safe_psql(
@@ -236,8 +244,7 @@ DELETE FROM usr.accounts WHERE username = 'bob';
 INSERT INTO app.shared_dict VALUES ('currency', 'USD');
 });
 
-$node_a->wait_for_catchup('sub_ab');
-$node_b->wait_for_catchup('sub_bc');
+wait_for_cascade();
 $node_a->wait_for_catchup('sub_ad_users');
 
 is($node_c->safe_psql('postgres', "SELECT count(*) FROM ddlsync.managed_tables"),
@@ -262,8 +269,7 @@ $node_a->safe_psql(
 ALTER TABLE usr.accounts ADD COLUMN region text DEFAULT 'global';
 INSERT INTO usr.accounts (username, tier, region) VALUES ('carol', 'vip', 'apac');
 });
-$node_a->wait_for_catchup('sub_ab');
-$node_b->wait_for_catchup('sub_bc');
+wait_for_cascade();
 $node_a->wait_for_catchup('sub_ad_users');
 
 is( $node_d->safe_psql(
@@ -300,8 +306,7 @@ END;
 $$;
 });
 
-$node_a->wait_for_catchup('sub_ab');
-$node_b->wait_for_catchup('sub_bc');
+wait_for_cascade();
 
 is( $node_c->safe_psql(
 		'postgres',
@@ -388,8 +393,7 @@ INSERT INTO app.sales_orders (code, price, qty, sub_total, rebate, note)
 VALUES ('ORD-05', 100, 4, 400, 25, 'renamed_table_row');
 });
 
-$node_a->wait_for_catchup('sub_ab');
-$node_b->wait_for_catchup('sub_bc');
+wait_for_cascade();
 
 is( $node_c->safe_psql(
 		'postgres',
@@ -415,8 +419,7 @@ is( $node_c->safe_psql(
 
 # Verify native TRUNCATE works seamlessly on registered tables
 $node_a->safe_psql('postgres', "TRUNCATE app.audit_events");
-$node_a->wait_for_catchup('sub_ab');
-$node_b->wait_for_catchup('sub_bc');
+wait_for_cascade();
 is($node_c->safe_psql('postgres', "SELECT count(*) FROM app.audit_events"),
 	'0', 'TRUNCATE on registered table replicated cleanly');
 
@@ -507,8 +510,7 @@ $node_a->safe_psql(
 INSERT INTO "App Mixed"."Order Line V2" ("select", sku) VALUES ('paid', 'SKU-100');
 });
 
-$node_a->wait_for_catchup('sub_ab');
-$node_b->wait_for_catchup('sub_bc');
+wait_for_cascade();
 
 is( $node_c->safe_psql(
 		'postgres', q{
@@ -551,8 +553,7 @@ $node_a->safe_psql(
 SET pg_ddlsync.enabled = off;
 COMMENT ON TABLE "App Mixed"."Order Line V2" IS 'local_bypass_only';
 });
-$node_a->wait_for_catchup('sub_ab');
-$node_b->wait_for_catchup('sub_bc');
+wait_for_cascade();
 
 is($node_c->safe_psql('postgres', "SELECT to_regclass('app.ri_switch')"),
 	'', 'DROP TABLE IF EXISTS cascaded cleanly across A -> B -> C');
@@ -569,8 +570,7 @@ is( $node_c->safe_psql(
 my $long_comment = join('', map { sprintf("chunk_%04d_", $_) } (1 .. 1100));
 $node_a->safe_psql('postgres',
 	"COMMENT ON TABLE app.sales_orders IS '$long_comment'");
-$node_a->wait_for_catchup('sub_ab');
-$node_b->wait_for_catchup('sub_bc');
+wait_for_cascade();
 
 is( $node_c->safe_psql(
 		'postgres',
@@ -616,8 +616,7 @@ BEGIN;
   INSERT INTO greenfield.invoices (code, qty, memo) VALUES ('INV-3', 3, 'same_tx');
 COMMIT;
 });
-$node_a->wait_for_catchup('sub_ab');
-$node_b->wait_for_catchup('sub_bc');
+wait_for_cascade();
 
 is( $node_c->safe_psql(
 		'postgres',
@@ -663,16 +662,14 @@ SELECT ddlsync.register_table('app.dyn_tbl');
 ALTER TABLE app.dyn_tbl ADD COLUMN extra int DEFAULT 7;
 SELECT ddlsync.unregister_table('app.dyn_tbl');
 });
-$node_a->wait_for_catchup('sub_ab');
-$node_b->wait_for_catchup('sub_bc');
+wait_for_cascade();
 
 $node_a->safe_psql('postgres', q{
 ALTER PUBLICATION p_orders DROP TABLE app.dyn_tbl;
 COMMENT ON TABLE app.dyn_tbl IS 'local_only_while_unpublished';
 ALTER PUBLICATION p_orders ADD TABLE app.dyn_tbl;
 });
-$node_a->wait_for_catchup('sub_ab');
-$node_b->wait_for_catchup('sub_bc');
+wait_for_cascade();
 
 is( $node_c->safe_psql(
 		'postgres',
@@ -686,8 +683,7 @@ $node_a->safe_psql('postgres',
 	"INSERT INTO app.dyn_tbl (id, v, extra) VALUES (1, 'still_dml', 9)");
 $node_a->safe_psql('postgres',
 	"CREATE INDEX CONCURRENTLY idx_dyn_unlocked ON app.dyn_tbl (v)");
-$node_a->wait_for_catchup('sub_ab');
-$node_b->wait_for_catchup('sub_bc');
+wait_for_cascade();
 
 is($node_c->safe_psql('postgres', "SELECT id, v, extra FROM app.dyn_tbl"),
 	'1|still_dml|9',
@@ -709,8 +705,7 @@ pass('publication option and owner updates coexist cleanly with registered table
 # DROP TABLE on registered tables cleans up across A -> B -> C
 $node_a->safe_psql('postgres', "DROP TABLE app.sales_orders");
 $node_a->safe_psql('postgres', "DROP TABLE app.audit_events");
-$node_a->wait_for_catchup('sub_ab');
-$node_b->wait_for_catchup('sub_bc');
+wait_for_cascade();
 
 is($node_c->safe_psql('postgres', "SELECT to_regclass('app.sales_orders')"),
 	'', 'DROP TABLE cascaded cleanly across A -> B -> C');
