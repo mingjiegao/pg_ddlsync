@@ -15,6 +15,10 @@ NO_INSTALLCHECK = 1
 
 TAP_TESTS = 1
 
+ifeq ($(wildcard ../../src/Makefile.global),)
+USE_PGXS = 1
+endif
+
 ifdef USE_PGXS
 PG_CONFIG = pg_config
 PGXS := $(shell $(PG_CONFIG) --pgxs)

@@ -1,0 +1,40 @@
+{
+  "name": "pg_ddlsync",
+  "abstract": "Trigger-free DDL replication for PostgreSQL 19",
+  "description": "Replicate supported table and index changes in transaction order with row changes over native logical replication. A custom table access method replays DDL from the channel table.",
+  "version": "1.0.0",
+  "release_status": "stable",
+  "maintainer": "pg_ddlsync contributors",
+  "license": "postgresql",
+  "prereqs": {
+    "runtime": {
+      "requires": {
+        "PostgreSQL": "19.0.0"
+      }
+    }
+  },
+  "provides": {
+    "pg_ddlsync": {
+      "file": "pg_ddlsync--1.0.sql",
+      "docfile": "README.md",
+      "version": "1.0.0",
+      "abstract": "Trigger-free DDL replication for PostgreSQL 19"
+    }
+  },
+  "resources": {
+    "homepage": "https://github.com/wals5/pg_ddlsync",
+    "bugtracker": {
+      "web": "https://github.com/wals5/pg_ddlsync/issues"
+    },
+    "repository": {
+      "type": "git",
+      "url": "https://github.com/wals5/pg_ddlsync.git",
+      "web": "https://github.com/wals5/pg_ddlsync"
+    }
+  },
+  "tags": ["replication", "logical replication", "ddl", "schema migration"],
+  "meta-spec": {
+    "version": "1.0.0",
+    "url": "https://pgxn.org/meta/spec.txt"
+  }
+}
