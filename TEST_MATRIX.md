@@ -1,0 +1,269 @@
+# pg_ddlsync user test matrix
+
+**Can I change a table, keep writing to it, and trust what each subscriber sees?** Use this document to design and name cases for PostgreSQL 19 and pg_ddlsync 1.0. It describes expected behavior. A listed case makes no claim about current test coverage. Start with [six representative cases](#case-examples) for a first pass.
+
+| What I want to do | Start here |
+| --- | --- |
+| Install, connect, or adopt existing tables | [First use](#first-use) |
+| Plan a migration or find out which changes stay local | [Schema changes](#schema-changes) |
+| Deploy while applications are reading and writing | [Transactions and concurrency](#transactions-and-concurrency) |
+| Change who receives a table or stop tracking it | [Subscriptions and routing](#subscriptions-and-routing) |
+| Diagnose a problem, restore a backup, or switch writers | [Operations and recovery](#operations-and-recovery) |
+| Generate a test or extend the matrix | [Case examples](#case-examples) · [Adding cases](#adding-cases) |
+
+## How to read the matrix
+
+1. **Pick a user action.** Start with [the quick start](README.md#quick-start), [supported SQL](README.md#supported-ddl-matrix) and [operating procedures](docs/operations.md) for the user-facing contract.
+2. **Expand one row.** In a workflow table, every comma-separated key in **Run** is a separate case. `base` names the baseline case. In the schema grid, each applicable **column** is a separate case. The case ID is `row.key`, for example `COL-02.live` or `JOIN-03.preseeded`. An arrow within an action means ordered steps in the same case.
+3. **Use the row's starting state.** Apply the defaults below only where the row is silent. Each case starts independently. Check intermediate results after each committed step. Within one transaction, check intermediate changes on the issuing node only.
+4. **Check the outcome and the next operation.** Check the change on the subscriber even when the publisher reports success.
+
+Priorities guide case generation. **P0** protects first use, committed data and recovery from silent divergence. **P1** covers routine variations, errors and operating procedures. **P2** exercises scale and sustained workload. Priorities do not prescribe a test runner or CI schedule.
+
+### Default user setup
+
+- One writer **A** and one subscriber **B**. The same subscription carries the business publication and `p_ddl`. Use default settings, matching builds and a ready subscription. An administrator sets up replication and registers tables. An ordinary table owner runs migrations. Use the administrative role for subscription and publication changes.
+- Use `app.orders(id integer PRIMARY KEY, qty integer, note text)` and an independent `app.payments(id integer PRIMARY KEY)` on the same subscription. Both are registered unless the case concerns setup. Begin live cases with order `(1, 4, 'old')` on both nodes. Reserve ID 2 for a new order and a distinct payment ID for each progress check.
+- Adapt only the prerequisites needed for the action. For example, create an index before testing its removal and start without a primary key when adding one. Provide matching dependent types on both nodes unless deliberately testing a missing type.
+- Before each case, record the intended recipients, expected table names, definitions and rows independently of what the extension reports. For a multi-node change, check every intended destination and every excluded destination.
+
+### What proves the result
+
+| Outcome | Required observations |
+| --- | --- |
+| **Sync** | After commit, compare the relevant definitions by qualified name and the exact old and new rows by key. Exercise the changed behavior. The next payment arrives exactly once. Excluded destinations retain their prior state. |
+| **Reject** | The issuing session gets an actionable error identifying the problem. Roll back the failed transaction if necessary. Check the original state on all nodes, correct the request and prove a valid operation succeeds. |
+| **Blocked** | The transaction committed on A. The affected subscriber identifies the failing object or dependency. No part of that transaction or later payment becomes visible there. Repair the cause, resume and verify the entire backlog once. |
+| **Local** | Only the issuing node changes the specified property. Replicated data and a subsequent supported change still reach their intended destinations. |
+| **Undo** | No rolled-back definition, registration or row survives. Earlier committed work remains. A subsequent valid transaction succeeds. |
+| **Wait** | Prove the operation is waiting for the specified user action. Check which work still completes, release the blocker and verify the final state. |
+| **Check** | Verify the stated diagnostic or operational decision against a known condition. For read-only actions, verify the underlying state is unchanged. |
+
+Use a bounded wait for a specific result. For absence checks, first observe a later committed marker on the same healthy subscription. For an expected stall, observe the actual blocker or replay error before checking absence. A timeout, a running worker and a zero error count are each insufficient evidence. Compare definitions **and** historical values even when new writes match.
+
+## First use
+
+### Connect two databases
+
+| ID | Priority | Starting point and user action | Run | Expected result |
+| --- | --- | --- | --- | --- |
+| START-01 | P0 | Follow the README on two fresh databases, from installation through both renames. | base | **Sync**. Query `app.vip_orders` by ID. Prices are 100 and 300, discounts are 10 and 50, and the item index exists. No user-created triggers are needed. |
+| START-02 | P1 | Check readiness before the first registration with one missing prerequisite. | preload, logical-wal, sender, activity-tracking | **Check**. Identify the missing prerequisite, correct it, restart where required and complete START-01. |
+| START-03 | P0 | Add the extension to a database that already publishes business tables. | explicit, schema, all-with-exclusions | **Check**. Business membership, exclusions and options survive. Business publications do not expose extension tables. Existing writes still arrive. |
+| START-04 | P1 | Install where an unrelated publication already uses `p_ddl`. | base | **Reject**. Preserve the original publication and its members. Resolve the name conflict and retry. |
+| START-05 | P0 | Attach DDL replication to a running data subscription with streaming off and default refresh. | add-publication, set-publication | **Sync**. Previously copied rows stay unique. After registration a new column and its first value arrive together. |
+| START-06 | P0 | Attempt an incompatible subscription setup. | attach-without-refresh, streaming-on, two-phase-on, second-incoming-ddl | **Reject**. Preserve any working subscription. Retry with one compatible subscription and verify an actual migration. |
+
+### Decide how to enroll a table
+
+Assume a healthy subscription. For a missing or unmapped target, start the subscription **before** adding the new table to an explicit publication. For a populated source, seed the rows on A before adding the table, so that registration is the first operation that can block on B. For a ready target, finish the initial copy or verify matching preseeded data first.
+
+| ID | Priority | Source and destination before registration | Run | User action and expected result |
+| --- | --- | --- | --- | --- |
+| JOIN-01 | P0 | A empty, table absent on B | schema-missing, schema-exists | Register before the first insert. **Sync** creates the table and its supported objects. Insert and read the first order. |
+| JOIN-02 | P0 | A and B empty, existing compatible target | ready, new-unmapped | Register. **Sync** reuses B's table. Verify a later migration and write without rebuilding B. |
+| JOIN-03 | P0 | A populated, matching definition on B | initial-copy, preseeded | Wait for native copy to finish, or verify all subscribed data independently before using `copy_data = false`. Register once ready. **Sync** keeps each old row once. |
+| JOIN-04 | P0 | A populated, B lacks the table or a ready mapping. A's sender is streaming. | missing-table, unmapped-table | Register prematurely. **Blocked**. Prepare matching data and a ready mapping at a consistent point, then retry replay. No empty replacement or duplicate copy. |
+| JOIN-05 | P0 | B has a conflicting existing definition | column-name, type, nullability, stored-formula, virtual-formula | Register. **Blocked**. Identify the mismatch and correct it on B. Verify the registration and a later write after replay resumes. |
+| JOIN-06 | P0 | A cannot establish a usable route | unpublished, no-ready-slot, inactive-slot, business-only, split-subscriptions | Register. **Reject** on A before enrollment. Restore coverage on one subscription and retry. |
+| JOIN-07 | P1 | A's table or publication cannot carry the required changes | partitioned, inherited, temporary, unlogged, foreign, zero-column, row-filter, column-list | Attempt enrollment. **Reject** the incompatible setup. A compatible ordinary table can still be registered. |
+| JOIN-08 | P1 | A's table includes an unsupported constraint | foreign-key, exclusion, deferrable | Register. **Reject** with the existing definition and rows intact. |
+| JOIN-09 | P0 | Same table name in two schemas, only one selected for tracking | qualified-name, quoted-mixed-case, changed-search-path | Register and rename the chosen table. **Sync** changes exactly that object. Verify the other table by name and data. |
+| JOIN-10 | P0 | Both encodings represent `café`. Use that column in a generated expression. | utf8-latin1-new, latin1-utf8-new, utf8-latin1-existing, latin1-utf8-existing, utf8-utf8-existing | Register a missing empty target or a ready populated one. **Sync** preserves the identifier, formula, computed values and next write. |
+| JOIN-11 | P1 | A user tries to register from a subscriber or enroll an already registered table | subscriber, duplicate | **Reject**. Preserve the existing registration set and timestamps. Use `refresh_table` for a new destination. |
+
+## Schema changes
+
+Read **across** a row to see how existing data changes the contract. Read **down** a column to generate a suite for one stage of a table's life.
+
+| Key | Starting point | Action |
+| --- | --- | --- |
+| `new` | Empty table on A, no table on B | Define the feature on A **before** registration. Register and exercise it with the first row. |
+| `empty` | Registered, both tables empty | Apply the change on A and commit. Insert the first row afterwards. |
+| `live` | Registered, existing rows on both nodes | Apply the change on A and commit. Check old values before inserting new rows. |
+| `undo` | Same setup as `live` | Run the change in a transaction, confirm it took effect on A, then roll back. Compare the original state and test the old behavior. |
+
+**S** = Sync, **R** = Reject, **L** = Local, **U** = Undo. **—** generates no case. For example, renaming requires an existing object, and a rejected live change has no successful change to undo. Each non-dash cell is mandatory at its row's priority. The last column adds checks for successful changes. For other outcomes, apply the [outcome rules](#what-proves-the-result) to the same objects.
+
+Apply backfill checks to `live`. For `undo` verify the original rows. For `new` and `empty`, seed a row after creation or migration before probing updates or deletes. After a table drop, check absence and use a different table for the progress marker. Isolate deliberately invalid writes in separate transactions or savepoints so they cannot undo a valid migration.
+
+| ID | Priority | User action | new | empty | live | undo | What the user must be able to verify |
+| --- | --- | --- | :---: | :---: | :---: | :---: | --- |
+| COL-01 | P0 | Add a nullable text column | S | S | S | U | Old rows read NULL. New rows distinguish NULL, empty text and explicit text. |
+| COL-02 | P0 | Add `discount integer NOT NULL DEFAULT 10` | S | S | S | U | Old and omitted values are 10. An explicit 50 stays 50. NULL is rejected. |
+| COL-03 | P0 | Add `created_at timestamptz DEFAULT now()` | S | S | R | — | With no backfill, each new order has the timestamp assigned on A. |
+| COL-04 | P0 | Add nullable `created_at` → set `DEFAULT now()` for future writes | — | S | S | U | An old row stays NULL. A later omitted value gets A's timestamp. |
+| COL-05 | P0 | Change `qty` from integer to bigint | — | S | S | U | Old quantity stays 4. A new quantity of 3000000000 round-trips. |
+| COL-06 | P1 | Change the collation of a text column to a shared nondefault collation | — | S | S | U | Compare the named collation and ordering of the same sample strings. |
+| COL-07 | P0 | Drop `note` | — | S | S | U | The field disappears. Remaining values stay with the correct keys. Update a remaining field. |
+| COL-08 | P0 | Rename `qty` to `units` | — | S | S | U | New name works, old name is gone and subsequent writes use `units`. |
+| COL-09 | P1 | Set a column default to 9 → change it to 42 → drop it | — | S | S | U | Check the default after each step. Earlier values stay fixed. Later omitted values give 9, 42, then NULL. |
+| COL-10 | P1 | Replace a non-NULL default with `SET DEFAULT NULL` | — | S | S | U | Existing values remain. An omitted value produces NULL. |
+| GEN-01 | P0 | Add a stored generated total `qty * 2` | S | S | S | U | An old quantity of 4 gives 8. Updating it to 5 gives 10. |
+| GEN-02 | P1 | Add a virtual generated total `qty * 2` | S | S | S | U | Check virtual mode and read the recalculated value after updating `qty`. |
+| GEN-03 | P0 | Replace a stored expression `qty * 2` with `qty * 3` | — | S | S | U | The existing total changes from 8 to 12. Future writes use the new formula. |
+| GEN-04 | P1 | Drop a stored generation expression | — | S | S | U | Existing results remain. The application can now supply the value. |
+| ID-01 | P0 | Define a `serial` key | S | — | — | — | The owned sequence and default exist. Two generated keys arrive unchanged. |
+| ID-02 | P0 | Define an identity key starting at 10 with increment 5 | S | — | — | — | Compare identity mode, options and assigned keys 10 and 15. |
+| ID-03 | P1 | Add identity to an existing non-null integer column → change its increment → drop identity | — | S | S | U | Start above existing keys. Check each definition, generated keys and the return to explicit values. |
+| KEY-01 | P0 | Add a named NOT NULL constraint | S | S | S | U | Check the name and nullability. An attempted NULL fails. |
+| KEY-02 | P0 | Add a named CHECK requiring positive `qty` | S | S | S | U | Valid rows remain. A negative quantity fails with the named check. |
+| KEY-03 | P0 | Add a UNIQUE constraint on a business key | S | S | S | U | Duplicate keys fail. Distinct keys work. |
+| KEY-04 | P0 | Define a primary key on a table without one | S | S | S | U | The key identifies the intended columns. Updates and deletes find the correct row. |
+| KEY-05 | P1 | Add a CHECK as `NOT VALID` → repair existing violations → validate | — | — | S | U | New violations fail immediately. Validation succeeds only after the old offending row is fixed. |
+| KEY-06 | P1 | Rename a constraint → drop it | — | S | S | U | The new name works. The previously forbidden write succeeds after removal. |
+| IDX-01 | P0 | Create a non-unique index on `qty` | S | S | S | U | Match columns and ordering. Both old and new rows can be queried. |
+| IDX-02 | P1 | Create a partial expression index | S | S | S | U | Match expression and predicate, including rows inside and outside the predicate. |
+| IDX-03 | P1 | Rename an index → drop it | — | S | S | U | Only the new name exists after rename. Neither name remains after drop. |
+| IDX-04 | P0 | Use an eligible unique index as replica identity | S | S | S | U | Check the selected key. Update that key and delete by the new value. |
+| OBJ-01 | P0 | Rename `orders` to `vip_orders` | — | S | S | U | The old name disappears. The next change and insert follow the new name. |
+| OBJ-02 | P0 | Drop a single registered table | — | S | S | U | The table and registration disappear on each recipient. A same-name replacement starts unregistered. |
+| OBJ-03 | P1 | Add a comment containing quotes and non-ASCII text | S | S | S | U | Read back the exact text on the intended object. |
+| LOCAL-01 | P1 | Set a table storage option such as `fillfactor` | — | L | L | U | B retains its chosen storage settings. A subsequent column addition still arrives. |
+| LIMIT-01 | P0 | Add an identity column in one `ADD COLUMN` | — | R | R | — | No partial column remains. Contrast creating the table with identity in ID-02. |
+| LIMIT-02 | P0 | Change type with an explicit `USING` expression | — | R | R | — | Preserve the old values and type even if this particular expression would be lossless. |
+
+### Additional migration scenarios
+
+These rows specify additional combinations. They do not multiply the entire grid by every option.
+
+| ID | Priority | User action | Run | Expected result |
+| --- | --- | --- | --- | --- |
+| MIX-01 | P0 | In a single ALTER, widen `qty` and add a stored bigint generated from `qty * 2`. | add-first, type-first | **Sync**. Read 8 for the old row. Insert quantity 3000000000 and read 6000000000. Verify a later payment. |
+| MIX-02 | P0 | Change both integer columns of `CHECK (paid = due)` to text in one ALTER. | base | **Sync**. Old values and check survive. Different new values still fail. |
+| MIX-03 | P0 | Drop a column with a dependent constraint → reuse its constraint name in the same ALTER. | check, unique | **Sync**. The old dependency is gone. Only the replacement rule is enforced. |
+| MIX-04 | P0 | Attach an existing unique index using `USING INDEX`. | primary-key, unique | **Sync**. Preserve the intended key and resulting index name, with no duplicate index. |
+| MIX-05 | P1 | Change NOT NULL enforcement. | set-not-null, drop-not-null, drop-named-not-null, validate-named-not-null | **Sync**. Check nullability and NULL writes. For validation, begin with a named `NOT VALID` constraint and verify existing rows and the validation state. New NULLs already fail. |
+| MIX-06 | P1 | Add → replace → remove a comment on a named object. | table, column, index, constraint | **Sync**. Check each value and final absence. Neighboring objects retain their comments. |
+| MIX-07 | P0 | Apply a supported column addition alongside another change in one ALTER. | local-option, rejected-using | **Sync** the column and keep the option **local**. For `rejected-using`, **reject** the whole statement, including the column. |
+| MIX-08 | P0 | Backfill on populated tables under different session settings. | date-style, float-precision, time-zone | **Sync** for fixed dates, exact float values and instants with an explicit offset. Compare stored values on old rows independently of formatting. |
+| MIX-09 | P0 | Request a setting-dependent or time-dependent rewrite of existing rows. | date-to-timestamptz, domain-default-now | **Reject**. Preserve old values. Use a deterministic migration or a future-only default. |
+| MIX-10 | P1 | Change the original serial definition before registering an empty table. | rename-sequence, replace-default, drop-default | **Sync**. Match ownership and actual default. Never restore a default the user removed. |
+| MIX-11 | P1 | Round-trip a typed column, default and explicit value in existing and new rows. | decimal, boolean, uuid, jsonb, bytea, array, enum, interval | **Sync**. Check type and modifiers, NULL versus non-NULL, and typed equality. Pre-create shared types. |
+| MIX-12 | P1 | Add a generated column to a publication that would also send stored generated values, or enable that publication option later. | registration, change-column, change-publication | **Reject** the incompatible operation. Retry with generated values computed locally. |
+| MIX-13 | P1 | Run routine local administration on A. | owner, grants, statistics, compression, vacuum, reindex, cluster | **Local**. Verify the intended local effect and unchanged business definitions and rows on B. |
+| MIX-14 | P1 | Attempt a restricted change on a tracked table. | set-schema, set-unlogged, add-serial, foreign-key, exclusion, deferrable, concurrent-index-create, concurrent-index-drop, cascade-drop | **Reject**. The table and dependent objects remain usable. Run concurrent-index requests outside a transaction. |
+
+## Transactions and concurrency
+
+Run these scenarios with ordinary application sessions. In a transaction that touches multiple tables, check the whole transaction at each destination. Independent subscribers can catch up at different times.
+
+| ID | Priority | User action | Run | Expected result |
+| --- | --- | --- | --- | --- |
+| TX-01 | P0 | In one transaction, insert an order → add `discount DEFAULT 10` → insert another order with discount 50 → write a payment. | commit, rollback | **Sync** on commit with discounts 10 and 50, or **Undo** on rollback. Nothing is visible remotely before commit. |
+| TX-02 | P0 | Write an order → savepoint → add a column and write a payment → roll back to the savepoint → update the order → commit. | base | **Sync** only the final order. The temporary column and payment never appear. |
+| TX-03 | P0 | Add a column → rename it → update it → drop it → add the same name with a different type. | one-transaction, separate-commits | **Sync**. Only the replacement definition and its own values survive. Insert using the final type. |
+| TX-04 | P0 | Change a column and write through the new definition in one transaction. | insert, update, delete, bulk-copy | **Sync**. Check exact keys, values and deleted keys, including unaffected rows. |
+| TX-05 | P0 | Register two new tables within one transaction. Leave the second unpublished for `second-invalid`. | commit, rollback, second-invalid | Commit enrolls both. Rollback or an unhandled second error leaves neither enrolled. Verify each with a later compatible change. |
+| TX-06 | P0 | Truncate orders on A, then insert again. | commit, rollback | **Sync** only the replacement row on commit. **Undo** restores the old rows on rollback. Payments are unaffected. |
+| TX-07 | P0 | On B, attempt a local change to a registered table. | alter, drop, truncate, truncate-with-local-table | **Reject** the entire statement, including local tables in the same truncate. A publisher write still arrives. |
+| TX-08 | P1 | Intentionally correct a local comment on B with the documented override, then turn it off. | terminal, relay | **Local**. C retains its prior comment on a relay. The next unauthorized local edit fails. |
+| CON-01 | P0 | Hold enrollment open on A while a second session alters the same table. | register-commit, register-abort, unregister-commit, unregister-abort | **Wait**. Use a comment on a table present on both nodes. Only `register-commit` and `unregister-abort` replicate it. |
+| CON-02 | P0 | Hold a reader on B. On A, perform the operation on orders, then commit a separate payment. | ordinary-index, table-rewrite | Index and payment arrive with the reader open. A conflicting rewrite must **wait**. The later payment follows it after release. |
+| CON-03 | P1 | Hold a migration open on orders on A. Migrate payments from another session. | commit-orders, abort-orders | The independent migration can finish before orders is released. Check both tables after the first session commits or aborts. |
+| CON-04 | P0 | Two sessions try to remove the two remaining publication routes, one each. | read-committed, repeatable-read | Exactly one removal commits. Verify a surviving route with a new default and a row that uses it. |
+
+## Subscriptions and routing
+
+In **fan-out**, B and C receive orders, only B receives payments, and only C receives shipments. In a **cascade**, A sends to B and B sends to C through a differently named publication. A cascade with one exclusion omits payments from B → C. Check B and C separately. Use an additional shared marker when a payment is intentionally excluded.
+
+| ID | Priority | User action | Run | Expected result |
+| --- | --- | --- | --- | --- |
+| ROUTE-01 | P0 | Publish orders, register it, change its default and insert a row. | table, schema, all-tables, overlapping-publications | **Sync**. One registration, one effective change and one new row per recipient, even when two publications cover the same table. |
+| ROUTE-02 | P0 | Run `TX-01.commit` on shared orders and add a column to payments. | fan-out, cascade-with-one-exclusion | **Sync** only on intended paths. Verify the payment and its new column on B. Neither should arrive on C. |
+| ROUTE-03 | P0 | Add a subscriber after earlier migrations. Pause DDL, prepare it, call `refresh_table` twice on A. | empty-missing, populated-ready, new-last-hop | **Sync**. No duplicate rows or reset registration timestamps on existing nodes. The next index and order reach the newcomer. |
+| ROUTE-04 | P0 | On A, remove the last publication path to one subscriber while another still receives the table. | drop-member, set-members, exclude, rename, drop-publication | **Reject**. Change the default from 9 to 42 and insert. Check the definition and the value 42 on both recipients. |
+| ROUTE-05 | P0 | Add an alternative subscription route first, wait for readiness and remove the original. | publisher-removal, subscriber-removal | **Sync** continues once per recipient. Verify DDL and writes before and after the switch. |
+| ROUTE-06 | P0 | On B, try to remove required coverage from a managed subscription. | detach-ddl, drop-last-business, set-without-last-business, remove-without-refresh | **Reject**. Check the old subscription still delivers a new index and order. |
+| ROUTE-07 | P0 | On A, unregister and wait for all nodes → make a compatible local comment → insert a row → detach intentionally. | direct, cascade | Tracking stops everywhere. The comment stays on A. Native DML still arrives until detachment. |
+| ROUTE-08 | P1 | After detachment, independently reconcile definitions and rows. Reattach and register again. | previously-empty, previously-populated | **Sync** resumes from the verified baseline. No historical data is copied twice. |
+| ROUTE-09 | P1 | Check downstream coverage from a selected node. | covered-relay, terminal, unrelated-stream, missing-ddl, offline-slot | **Check**. Covered relay returns true. Terminal and unrelated-only return false. Missing DDL or an unverifiable slot yields a diagnostic. Check the next hop independently. |
+| ROUTE-10 | P1 | Pause and resume replication or change the local capture setting on B. | disable-enable, local-capture-off | A disabled subscription queues both DDL and rows while its slot retains them. Disabling local capture alone still allows incoming changes. |
+
+## Operations and recovery
+
+Use the [operations guide](docs/operations.md) as the operator's playbook. After a repair, verify the registration inventory, definitions, old rows, queued rows, a fresh change and an unrelated write. Repeat downstream. Compare error and conflict counts with their pre-test values.
+
+| ID | Priority | Starting point and user action | Run | Expected result |
+| --- | --- | --- | --- | --- |
+| OPS-01 | P1 | Run the status report against a known condition. | publisher-only, healthy, disabled, lock-wait, initial-copy, missing-mapping | **Check**. Identify the correct subscription, table and state, or the absence of an incoming subscription. No data changes. |
+| OPS-02 | P0 | Compare schemas, data and the expected inventory after deliberate drift. | missing-index, wrong-default, different-formula, stale-old-row, missing-registration | **Check**. Identify the actual difference even when later rows match. A schema comparison alone cannot detect a stale row. |
+| OPS-03 | P1 | Preview retained history, apply cleanup, then resume a lagging subscriber with retained WAL. | publisher, relay | Preview changes nothing. Cleanup removes only eligible local history, leaves registrations intact and does not prevent catch-up. |
+| OPS-04 | P1 | Try cleanup with an invalid retention period. | zero, negative, infinite | **Reject**. No history or business rows are removed. |
+| REC-01 | P0 | Add a column of an enum type missing on B, write through it and queue a separate payment. | auto-retry, disabled-on-error | **Blocked**. Restore only the missing type and enable if necessary. The original column, row and payment arrive once. |
+| REC-02 | P0 | Interrupt delivery while a transaction changes orders and payments. Retain the required WAL. | disconnect, subscriber-crash-during-apply, publisher-restart-after-commit | **Sync** after reconnection. No partial transaction, duplicate order or lost update. |
+| REC-03 | P0 | Discover that a change was already missed, or that the old stream cannot resume. | acknowledged-drift, missing-slot, lost-wal | **Check**. Pause changes. A membership refresh cannot reconstruct history. Reconcile or rebuild from a verified snapshot, reconnect and verify fresh progress. |
+| REC-04 | P0 | Restore a full publisher backup to an empty database, then reconnect an already matching subscriber. | ordinary-names, same-name-different-schemas | **Sync**. Use different local table IDs on restore. Preserve registrations by qualified name and original timestamps. One correct `p_ddl`, no old DDL replay. A new index and row both arrive. |
+| REC-05 | P1 | Restore an older backup without a registration inventory. | base | **Check** against a separate table list. Re-enroll verified tables before allowing migrations. Prove new DDL arrives. |
+| REC-06 | P0 | Provision a database with the extension already installed. | template-clone, promoted-physical-standby | A template clone has a distinct stable identity and can receive DDL. A promoted physical standby retains the writer's identity. Verify the next migration. |
+| REC-07 | P0 | Switch writers after stopping source writes, checking catch-up and explicitly synchronizing sequence counters. | serial, identity-step-five | Verify the first new key is 4 after 1–3, or 20 after 10 and 15. No duplicates. The old writer stays fenced. |
+| REC-08 | P0 | The old writer is unreachable and its final sequence values are unknown. | base | **Check**. Keep writes paused until the old writer is isolated, data reconciled and safe next keys established. A matching maximum ID alone is insufficient. |
+| LOAD-01 | P2 | Register and alter 1,000 tables with 20 initial rows and one post-change row per table. | base | **Sync**. Check the expected inventory, all 21 rows per table and each new definition. Report elapsed time and lag. |
+| LOAD-02 | P2 | Insert 100,000 rows → add a column → insert another 100,000 in the same transaction. | commit, rollback | **Sync** both row shapes or **Undo** everything. Compare keys and values for both batches. |
+| LOAD-03 | P2 | Run 20,000 single-row transactions from eight clients during migrations. | fan-out, cascade | Compare committed keys, values, indexes and errors at each destination. Record writer latency and time to catch up after writes stop. |
+
+## Case examples
+
+For a first pass, generate `START-01.base`, `JOIN-03.initial-copy`, `COL-02.live`, `TX-01.rollback`, `ROUTE-04.rename` and `REC-01.disabled-on-error`. These six cases exercise fresh setup, existing data, a common migration, rollback, a rejected change and recovery after a committed change.
+
+### COL-02.live
+
+Start with order 1 on A and B. Run the following migration on A as the table owner.
+
+```sql
+ALTER TABLE app.orders ADD COLUMN discount integer NOT NULL DEFAULT 10;
+```
+
+Check the definition and order 1 on each node before continuing. Then run these writes on A.
+
+```sql
+INSERT INTO app.orders (id, qty) VALUES (2, 5);
+INSERT INTO app.orders (id, qty, discount) VALUES (3, 6, 50);
+INSERT INTO app.payments VALUES (101);
+```
+
+After payment 101 arrives, query both nodes in key order.
+
+```sql
+SELECT id, qty, discount FROM app.orders ORDER BY id;
+```
+
+| id | qty | discount | What this proves |
+| ---: | ---: | ---: | --- |
+| 1 | 4 | 10 | Historical row was backfilled. |
+| 2 | 5 | 10 | Omitted value used the default on A. |
+| 3 | 6 | 50 | Explicit value survived. |
+
+Verify that B also defines `DEFAULT 10` and `NOT NULL`. A row sent with 10 does not prove the default exists on B. On each node, attempt an explicit NULL inside a separate transaction and roll it back. Confirm that the constraint rejected the value and no row remains.
+
+### ROUTE-04.rename and REC-01.disabled-on-error
+
+| Checkpoint | ROUTE-04.rename | REC-01.disabled-on-error |
+| --- | --- | --- |
+| Given | Start with `qty DEFAULT 9`. B subscribes to `p_east`, C to `p_west`. Both carry orders and both subscriptions include `p_ddl`. | Only A defines enum `app.grade` with labels `A` and `B`. B disables its subscription on error. |
+| When | Rename `p_east` on A. B has no other route to orders. | In one transaction on A, add `grade app.grade` and insert an order with grade `A`. Commit, then insert payment 102. |
+| Immediately | A rejects the rename. Both original publications remain. | A commits. B reports the missing type. Neither the new column, the new order nor payment 102 is visible there. |
+| Next action | Keep `p_east`, change the `qty` default on A to 42 and insert with the value omitted. | Create only the matching enum on B and enable the subscription. |
+| Pass condition | B and C both define the new default and have exactly one copy of the new row with 42. | B has the column, one correctly graded order and one payment 102. A later write arrives. |
+
+## Adding cases
+
+1. Start in this matrix before writing a new test. Find the row by **user intent**. Reuse the same ID for equivalent SQL spellings with the same observable behavior. Add a named `Run` key for a distinct input. Add a row for a new decision, operation or outcome. Add a grid column only for a reusable stage that changes many operations.
+2. Use a permanent `FAMILY-NN` row ID and lowercase keys containing letters, digits or hyphens. Never reuse retired IDs or renumber rows for display. Keep `base` when extending a single-case row and explain what it means. For a new grid row, decide every cell explicitly.
+3. Specify a valid setup, one deliberate difference, the issuing node, the commit boundary, expected recipients and observable pass criteria. If an expectation is undecided, record the question separately before generating a pass/fail case.
+4. For a regression, preserve the smallest failing user workflow and a nearby successful control. Add an explicit combination when two dimensions interact, as in MIX-01. Expand only the listed keys and cells. Avoid a Cartesian product of every SQL operation, topology and failure.
+5. Put the exact case ID in the generated test name or description. A test may cover several IDs if each has independent evidence. Count a case as covered only when every required observation is asserted. Track results separately by revision so the matrix remains a stable specification.
+
+For example, to test comment removal on a different supported object, add its key to `MIX-06`. A different spelling of the same removal keeps its ID. A request to remove the comment locally on a subscriber has a different outcome and belongs under `TX-07`.
+
+Use this record for each generated case, regardless of the testing tool.
+
+```text
+ID and priority
+User goal
+Given     Nodes, roles, routing, object definitions, initial rows
+When      Ordered actions by node and session, commit or rollback
+Then      Outcome at the issuer and each included or excluded destination
+Evidence  Expected definitions, row values, errors and progress marker
+Recovery  Trigger for retry, corrective action and follow-up operation if needed
+```
