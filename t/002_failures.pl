@@ -666,45 +666,57 @@ is( $node_sub->safe_psql('postgres', "SELECT id, v FROM app.unready_sub_tbl"),
 );
 
 # -------------------------------------------------------------------------
-# 6c. Subscriber Apply Failure #3: Runtime incremental DDL_EXEC failure
-#     (missing ENUM type on subscriber) while publisher keeps writing DML,
-#     followed by manual type creation & zero-loss automatic catchup!
+# 6c. A missing type must hold back the entire transaction and later
+# payments, whether the subscriber retries automatically or disables itself.
 # -------------------------------------------------------------------------
-$log_offset = -s $node_sub->logfile;
-
-$node_pub->safe_psql(
-	'postgres', q{
-CREATE TYPE app.item_grade AS ENUM ('A', 'B');
-ALTER TABLE app.items ADD COLUMN grade app.item_grade NOT NULL DEFAULT 'A';
-INSERT INTO app.items (name, qty, tag, grade) VALUES ('during_ddl_stall', 60, 'queued', 'B');
-UPDATE app.items SET grade = 'B', qty = 61 WHERE name = 'outer_after';
-});
-
-$log_offset = $node_sub->wait_for_log(
-	qr/ERROR:  type "app\.item_grade" does not exist/,
-	$log_offset);
-
-# Create the missing dependent type on subscriber -> Apply Worker automatically
-# replays the stalled ALTER TABLE ADD COLUMN and applies queued INSERT + UPDATE!
-$node_sub->safe_psql('postgres',
-	"CREATE TYPE app.item_grade AS ENUM ('A', 'B')");
+$node_pub->safe_psql('postgres', q{
+CREATE TABLE app.payments(id int PRIMARY KEY);
+ALTER PUBLICATION p_biz ADD TABLE app.payments;
+SELECT ddlsync.register_table('app.payments')});
 $node_pub->wait_for_catchup('sub_fail');
 
-is( $node_sub->safe_psql(
-		'postgres',
-		"SELECT name, qty, grade FROM app.items WHERE name IN ('outer_after', 'during_ddl_stall') ORDER BY id"
-	),
-	qq(outer_after|61|B
-during_ddl_stall|60|B),
-	'runtime incremental DDL failure auto-retried after creating missing type with zero DML loss'
-);
+for my $case (['auto-retry', 'grade', 1], ['disabled-on-error', 'quality', 2])
+{
+	my ($mode, $column, $id) = @$case;
+	my $type = "CREATE TYPE app.item_$column AS ENUM ('A', 'B')";
+	my $label = "REC-01.$mode";
+	my $re_enable = $mode eq 'disabled-on-error';
+	$node_sub->safe_psql('postgres',
+		'ALTER SUBSCRIPTION sub_fail SET (disable_on_error = true)') if $re_enable;
+	$log_offset = -s $node_sub->logfile;
+	$node_pub->safe_psql('postgres', qq{
+$type;
+BEGIN;
+ALTER TABLE app.items ADD COLUMN $column app.item_$column NOT NULL DEFAULT 'A';
+INSERT INTO app.items (name, qty, tag, $column) VALUES ('stall_$id', 60, 'queued', 'B');
+UPDATE app.items SET $column = 'B', qty = 61 WHERE name = 'outer_after';
+COMMIT;
+INSERT INTO app.payments VALUES ($id)});
+	$node_sub->wait_for_log(qr/ERROR:  type "app\.item_$column" does not exist/, $log_offset);
+	if ($re_enable)
+	{
+		$node_sub->poll_query_until('postgres',
+			"SELECT NOT subenabled FROM pg_subscription WHERE subname = 'sub_fail'")
+		  or die 'subscription was not disabled after a missing type';
+	}
+	is($node_sub->safe_psql('postgres', qq{
+SELECT count(*) FROM pg_attribute WHERE attrelid='app.items'::regclass AND attname='$column';
+SELECT count(*) FROM app.items WHERE name='stall_$id';
+SELECT count(*) FROM app.payments WHERE id=$id}),
+		"0\n0\n0", "$label no partial change or later payment");
+
+	$node_sub->safe_psql('postgres', $type);
+	$node_sub->safe_psql('postgres', 'ALTER SUBSCRIPTION sub_fail ENABLE') if $re_enable;
+	$node_pub->wait_for_catchup('sub_fail');
+	is($node_sub->safe_psql('postgres', qq{
+SELECT name, qty, $column FROM app.items WHERE name IN ('outer_after','stall_$id') ORDER BY id;
+SELECT count(*) FROM app.payments WHERE id=$id}),
+		"outer_after|61|B\nstall_$id|60|B\n1", "$label repair replays the full backlog once");
+}
 
 # -------------------------------------------------------------------------
 # 7. Subscriber Apply Failure #4: disable_on_error + ALTER SUBSCRIPTION ... SKIP
 # -------------------------------------------------------------------------
-$node_sub->safe_psql('postgres',
-	"ALTER SUBSCRIPTION sub_fail SET (disable_on_error = true)");
-
 $log_offset = -s $node_sub->logfile;
 
 # Publisher creates, populates (non-empty!), publishes & registers app.missing_on_sub
