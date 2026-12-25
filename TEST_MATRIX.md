@@ -299,6 +299,16 @@ Use the [operations guide](docs/operations.md) as the operator's playbook. After
 | REC-09 | P1 | After REC-07, try to add a column on the new writer while the incoming subscription is disabled. Then permanently retire the subscription with the former writer offline and retry. | paused, retired | **Reject** while paused. After retirement, retain registration timestamps, backfill all prior rows and write through the new column using the next key. Clean up the inactive slot in isolation. |
 | REC-10 | P0 | A missing type on B blocks a migration after DDL and writes to two tables. Reconcile the entire transaction on B while disabled, then skip its finish LSN and resume. | skip | **Blocked** without partial changes or later payments. **Check** both tables before skipping. The next payment, a rename and new writes arrive once. |
 | REC-11 | P0 | Pause a failover subscription and synchronize its slot to a physical standby. Commit a migration and writes, wait for physical replay, stop A and promote the standby. | failover | **Sync**. Reconnect using the retained slot at its acknowledged position. Verify identity, registrations, pending changes and a fresh migration with no duplicates or new copy. |
+| CRASH-01 | P0 | Stop A after checkpointing an open migration and its writes. | uncommitted | **Undo** the unfinished column and row even though another transaction committed. |
+| CRASH-02 | P0 | Pause B, commit a payment migration on A, stop A immediately and reconnect B after restart. | queued | **Sync** the committed column, historical default and new payment exactly once. |
+| CRASH-03 | P0 | Stop B while its apply worker waits for a table lock to replay ALTER TABLE. | ddl | **Sync** the complete migration and the first insert after releasing the lock. |
+| CRASH-04 | P0 | Stop B after modifying orders and before completing the second ALTER on payments in one transaction. | transaction | **Undo** partial work. No new column is visible during the wait. Both tables change together after retry. |
+| CRASH-05 | P0 | Stop B after durable local commit but before A receives the new flush position. | feedback | **Sync** without duplicate application. Check the gap between the origin and the slot, the first subsequent update and resumed feedback. |
+| CRASH-06 | P0 | Stop A while decoding an open migration with a large batch that has spilled to disk. | spill | **Undo** the incomplete batch. Retry the entire migration, check all rows and verify spill cleanup. |
+| CRASH-07 | P0 | Stop A with an open registration, then retry it with the first write. | registration | **Undo** the unfinished enrollment. No orphaned table on B. **Sync** a single registration and first row after retry. |
+| CRASH-08 | P0 | In A → B → C, stop B while applying an update and a blocked ALTER. | relay | **Sync** each event once through B. Verify the committed change, registry and new writes on both destinations. |
+| CRASH-09 | P0 | Stop both A and B before B completes the transaction. Restart A and then B with the original slots. | both | **Sync** the outstanding transaction and subsequent update through C without duplicate rows. |
+| CRASH-10 | P0 | Interrupt the same multi-table replay twice on B, keeping the blocking reader across restarts. | repeated | **Sync** one complete transaction followed by a fresh rename and update. No duplicate inserts or missing updates. |
 | LOAD-01 | P2 | Register and alter 1,000 tables with 20 initial rows and one post-change row per table. | base | **Sync**. Check the expected inventory, all 21 rows per table and each new definition. Report elapsed time and lag. |
 | LOAD-02 | P2 | Insert 100,000 rows → add a column → insert another 100,000 in the same transaction. | commit, rollback | **Sync** both row shapes or **Undo** everything. Compare keys and values for both batches. |
 | LOAD-03 | P2 | Run 20,000 single-row transactions from eight clients during migrations. | fan-out, cascade | Compare committed keys, values, indexes and errors at each destination. Record writer latency and time to catch up after writes stop. |
@@ -361,7 +371,21 @@ PG_DDLSYNC_LOAD=1 make -C contrib/pg_ddlsync check
 
 An ID can appear on several assertions. It counts once. Review the observations in the test against the row before claiming coverage. A matching label alone cannot establish that the test checks the right result.
 
+### Crash recovery and CI
+
+The [test workflow](.github/workflows/test.yml) runs SQL, TAP and the case checker on the pinned PostgreSQL 19 source. The sanitizer job builds PostgreSQL and the extension together with Clang AddressSanitizer and UndefinedBehaviorSanitizer. Both jobs enable PostgreSQL assertions. The sanitizer run stops on a reported error. Leak detection at process exit is disabled because backend memory contexts can live until exit.
+
+For CRASH-01 through CRASH-10, the TAP nodes enable fsync, full page writes and synchronous commits. The tests use immediate PostgreSQL shutdown with retained data directories. They observe lock waits, transaction spill files or replication positions to select the interruption point. These tests cover database process recovery with intact storage. They do not simulate disk failure or lost WAL.
+
+Run just these cases from the PostgreSQL source root with the extension in `contrib/pg_ddlsync`.
+
+```sh
+make -C contrib/pg_ddlsync check PROVE_TESTS='t/054_crash_recovery.pl t/055_crash_cascade.pl t/056_crash_decoding.pl'
+```
+
 ### Sustained writes and delayed delivery
+
+The [nightly workflow](.github/workflows/stress.yml) runs the recovery and load suites daily at 18:23 UTC. It defaults to one hour of sustained writes and eight subscribers. Use **Run workflow** to adjust the duration and fan-out. Use a dedicated host for multi-day runs.
 
 `LOAD-04.soak` defaults to six seconds of writes, two direct subscribers and a total target of 200 transactions per second. Use at least four seconds, two subscribers and ten transactions per second. Run a longer qualification on a dedicated host with enough CPU, memory and disk for each local cluster and retained WAL. For example, to run for 24 hours with eight subscribers, use the following command from the PostgreSQL source root.
 

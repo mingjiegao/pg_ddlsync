@@ -6,13 +6,27 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      soak_seconds:
+        type: number
+        required: true
+      subscribers:
+        type: number
+        required: true
 
 permissions:
   contents: read
 
 jobs:
-  test:
+  verify:
+    name: ${{ matrix.check }}
     runs-on: ubuntu-latest
+    timeout-minutes: ${{ matrix.check == 'stress' && 330 || 45 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        check: ${{ fromJSON(inputs.subscribers && '["stress"]' || '["test", "sanitizer"]') }}
     env:
       PG_DDLSYNC_LOAD: '1'
     steps:
@@ -33,8 +47,20 @@ jobs:
       - name: Install build and test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential bison flex m4 zlib1g-dev libipc-run-perl libxml2-dev libicu-dev locales
+          sudo apt-get install -y build-essential bison flex m4 zlib1g-dev libipc-run-perl libxml2-dev libicu-dev locales clang llvm
           sudo locale-gen en_US.UTF-8 de_DE.UTF-8
+
+      - name: Configure Clang sanitizers
+        if: matrix.check == 'sanitizer'
+        run: |
+          {
+            echo 'CC=clang'
+            echo 'CFLAGS=-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined'
+            echo 'LDFLAGS=-fsanitize=address,undefined'
+            echo 'ASAN_OPTIONS=detect_leaks=0:halt_on_error=1'
+            echo 'UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1'
+            echo 'PG_TEST_TIMEOUT_DEFAULT=600'
+          } >> "$GITHUB_ENV"
 
       - name: Build PostgreSQL 19
         working-directory: postgres
@@ -43,9 +69,30 @@ jobs:
           make -j"$(nproc)"
 
       - name: Run SQL regression and TAP tests
-        working-directory: postgres
-        run: make -j"$(nproc)" -C contrib/pg_ddlsync check
+        if: matrix.check != 'stress'
+        working-directory: postgres/contrib/pg_ddlsync
+        run: make -j"$(nproc)" check
 
       - name: Check all case IDs against the test matrix
+        if: matrix.check != 'stress'
         working-directory: postgres/contrib/pg_ddlsync
         run: perl tools/check_matrix.pl
+
+      - name: Run sustained load and recovery
+        if: matrix.check == 'stress'
+        working-directory: postgres/contrib/pg_ddlsync
+        env:
+          PG_DDLSYNC_SOAK_SECONDS: ${{ inputs.soak_seconds }}
+          PG_DDLSYNC_SUBSCRIBERS: ${{ inputs.subscribers }}
+        run: make -j"$(nproc)" check PROVE_TESTS='t/054_crash_recovery.pl t/055_crash_cascade.pl t/056_crash_decoding.pl t/090_load.pl t/091_soak.pl'
+
+      - name: Preserve failure logs
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: logs-${{ matrix.check }}
+          path: |
+            postgres/contrib/pg_ddlsync/tmp_check/log/
+            postgres/contrib/pg_ddlsync/regression.diffs
+            postgres/tmp_install/log/
+          retention-days: 7

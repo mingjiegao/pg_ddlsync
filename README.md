@@ -352,7 +352,7 @@ In this example, the first insert uses the old schema and the second uses the ne
 
 Use the [user test matrix](./TEST_MATRIX.md) to choose scenarios, expected results and stable case IDs when adding tests.
 
-Configure PostgreSQL with `--enable-tap-tests --with-libxml --with-icu` and install the `en_US.UTF-8` and `de_DE.UTF-8` locales for full coverage. These commands run the routine SQL and TAP tests. [CI also runs the short load tests](./TEST_MATRIX.md#checking-routine-coverage).
+Configure PostgreSQL with `--enable-tap-tests --with-libxml --with-icu` and install the `en_US.UTF-8` and `de_DE.UTF-8` locales for full coverage. These commands run the routine SQL and TAP tests. [CI](./TEST_MATRIX.md#crash-recovery-and-ci) runs the full suite with short load tests on both regular and sanitizer builds. A separate nightly workflow exercises sustained writes and crash recovery.
 
 ```sh
 make -C contrib/pg_ddlsync check
