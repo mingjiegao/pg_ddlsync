@@ -350,9 +350,9 @@ Verify that B also defines `DEFAULT 10` and `NOT NULL`. A row sent with 10 does 
 
 ## Checking routine coverage
 
-CI checks routine coverage after the full test suite succeeds. To reproduce it locally after a successful full `make check`, run `perl tools/check_matrix.pl` from the extension directory. For a separate build tree, pass its `tmp_check/log` directory as the argument. The command compares P0 and P1 IDs with passing TAP descriptions. It reports missing IDs and unknown names. The full matrix requires PostgreSQL built with libxml and ICU, plus installed `en_US.UTF-8` and `de_DE.UTF-8` locales. TAP skips cases whose prerequisites are missing and the checker reports their IDs.
+CI checks all three priorities, using the short P2 workloads. For a routine local check after a successful `make check`, run `perl tools/check_matrix.pl` from the extension directory. For a separate build tree, pass its `tmp_check/log` directory as the argument. The command compares P0 and P1 IDs with passing TAP descriptions. It reports missing IDs and unknown names. The full matrix requires PostgreSQL built with libxml and ICU, plus installed `en_US.UTF-8` and `de_DE.UTF-8` locales. TAP skips cases whose prerequisites are missing and the checker reports their IDs.
 
-To run the P2 workloads as well, use the following commands from the PostgreSQL source root. The load suite reports timings in the TAP log. Compare results on equivalent machines. There is no fixed latency threshold.
+To include P2 as in CI, use the following commands from the PostgreSQL source root. The load suite reports timings in the TAP log. Compare results on equivalent machines. There is no fixed latency threshold.
 
 ```sh
 PG_DDLSYNC_LOAD=1 make -C contrib/pg_ddlsync check

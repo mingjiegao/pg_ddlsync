@@ -200,7 +200,7 @@ Registration supports different database encodings when PostgreSQL can convert a
 
 When registering a table that already exists on a subscriber, pg_ddlsync compares the SQL expressions for stored and virtual generated columns. If the expressions differ, replay stops before the subscriber registers the table or forwards the event. Correct the column named in the error on the subscriber and retry the original transaction. If the subscription disabled itself on error, enable it again after the correction.
 
-Keep domain definitions, functions, collations and database locale settings consistent across nodes. [Compare existing tables](docs/operations.md#compare-definitions) before registration. For an added domain column, replay uses the publisher's default for historical rows, then restores domain inheritance. This does not change the subscriber's domain definition. An explicit `COLLATE "default"` on a domain column overrides the domain's own collation. If the column was replicated by an earlier build, [compare the column definitions](docs/operations.md#compare-definitions) and check existing generated values on both nodes. A new build does not recalculate old rows.
+Keep domain definitions, functions, collations and database locale settings consistent across nodes. Text replication of `money` requires matching `lc_monetary` settings. [Compare existing tables](docs/operations.md#compare-definitions) before registration. For an added domain column, replay uses the publisher's default for historical rows, then restores domain inheritance. This does not change the subscriber's domain definition. An explicit `COLLATE "default"` on a domain column overrides the domain's own collation. If the column was replicated by an earlier build, [compare the column definitions](docs/operations.md#compare-definitions) and check existing generated values on both nodes. A new build does not recalculate old rows.
 
 Keep the definitions of referenced functions consistent across nodes. The check compares the expressions that call those functions and does not inspect their bodies.
 
@@ -350,7 +350,7 @@ In this example, the first insert uses the old schema and the second uses the ne
 
 Use the [user test matrix](./TEST_MATRIX.md) to choose scenarios, expected results and stable case IDs when adding tests.
 
-Run both the single-node `pg_regress` suite and the multi-node `PostgreSQL::Test::Cluster` Perl TAP suites (configure PostgreSQL with `--enable-tap-tests --with-libxml` for full coverage):
+Configure PostgreSQL with `--enable-tap-tests --with-libxml --with-icu` and install the `en_US.UTF-8` and `de_DE.UTF-8` locales for full coverage. These commands run the routine SQL and TAP tests. [CI also runs the short load tests](./TEST_MATRIX.md#checking-routine-coverage).
 
 ```sh
 make -C contrib/pg_ddlsync check

@@ -63,6 +63,8 @@ SELECT ddlsync.register_table('labels');
 INSERT INTO labels VALUES (1,'Zebra'),(2,'apple');
 INSERT INTO payments VALUES (3)});
 	check_payment($sub, 'regional', 3);
+	my $report = "\\set table public.labels\n\\i tools/schema.sql";
+	isnt(target($report), publish($report), 'comparison reveals different collation providers');
 	my $order = "SELECT string_agg(name,',' ORDER BY name) FROM labels";
 	my $probe = q{
 BEGIN;
@@ -89,8 +91,10 @@ COMMIT});
 SELECT collversion=pg_collation_actual_version(oid)
 FROM pg_collation WHERE oid='customer_sort'::regcollation};
 	is(target($current), 'f', 'recorded and installed ICU versions disagree');
+	isnt(target($report), publish($report), 'comparison includes the recorded version');
 	target('REINDEX TABLE labels; ALTER COLLATION customer_sort REFRESH VERSION');
 	is(target($current), 't', 'version current after rebuilding the index');
+	is(target($report), publish($report), 'collation definitions agree after repair');
 	publish(q{
 ALTER TABLE labels ADD COLUMN active boolean DEFAULT true;
 INSERT INTO labels VALUES (3,'banana',false);
