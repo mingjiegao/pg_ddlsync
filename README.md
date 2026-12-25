@@ -336,6 +336,9 @@ Run both the single-node `pg_regress` suite and the multi-node `PostgreSQL::Test
 ```sh
 make -C contrib/pg_ddlsync check
 
+# Check routine case IDs against the full run before running a subset
+(cd contrib/pg_ddlsync && perl tools/check_matrix.pl)
+
 # Run an individual TAP suite:
 make -C contrib/pg_ddlsync check PROVE_TESTS=t/001_basic.pl
 make -C contrib/pg_ddlsync check PROVE_TESTS=t/002_failures.pl
