@@ -13,9 +13,11 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    env:
+      PG_DDLSYNC_LOAD: '1'
     steps:
       - name: Check out PostgreSQL 19
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           repository: postgres/postgres
           ref: 6c0cd5f849a3c4203fb9773aa641c76403fdfb38
@@ -23,7 +25,7 @@ jobs:
           persist-credentials: false
 
       - name: Check out pg_ddlsync
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           path: postgres/contrib/pg_ddlsync
           persist-credentials: false
@@ -31,18 +33,19 @@ jobs:
       - name: Install build and test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential bison flex m4 zlib1g-dev libipc-run-perl libxml2-dev
+          sudo apt-get install -y build-essential bison flex m4 zlib1g-dev libipc-run-perl libxml2-dev libicu-dev locales
+          sudo locale-gen en_US.UTF-8 de_DE.UTF-8
 
       - name: Build PostgreSQL 19
         working-directory: postgres
         run: |
-          ./configure --enable-tap-tests --with-libxml --without-readline --without-icu
+          ./configure --enable-cassert --enable-tap-tests --with-libxml --without-readline --with-icu
           make -j"$(nproc)"
 
       - name: Run SQL regression and TAP tests
         working-directory: postgres
         run: make -j"$(nproc)" -C contrib/pg_ddlsync check
 
-      - name: Check P0 and P1 case IDs against the test matrix
+      - name: Check all case IDs against the test matrix
         working-directory: postgres/contrib/pg_ddlsync
         run: perl tools/check_matrix.pl

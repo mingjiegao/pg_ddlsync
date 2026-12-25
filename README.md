@@ -183,7 +183,14 @@ On the subscriber, keep the default refresh when removing publications so Postgr
 
 ### Checking a cascade
 
-For A → B → C, run `SELECT ddlsync.check_downstream('app.orders');` on A and B as a superuser. Each call checks only the streams leaving that node. Expect `true` on both. A terminal node or a node with only unrelated streams returns `false`. A matching stream missing `p_ddl` raises an error naming the slot and publication. Wait for inactive or unverifiable slots to be ready before retrying. Verify the table, indexes and rows on C.
+For A → B → C, run `SELECT ddlsync.check_downstream('app.orders');` on A and B as a superuser. Each call checks the streams leaving that node. Expect `true` on both. A terminal node or a node with only unrelated streams returns `false`. A matching stream missing `p_ddl` raises an error naming the slot and publication. Wait for inactive or unverifiable slots to be ready before retrying.
+
+The check returns `false` with a warning for either of these filters on a matching stream. Registration still allows intentional filters.
+
+- If C subscribes with `origin = none`, B filters out A's DDL and rows. Use `origin = any` to forward them.
+- For each stream, the business publications covering the table must together publish `INSERT`, `UPDATE`, `DELETE` and `TRUNCATE` for full coverage. The warning lists missing operations.
+
+Changing a filter affects future delivery. [Reconcile missed changes](docs/operations.md#did-replay-already-pass-the-change) and verify the registration, schema and rows on C.
 
 ### Generated columns
 
@@ -193,9 +200,11 @@ Registration supports different database encodings when PostgreSQL can convert a
 
 When registering a table that already exists on a subscriber, pg_ddlsync compares the SQL expressions for stored and virtual generated columns. If the expressions differ, replay stops before the subscriber registers the table or forwards the event. Correct the column named in the error on the subscriber and retry the original transaction. If the subscription disabled itself on error, enable it again after the correction.
 
-Keep domain definitions, collations and database locale settings consistent across nodes. An explicit `COLLATE "default"` on a domain column overrides the domain's own collation. If the column was replicated by an earlier build, [compare the column definitions](docs/operations.md#compare-definitions) and check existing generated values on both nodes. A new build does not recalculate old rows.
+### Shared types, functions and locales
 
-Keep the definitions of referenced functions consistent across nodes. The check compares the expressions that call those functions and does not inspect their bodies.
+[Compare existing tables](docs/operations.md#compare-definitions) before registration. Registration compares generated expressions, including the names of the functions they call. Use the schema report to compare the function definitions. Keep locale settings consistent across nodes, especially `lc_monetary` for text replication of `money`.
+
+For an added domain column, replay uses the publisher's default for historical rows and then restores domain inheritance. Keep the domain definitions aligned. An explicit `COLLATE "default"` overrides the domain's own collation. After upgrading an earlier build, check column definitions and existing generated values on both nodes. Installing a new build does not recalculate old rows.
 
 ### Local TRUNCATE on a subscriber
 
@@ -228,7 +237,9 @@ On the subscriber, ordinary index builds can proceed alongside readers. Writes t
 
 You can change or remove a `serial` default before registration and use `SET DEFAULT NULL` on a registered column. [Identity sequence settings](./docs/operations.md#defaults-and-sequences) replicate with the column definition. Each node keeps its own sequence counter. [Synchronize counters before switching writers](./docs/operations.md#switch-writers-on-postgresql-19).
 
-Register a standalone heap table. A table created with `CREATE TABLE ... OF` has a dependency on a composite type that registration cannot reproduce. Use an ordinary table on both nodes. If the binding is no longer needed, detach it with `ALTER TABLE ... NOT OF` before registration. A composite **column** is supported when its type exists on both nodes. Registered tables cannot become partitions or inheritance parents or children.
+Register a standalone heap table. A table created with `CREATE TABLE ... OF` has a dependency on a composite type that registration cannot reproduce. Use an ordinary table on both nodes. If the binding is no longer needed, detach it with `ALTER TABLE ... NOT OF` before registration. A composite **column** is supported when its type exists on both nodes. Registered tables cannot become partitions or inheritance parents or children, even inside `CREATE SCHEMA`.
+
+`DROP ... CASCADE` cannot remove a registered column, default, constraint or index indirectly. Drop or replace the dependent objects explicitly on the publisher first. Wait for subscribers to catch up before removing the shared type or function on each node.
 
 Registration copies logical definitions. Physical placement and tuning, including table and constraint-index fill factors, can differ on each node. Moving a table or an index to another tablespace stays local.
 
@@ -341,7 +352,7 @@ In this example, the first insert uses the old schema and the second uses the ne
 
 Use the [user test matrix](./TEST_MATRIX.md) to choose scenarios, expected results and stable case IDs when adding tests.
 
-Run both the single-node `pg_regress` suite and the multi-node `PostgreSQL::Test::Cluster` Perl TAP suites (configure PostgreSQL with `--enable-tap-tests --with-libxml` for full coverage):
+Configure PostgreSQL with `--enable-tap-tests --with-libxml --with-icu` and install the `en_US.UTF-8` and `de_DE.UTF-8` locales for full coverage. These commands run the routine SQL and TAP tests. [CI also runs the short load tests](./TEST_MATRIX.md#checking-routine-coverage).
 
 ```sh
 make -C contrib/pg_ddlsync check

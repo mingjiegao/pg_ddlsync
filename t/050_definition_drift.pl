@@ -1,0 +1,133 @@
+# Copyright (c) 2026, PostgreSQL Global Development Group
+
+# Local dependencies can differ despite identical names and column layouts.
+use strict;
+use warnings FATAL => 'all';
+use Test::More;
+use t::DDLSync qw(node subscribe check_payment);
+
+my $pub = node('pub', q{
+CREATE PUBLICATION p_biz FOR ALL TABLES;
+CREATE FUNCTION valid_fee(int) RETURNS bool LANGUAGE sql IMMUTABLE RETURN $1 >= 0;
+CREATE DOMAIN fee AS int DEFAULT 1 CHECK (valid_fee(VALUE));
+CREATE DOMAIN rebate AS int});
+my $sub = node('sub', q{
+CREATE FUNCTION valid_fee(int) RETURNS bool LANGUAGE sql IMMUTABLE RETURN $1 >= 1;
+CREATE DOMAIN fee AS int DEFAULT 9 CHECK (valid_fee(VALUE));
+CREATE DOMAIN rebate AS int DEFAULT 7});
+subscribe($pub, $sub, 'drift', undef, 'WITH (disable_on_error = true)');
+
+sub publish { $pub->safe_psql('postgres', shift); }
+sub target { $sub->safe_psql('postgres', shift); }
+sub report { return "\\set table public.$_[0]\n\\i tools/schema.sql"; }
+
+publish(q{
+CREATE TABLE payments(id int PRIMARY KEY);
+SELECT ddlsync.register_table('payments');
+CREATE TABLE bills(id int PRIMARY KEY);
+SELECT ddlsync.register_table('bills');
+INSERT INTO bills VALUES (1);
+ALTER TABLE bills ADD COLUMN cost fee, ADD COLUMN discount rebate,
+    ADD COLUMN fixed fee DEFAULT 4, ADD COLUMN waived fee DEFAULT NULL;
+INSERT INTO bills(id) VALUES (2);
+INSERT INTO payments VALUES (1)});
+check_payment($sub, 'drift', 1);
+
+my $values = 'SELECT id,cost,discount,fixed,waived FROM bills ORDER BY id';
+my $old = "1|1||4|\n2|1||4|";
+for my $n ($pub, $sub)
+{
+	is($n->safe_psql('postgres', $values), $old,
+		'DOMAIN-03.values inherited, absent, explicit and NULL defaults on ' . $n->name);
+	is($n->safe_psql('postgres', q{SELECT count(*) FROM pg_attrdef
+WHERE adrelid='bills'::regclass AND adnum IN (2,3)}), '0',
+		'no permanent column override');
+}
+my $bills = report('bills');
+like(publish($bills), qr/"type public.fee", "domain default", "1"/, 'source domain default');
+like(target($bills), qr/"type public.fee", "domain default", "9"/,
+	'DOMAIN-03.compare the local domain still differs');
+like(target($bills), qr/"function public.valid_fee\(integer\)", "definition", .*>= 1/,
+	'DOMAIN-03.check-function domain CHECK depends on a local function');
+target(q{CREATE OR REPLACE FUNCTION valid_fee(int) RETURNS bool LANGUAGE sql IMMUTABLE RETURN $1 >= 0});
+for my $n ($pub, $sub)
+{
+	$n->safe_psql('postgres', 'ALTER DOMAIN fee SET DEFAULT 5; ALTER DOMAIN rebate DROP DEFAULT');
+}
+publish('INSERT INTO bills(id) VALUES (3); INSERT INTO payments VALUES (2)');
+check_payment($sub, 'drift', 2);
+is(target($values), "$old\n3|5||4|", 'DOMAIN-03.inherit future rows use the changed domain');
+is(target($bills), publish($bills), 'matching domain definitions after repair');
+
+# Compare an empty, pre-existing target before enrollment. A column report
+# alone cannot distinguish these same-named functions, enums and composites.
+my $deps = q{
+CREATE TYPE stage AS ENUM ('draft','done');
+CREATE TYPE item AS (code text, n int);
+CREATE FUNCTION cost_rule(int) RETURNS int LANGUAGE sql IMMUTABLE RETURN $1 * 2};
+my $table = q{CREATE TABLE quotes(id int PRIMARY KEY, qty int DEFAULT 3,
+    status stage, detail item, price int GENERATED ALWAYS AS (cost_rule(qty)) STORED)};
+publish("$deps; $table");
+target(qq{
+CREATE TYPE stage AS ENUM ('done','draft','lost');
+CREATE TYPE item AS (code text, n bigint);
+CREATE FUNCTION cost_rule(int) RETURNS int LANGUAGE sql IMMUTABLE RETURN \$1 * 9;
+$table});
+my $quotes = report('quotes');
+my $diff = target($quotes);
+my $expected = publish($quotes);
+for my $case (
+	['enum', qr/"type public.stage", "labels", .*done.*draft.*lost/],
+	['composite', qr/"type public.item", "fields", .*bigint/],
+	['function', qr/"function public.cost_rule\(integer\)", "definition", .*\* 9/])
+{
+	like($diff, $case->[1], "DEP-01.$case->[0] local definition visible before registration");
+	unlike($expected, $case->[1], 'difference is confined to the target');
+}
+target(qq{
+DROP TABLE quotes;
+DROP TYPE stage,item;
+DROP FUNCTION cost_rule(int);
+$deps;
+$table;
+ALTER TABLE quotes ALTER COLUMN qty SET DEFAULT 9, ADD CONSTRAINT small CHECK (qty <= 5)});
+$diff = target($quotes);
+like($diff, qr/"column qty", "default", "9"/, 'DEP-01.default different default');
+like($diff, qr/"constraint small", "definition", .*qty <= 5/, 'DEP-01.check stricter target');
+
+# Registration and refresh reuse the target. A local CHECK can still stop
+# apply. Verify the whole transaction retries after the operator fixes it.
+publish(q{
+SELECT ddlsync.register_table('quotes');
+SELECT ddlsync.refresh_table('quotes');
+INSERT INTO quotes VALUES (1,DEFAULT,'draft',ROW('a',1));
+INSERT INTO payments VALUES (3)});
+check_payment($sub, 'drift', 3);
+my $offset = -s $sub->logfile;
+publish(q{
+BEGIN;
+UPDATE quotes SET qty=6 WHERE id=1;
+INSERT INTO quotes VALUES (2,8,'done',ROW('b',2));
+INSERT INTO payments VALUES (4);
+COMMIT});
+$sub->wait_for_log(qr/violates check constraint "small"/, $offset);
+$sub->poll_query_until('postgres', "SELECT NOT subenabled FROM pg_subscription WHERE subname='drift'")
+  or die 'subscription did not stop';
+my $rows = 'SELECT id,qty,status,(detail).code,price FROM quotes ORDER BY id';
+is(target($rows), '1|3|draft|a|6', 'DEP-01.blocked transaction rolled back');
+is(target('SELECT max(id) FROM payments'), '3', 'later payment has not arrived');
+target(q{
+SET pg_ddlsync.allow_subscriber_ddl = on;
+ALTER TABLE quotes DROP CONSTRAINT small, ALTER COLUMN qty SET DEFAULT 3;
+ALTER SUBSCRIPTION drift ENABLE});
+check_payment($sub, 'drift', 4);
+publish('INSERT INTO quotes(id) VALUES (3); INSERT INTO payments VALUES (5)');
+check_payment($sub, 'drift', 5);
+is(target($rows), "1|6|draft|a|12\n2|8|done|b|16\n3|3|||6",
+	'DEP-01.retry historical, retried and new rows have matching generated values');
+is(target($rows), publish($rows), 'same data after repair');
+is(target($quotes), publish($quotes), 'same definitions after repair');
+
+$sub->stop;
+$pub->stop;
+done_testing();

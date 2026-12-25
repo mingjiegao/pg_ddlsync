@@ -51,7 +51,10 @@ sub check_values
 	my $cases = join(' ', map {
 		"WHEN $_ THEN (($values[$_ - 1])::$type)::text"
 	} 1 .. @values);
-	my $sql = "SELECT id, v::text IS NOT DISTINCT FROM CASE id $cases END FROM $table ORDER BY id";
+	my $sql = qq{
+SELECT id, pg_typeof(v) = pg_typeof(NULL::$type)
+       AND v::text IS NOT DISTINCT FROM CASE id $cases END
+FROM $table ORDER BY id};
 	my $expected = join("\n", map { "$_|t" } 1 .. @values);
 	is($a->query_safe($sql), $expected, "publisher $type values");
 	is($b->query_safe($sql), $expected, "subscriber $type values");
@@ -77,7 +80,8 @@ sub exercise
 	plan skip_all => 'XML requires libxml'
 	  if $type eq 'xml' && !check_pg_config('#define USE_LIBXML 1');
 	my $column = "v $type DEFAULT $first";
-	my $table = register_table($path, $key, $path eq 'TYPE-02' ? '' : ", $column");
+	my $add = $path eq 'TYPE-02' || $path eq 'TYPE-05';
+	my $table = register_table($path, $key, $add ? '' : ", $column");
 	my @old = ($first);
 	if ($cast{target})
 	{
@@ -90,7 +94,7 @@ sub exercise
 SELECT format_type(atttypid, atttypmod), attcollation::regcollation, pg_get_expr(adbin, adrelid)
 FROM pg_attribute JOIN pg_attrdef ON adrelid = attrelid AND adnum = attnum
 WHERE attrelid = '$table'::regclass AND attname = 'v'};
-	if ($path eq 'TYPE-02')
+	if ($add)
 	{
 		is($b->query_safe("SELECT id FROM $table"), '1', 'row predates the column');
 		$a->query_safe("ALTER TABLE $table ADD COLUMN $column");
@@ -134,7 +138,7 @@ WHERE attrelid = '$table'::regclass AND attname = 'v'};
 	$a->query_safe("INSERT INTO $table VALUES ($id, DEFAULT), ($id+1, $other), ($id+2, NULL)");
 	progress();
 	check_values($table, $type, @old, $first, $other, 'NULL');
-	if ($path eq 'TYPE-02')
+	if ($add)
 	{
 		$a->query_safe("ALTER TABLE $table ALTER COLUMN v SET DEFAULT $other");
 		progress();
@@ -148,7 +152,7 @@ WHERE attrelid = '$table'::regclass AND attname = 'v'};
 }
 
 # Each ordinary type uses both registration and ADD COLUMN with historical rows.
-my @types = (
+my @general = (
 	['bigint', 'bigint', '3000000000', '-4294967297'],
 	['bit', 'bit(4)', "B'1010'", "B'0000'"],
 	['varbit', 'bit varying(9)', "B'010'", "B'101101'"],
@@ -189,7 +193,9 @@ my @types = (
 	['txid-snapshot', 'txid_snapshot', "'10:20:10,13'", "'21:23:22'"],
 	['uuid', 'uuid', "'00000000-0000-4000-8000-000000000001'",
 	 "'00000000-0000-4000-8000-000000000002'"],
-	['xml', 'xml', "'<x>one</x>'", "'<x>two</x>'"],
+	['xml', 'xml', "'<x>one</x>'", "'<x>two</x>'"]);
+
+my @types = (@general,
 	['array', 'integer[]', 'ARRAY[1,NULL,3]', "'{}'"],
 	['composite', 'point_pair', 'ROW(5,7)::point_pair', 'ROW(3,1)::point_pair'],
 	['domain', 'price', '10.92', '1223.43'],
@@ -214,6 +220,54 @@ for my $spec (@types)
 		subtest "$path.$spec->[0]" => sub { exercise($path, @$spec) };
 	}
 }
+
+# Historical rows, new writes and a change of default at type boundaries.
+for my $spec (
+	['negative-scale', 'numeric(4,-2)', '1250', '-1549'],
+	['numeric-special', 'numeric', "'NaN'", "'-Infinity'"],
+	['float-special', 'double precision', "'Infinity'", "'NaN'"],
+	['date-special', 'date', "'-infinity'", "'infinity'"],
+	['timestamp-special', 'timestamp', "'infinity'", "'-infinity'"],
+	['dst-fold', 'timestamptz', "'2025-11-02 01:30-04'", "'2025-11-02 01:30 America/New_York'"],
+	['dst-gap', 'timestamptz', "'2025-03-09 01:59:59-05'", "'2025-03-09 02:00 America/New_York'"],
+	['bounds', 'integer[]', "'[-1:1]={9,NULL,7}'", "'[3:4]={NULL,1}'"],
+	['nested', 'integer[]', "'{{1,NULL},{NULL,4}}'", "'{{NULL,NULL},{3,4}}'"],
+	['unbounded', 'daterange', "'(,2024-01-01)'", "'[2024-01-01,)'"],
+	['empty', 'int4range', "'empty'", "'(,)'"],
+	['disjoint', 'int4multirange', "'{(,0),[10,)}'", "'{}'"],
+	# Keep ADD defaults small enough for pg_attribute.attmissingval. Store
+	# full payloads with explicit writes and a subsequent SET DEFAULT.
+	['large-bytea', 'bytea', "decode('ff00','hex')", "decode(repeat('00ff',524288),'hex')"],
+	['large-xml', 'xml', "'<empty/>'", "xmlelement(name payload, repeat('x',1048576))"])
+{
+	subtest "TYPE-05.$spec->[0]" => sub { exercise('TYPE-05', @$spec) };
+}
+
+subtest 'TYPE-06.uuidv7' => sub {
+	$a->query_safe(q{
+CREATE TABLE app.tickets (id uuid PRIMARY KEY DEFAULT uuidv7(), label text);
+RESET ROLE;
+SELECT ddlsync.register_table('app.tickets');
+SET ROLE merchant;
+INSERT INTO app.tickets (label) VALUES ('old')});
+	progress();
+	rejected('ALTER TABLE app.tickets ADD COLUMN token uuid DEFAULT uuidv7()', '0A000');
+	$a->query_safe(q{
+ALTER TABLE app.tickets ADD COLUMN token uuid;
+ALTER TABLE app.tickets ALTER COLUMN token SET DEFAULT uuidv7();
+INSERT INTO app.tickets (label) VALUES ('new');
+UPDATE app.tickets SET label = 'updated' WHERE label = 'old'});
+	progress();
+	my $rows = 'SELECT id, label, token FROM app.tickets ORDER BY label';
+	my $versions = q{
+SELECT label, uuid_extract_version(id), CASE WHEN token IS NULL THEN 0 ELSE uuid_extract_version(token) END
+FROM app.tickets ORDER BY label};
+	is($a->query_safe($versions), "new|7|7\nupdated|7|0", 'old row retains a NULL token');
+	is($b->query_safe($rows), $a->query_safe($rows), 'identical generated keys and tokens');
+	$a->query_safe("DELETE FROM app.tickets WHERE label = 'updated'");
+	progress();
+	is($b->query_safe($versions), 'new|7|7', 'delete found the original UUID key');
+};
 
 # Serial declarations generate a sequence and NOT NULL rather than a constant.
 for my $spec (['smallserial', 'smallint', 32767], ['serial', 'integer', 50000],
@@ -285,6 +339,9 @@ for my $spec (
 # PostgreSQL rejects overflow and missing assignment casts. pg_ddlsync also
 # rejects conversions that depend on the session time zone for old rows.
 for my $spec (
+	['cidr-length', 'cidr', "'192.0.2.0/24'", 'char(8)', '22001'],
+	['inet-length', 'inet', "'192.0.2.3/24'", 'char(8)', '22001'],
+	['xml-length', 'xml', "'<x>12</x>'", 'char(8)', '22001'],
 	['length', 'varchar(16)', "'long'", 'varchar(3)', '22001'],
 	['overflow', 'bigint', '3000000000', 'integer', '22003'],
 	['precision', 'numeric(12,2)', '123456.78', 'numeric(5,2)', '22003'],
@@ -298,6 +355,45 @@ for my $spec (
 	subtest "CAST-02.$key" => sub {
 		exercise('CAST-02', $key, $type, $first, $first,
 			target => $target, state => $state);
+	};
+}
+
+# Cover every directed assignment or implicit cast between the general-purpose
+# types. Use SQL aliases from the same examples as the registration tests.
+my $types_sql = join(', ', map { "('$_->[0]', pg_typeof(NULL::$_->[1]))" } @general);
+my @casts = split /\n/, $a->query_safe(qq{
+WITH types(name, id) AS (VALUES $types_sql)
+SELECT s.name, t.name FROM pg_cast c
+JOIN types s ON s.id = c.castsource
+JOIN types t ON t.id = c.casttarget
+WHERE c.castcontext IN ('i', 'a') AND s.id <> t.id
+ORDER BY 1, 2});
+is(scalar @casts, 77, 'PostgreSQL 19 general-purpose cast directions');
+
+# Pick values representable on both sides, including narrower destinations.
+my %sample = map { $_->[0] => [@$_[1..3]] } @general;
+$sample{$_}->[1] = 7 for qw(integer bigint);
+$sample{char}->[0] = 'char(32)';
+$sample{varchar}->[0] = 'varchar(32)';
+$sample{varbit}->[1] = "B'1010'";
+$sample{macaddr8}->[1] = "'08:00:2b:ff:fe:01:02:03'";
+$sample{path}->[1] = "'((1,2),(3,4),(3,1))'";
+my %stable = map { $_ => 1 } qw(
+	integer-money bigint-money numeric-money money-numeric
+	date-timestamptz time-timetz timestamp-timestamptz
+	timestamptz-date timestamptz-time timestamptz-timestamp timestamptz-timetz);
+
+for my $edge (@casts)
+{
+	my ($from, $to) = split /\|/, $edge;
+	my $key = "$from-$to";
+	my ($type, $first, $other) = @{$sample{$from}};
+	my ($target, undef, $next) = @{$sample{$to}};
+	my $path = $stable{$key} ? 'CAST-04' : 'CAST-03';
+	subtest "$path.$key" => sub {
+		exercise($path, $key, $type, $first, $stable{$key} ? $other : $next,
+			target => $target, converted => "($first)::$type",
+			state => $stable{$key} ? '0A000' : undef);
 	};
 }
 
