@@ -32,7 +32,41 @@ ALTER TABLE orders ADD COLUMN qty int DEFAULT 3;
 INSERT INTO orders(id) VALUES (7)});
 $cluster->wait_for_catchup('from_source');
 is($cluster->safe_psql('target', 'SELECT * FROM orders'), '7|3',
-	'DDL and data reach a database cloned from the publisher');
+	'REC-06.template-clone DDL and data reach the renamed, restarted clone');
 is($cluster->safe_psql('postgres', 'SELECT DISTINCT origin_node FROM ddlsync.ddl_channel'),
 	$source, 'published events carry the SQL-visible node identity');
+
+# A physical standby must take over the existing origin, including its
+# registrations. Quiesce the local subscriber before the physical backup.
+$cluster->safe_psql('target', 'ALTER SUBSCRIPTION from_source DISABLE');
+$cluster->poll_query_until('postgres', q{
+SELECT NOT active FROM pg_replication_slots WHERE slot_name = 'from_source'})
+  or die 'local subscriber still active';
+$cluster->backup('physical');
+my $standby = PostgreSQL::Test::Cluster->new('standby');
+$standby->init_from_backup($cluster, 'physical', has_streaming => 1);
+$standby->start;
+$cluster->wait_for_catchup($standby);
+is($standby->safe_psql('postgres', $identity), $source,
+	'physical standby keeps the publisher identity');
+$cluster->stop;
+$standby->promote;
+is($standby->safe_psql('postgres', $identity), $source,
+	'REC-06.promoted-physical-standby promotion keeps the original identity');
+
+# Slots do not travel in a base backup. Reconnect the matching target
+# using a fresh slot on the promoted database before the next migration.
+$standby->safe_psql('postgres',
+	"SELECT pg_create_logical_replication_slot('from_source', 'pgoutput')");
+my $new_conn = $standby->connstr . ' dbname=postgres';
+$standby->safe_psql('target', "ALTER SUBSCRIPTION from_source CONNECTION '$new_conn'");
+$standby->safe_psql('target', 'ALTER SUBSCRIPTION from_source ENABLE');
+$standby->wait_for_catchup('from_source');
+$standby->safe_psql('postgres', q{
+ALTER TABLE orders ADD COLUMN price int DEFAULT 8;
+INSERT INTO orders VALUES (8, 4, 12)});
+$standby->wait_for_catchup('from_source');
+is($standby->safe_psql('target', 'SELECT * FROM orders ORDER BY id'), "7|3|8\n8|4|12",
+	'old and new rows use the next migration on the promoted publisher');
+$standby->stop;
 done_testing();
