@@ -651,8 +651,8 @@ is( $node_c->safe_psql('postgres', $greenfield_sig_query),
 # Test orthogonal lifecycle paths on app.dyn_tbl:
 # 1) Pre-existing empty table on node_b in SUBREL_STATE_UNKNOWN (no REFRESH PUBLICATION)
 #    auto-attaches to SUBREL_STATE_READY while cascading auto-create to node_c;
-# 2) Dynamic publication removal (pubs == NIL -> silent DDL skip) & re-addition;
-# 3) unregister_table stops DDL tracking while preserving native DML replication!
+# 2) unregister_table stops DDL tracking and allows publication removal;
+# 3) re-adding a publication resumes native DML replication.
 $node_b->safe_psql('postgres',
 	"CREATE TABLE app.dyn_tbl (id int PRIMARY KEY, v text)");
 $node_a->safe_psql(
@@ -660,16 +660,16 @@ $node_a->safe_psql(
 CREATE TABLE app.dyn_tbl (id int PRIMARY KEY, v text);
 ALTER PUBLICATION p_orders ADD TABLE app.dyn_tbl;
 SELECT ddlsync.register_table('app.dyn_tbl');
-
--- Temporarily remove app.dyn_tbl from all business publications (pubs == NIL):
--- local COMMENT must not emit any ddl_channel event or fail
-ALTER PUBLICATION p_orders DROP TABLE app.dyn_tbl;
-COMMENT ON TABLE app.dyn_tbl IS 'local_only_while_unpublished';
-
--- Re-add to publication: incremental DDL routing immediately resumes
-ALTER PUBLICATION p_orders ADD TABLE app.dyn_tbl;
 ALTER TABLE app.dyn_tbl ADD COLUMN extra int DEFAULT 7;
 SELECT ddlsync.unregister_table('app.dyn_tbl');
+});
+$node_a->wait_for_catchup('sub_ab');
+$node_b->wait_for_catchup('sub_bc');
+
+$node_a->safe_psql('postgres', q{
+ALTER PUBLICATION p_orders DROP TABLE app.dyn_tbl;
+COMMENT ON TABLE app.dyn_tbl IS 'local_only_while_unpublished';
+ALTER PUBLICATION p_orders ADD TABLE app.dyn_tbl;
 });
 $node_a->wait_for_catchup('sub_ab');
 $node_b->wait_for_catchup('sub_bc');
@@ -678,7 +678,7 @@ is( $node_c->safe_psql(
 		'postgres',
 		"SELECT obj_description('app.dyn_tbl'::regclass, 'pg_class') IS NULL"),
 	't',
-	'DDL executed while registered table had zero publications (pubs == NIL) was cleanly skipped'
+	'a local comment after unregistration stays on the publisher'
 );
 
 # Native DML continues replicating after unregister_table, while local DDL is unlocked!
@@ -691,7 +691,7 @@ $node_b->wait_for_catchup('sub_bc');
 
 is($node_c->safe_psql('postgres', "SELECT id, v, extra FROM app.dyn_tbl"),
 	'1|still_dml|9',
-	'SUBREL_STATE_UNKNOWN empty attach on node_b, dynamic pub re-add DDL, and post-unregister DML all succeeded'
+	'empty attach on node_b and DDL before unregistration allow DML after reattachment'
 );
 
 # Allowed publication operations while p_orders has registered tables

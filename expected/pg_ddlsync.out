@@ -171,9 +171,10 @@ ALTER PUBLICATION p_ddl RENAME TO p_ddl_moved;
 ERROR:  cannot rename publication "p_ddl"
 DROP PUBLICATION p_ddl;
 ERROR:  cannot drop publication "p_ddl" while pg_ddlsync is installed
--- Business publications remain freely manageable by the user
+-- A subscription uses the original publication name to match DDL events
 ALTER PUBLICATION p_biz RENAME TO p_biz_renamed;
-ALTER PUBLICATION p_biz_renamed RENAME TO p_biz;
+ERROR:  change to publication "p_biz" would leave registered table "app.sales" without a replication route
+HINT:  Keep a publication covering this table in each subscription, or call ddlsync.unregister_table() and wait for replay first.
 CREATE TABLE app.extra (id int PRIMARY KEY);
 ALTER PUBLICATION p_biz ADD TABLE app.extra;
 SELECT ddlsync.register_table('app.extra');
