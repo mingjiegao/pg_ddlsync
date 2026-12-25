@@ -163,6 +163,12 @@ typedef struct DDLEvent
 	const char *sql;
 } DDLEvent;
 
+typedef struct PublicationRoute
+{
+	Oid			relid;
+	List	   *names;
+} PublicationRoute;
+
 typedef struct AlterTablePreInfo
 {
 	TupleDesc	desc;
@@ -195,6 +201,7 @@ typedef struct DDLCommand
 	AlterTablePreInfo *alter;
 	List	   *indexes;
 	List	   *prune;
+	List	   *routes;
 	const char *publication;
 } DDLCommand;
 
@@ -412,7 +419,7 @@ check_core_objects(Oid channel, Oid registry)
 		RelationGetForm(regrel)->relam != HEAP_TABLE_AM_OID ||
 		regrel->trigdesc != NULL ||
 		RelationGetDescr(regrel)->natts != 2 ||
-		TupleDescAttr(RelationGetDescr(regrel), 0)->atttypid != OIDOID)
+		TupleDescAttr(RelationGetDescr(regrel), 0)->atttypid != REGCLASSOID)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("invalid ddlsync.managed_tables definition")));
@@ -561,7 +568,7 @@ relation_is_empty(Relation rel)
 static void
 registry_add_relid(Oid relid)
 {
-	Oid			argtypes[1] = {OIDOID};
+	Oid			argtypes[1] = {REGCLASSOID};
 	Datum		values[1] = {ObjectIdGetDatum(relid)};
 	bool		prev = ddlsync_internal;
 
@@ -1354,45 +1361,64 @@ relation_pubnames(Oid relid, bool validate)
 
 	foreach(lc, relation_all_puboids(relid))
 	{
-		Publication *pub = GetPublication(lfirst_oid(lc));
+		Oid			pubid = lfirst_oid(lc);
+		char	   *name;
 
 		if (validate)
+		{
+			Publication *pub = GetPublication(pubid);
+
 			check_publication_member(relid, pub);
-		if (strcmp(pub->name, DDLSYNC_PUBLICATION) != 0)
-			names = lappend(names, pstrdup(pub->name));
+			name = pub->name;
+		}
+		else
+			name = get_publication_name(pubid, false);
+		if (strcmp(name, DDLSYNC_PUBLICATION) != 0)
+			names = lappend(names, name);
 	}
 	return names;
 }
 
-/* Enforce the same rules when a publication changes after registration. */
-static void
-check_publication_tables(const char *pubname, Oid registry)
+/* Explicit membership can use the registry index even on a large publisher. */
+static List *
+managed_publication_members(Oid registry, Publication *pub, bool include_implicit)
 {
-	Publication *pub = GetPublicationByName(pubname, false);
+	List	   *members = NIL;
 	ListCell   *lc;
 
-	if (pub->pubgencols_type == PUBLISH_GENCOLS_STORED)
+	if (include_implicit && (pub->alltables || is_schema_publication(pub->oid)))
 	{
-		/* The option also applies to schema and all-tables publications. */
 		foreach(lc, read_managed_relids(registry))
 		{
 			Oid			relid = lfirst_oid(lc);
 
 			if (list_member_oid(relation_all_puboids(relid), pub->oid))
-				check_publication_member(relid, pub);
+				members = lappend_oid(members, relid);
 		}
 	}
 	else if (!pub->alltables)
 	{
-		/* Only explicit members can have filters or column lists. */
 		foreach(lc, GetIncludedPublicationRelations(pub->oid, PUBLICATION_PART_ROOT))
 		{
 			Oid			relid = lfirst_oid(lc);
 
 			if (is_managed_relid(registry, relid))
-				check_publication_member(relid, pub);
+				members = lappend_oid(members, relid);
 		}
 	}
+	return members;
+}
+
+/* Only stored generated columns need checking on implicit members. */
+static void
+check_publication_tables(const char *pubname, Oid registry)
+{
+	Publication *pub = GetPublicationByName(pubname, false);
+	bool		stored = pub->pubgencols_type == PUBLISH_GENCOLS_STORED;
+	ListCell   *lc;
+
+	foreach(lc, managed_publication_members(registry, pub, stored))
+		check_publication_member(lfirst_oid(lc), pub);
 }
 
 /*
@@ -1465,6 +1491,21 @@ str_list_member(List *list, const char *str)
 			return true;
 	}
 	return false;
+}
+
+static const char *
+common_publication(List *names, List *pubs)
+{
+	ListCell   *lc;
+
+	foreach(lc, names)
+	{
+		const char *name = lfirst(lc);
+
+		if (str_list_member(pubs, name))
+			return name;
+	}
+	return NULL;
 }
 
 static void
@@ -1692,6 +1733,31 @@ lookup_ddl_operation(const char *op_name)
 	return DDL_UNSUPPORTED;
 }
 
+/*
+ * Take core's heap lock before checking registration, avoiding an upgrade
+ * during replay. For an index rename or a comment on an index or constraint,
+ * keep the heap stable and let ProcessUtility lock the dependent object.
+ */
+static LOCKMODE
+replay_heap_lockmode(Node *stmt)
+{
+	if (IsA(stmt, AlterTableStmt))
+		return AlterTableGetLockLevel(castNode(AlterTableStmt, stmt)->cmds);
+	if (IsA(stmt, IndexStmt))
+		return ShareLock;		/* only non-concurrent builds are emitted */
+	if (IsA(stmt, CommentStmt))
+	{
+		ObjectType	type = castNode(CommentStmt, stmt)->objtype;
+
+		return type == OBJECT_INDEX || type == OBJECT_TABCONSTRAINT
+			? AccessShareLock : ShareUpdateExclusiveLock;
+	}
+	if (IsA(stmt, RenameStmt) &&
+		castNode(RenameStmt, stmt)->renameType == OBJECT_INDEX)
+		return AccessShareLock;
+	return AccessExclusiveLock;
+}
+
 static void
 apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 			const char *op_name)
@@ -1777,6 +1843,7 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 			table_close(subrel, NoLock);
 		}
 
+		LockRelationOid(registry, RowExclusiveLock);
 		forward_pubs = relation_pubnames(relid, true);
 		if (needs_mapping)
 		{
@@ -1803,8 +1870,8 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 	{
 		List	   *stmts = raw_parser(event->sql, RAW_PARSE_DEFAULT);
 		RawStmt    *raw;
-		Oid			nspoid = get_namespace_oid(event->schema, false);
-		Oid			relid = get_relname_relid(event->table, nspoid);
+		RangeVar   *target;
+		Oid			relid;
 		XLogRecPtr	lsn;
 
 		if (list_length(stmts) != 1)
@@ -1812,13 +1879,15 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 					 errmsg("pg_ddlsync event must contain exactly one DDL command")));
 
+		raw = linitial_node(RawStmt, stmts);
+		target = makeRangeVar(pstrdup(event->schema), pstrdup(event->table), -1);
+		relid = RangeVarGetRelid(target, replay_heap_lockmode(raw->stmt), true);
 		if (!OidIsValid(relid))
 			ereport(ERROR,
 					(errcode(ERRCODE_UNDEFINED_TABLE),
 					 errmsg("table \"%s.%s\" does not exist on subscriber",
 							event->schema, event->table)));
 
-		LockRelationOid(relid, AccessExclusiveLock);
 		if (!is_managed_relid(registry, relid))
 			ereport(ERROR,
 					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
@@ -1832,7 +1901,6 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 							event->schema, event->table)));
 
 		forward_pubs = relation_pubnames(relid, false);
-		raw = linitial_node(RawStmt, stmts);
 		if (IsA(raw->stmt, AlterTableStmt))
 		{
 			foreach_node(AlterTableCmd, cmd, castNode(AlterTableStmt, raw->stmt)->cmds)
@@ -2046,6 +2114,7 @@ typedef struct ReadyStream
 {
 	pid_t		pid;
 	NameData	slot;
+	List	   *pubs;
 } ReadyStream;
 
 /*
@@ -2090,44 +2159,6 @@ stream_publications(const ReadyStream *stream)
 }
 
 static bool
-check_publication_coverage(const ReadyStream *streams, int count, List *table_pubs)
-{
-	bool		covered = false;
-	int			i;
-
-	for (i = 0; i < count; i++)
-	{
-		List	   *pubs = stream_publications(&streams[i]);
-		ListCell   *lc;
-
-		if (pubs == NIL)
-			ereport(ERROR,
-					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-					 errmsg("cannot verify publications for logical replication slot \"%s\"",
-							NameStr(streams[i].slot)),
-					 errhint("Enable track_activities on the publisher and ensure track_activity_query_size can hold the full START_REPLICATION command. Reconnect the subscriber and retry.")));
-
-		foreach(lc, table_pubs)
-		{
-			const char *pub = lfirst(lc);
-
-			if (!str_list_member(pubs, pub))
-				continue;
-			if (!str_list_member(pubs, DDLSYNC_PUBLICATION))
-				ereport(ERROR,
-						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-						 errmsg("logical replication slot \"%s\" streams publication \"%s\" without \"%s\"",
-								NameStr(streams[i].slot), pub, DDLSYNC_PUBLICATION),
-						 errhint("Set streaming = off and add p_ddl to the same subscription. Wait for replication to resume and retry.")));
-			covered = true;
-			break;
-		}
-	}
-
-	return covered;
-}
-
-static bool
 find_walsnd_state_by_pid(pid_t target_pid, WalSndState *state_out)
 {
 	int			i;
@@ -2158,18 +2189,16 @@ find_walsnd_state_by_pid(pid_t target_pid, WalSndState *state_out)
 /*
  * Verify that all pgoutput logical replication slots in the current database
  * are persistent, active, and streaming, and no new logical walsender in the
- * current database is in the pre-slot startup window. A diagnostic may
- * have no downstream route. Registration requires at least one match.
+ * current database is in the pre-slot startup window.
  */
-static bool
-check_replication_streams(List *table_pubs, bool require_match)
+static ReadyStream *
+ready_replication_streams(int *count)
 {
 	ReadyStream *streams;
 	int			ready_slots = 0;
 	bool		has_unready_walsnd = false;
 	char		unready_slot[NAMEDATALEN] = {0};
 	int			i;
-	bool		covered;
 
 	/* Never allocate, parse commands or raise errors under the slot lock. */
 	streams = palloc_array(ReadyStream, max_replication_slots);
@@ -2223,13 +2252,6 @@ check_replication_streams(List *table_pubs, bool require_match)
 						unready_slot),
 				 errhint("Wait until all subscriptions are enabled, synced, and streaming, then retry.")));
 
-	if (require_match && ready_slots == 0 && !has_unready_walsnd)
-		ereport(ERROR,
-				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-				 errmsg("no ready logical replication slot found in database \"%s\"",
-						get_database_name(MyDatabaseId)),
-				 errhint("Create the subscription and wait until it is streaming before calling ddlsync.register_table().")));
-
 	if (!has_unready_walsnd)
 	{
 		for (i = 0; i < max_wal_senders; i++)
@@ -2266,7 +2288,52 @@ check_replication_streams(List *table_pubs, bool require_match)
 						get_database_name(MyDatabaseId)),
 				 errhint("Wait for subscription setup and initial table sync to finish, then retry.")));
 
-	covered = check_publication_coverage(streams, ready_slots, table_pubs);
+	for (i = 0; i < ready_slots; i++)
+	{
+		streams[i].pubs = stream_publications(&streams[i]);
+		if (streams[i].pubs == NIL)
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("cannot verify publications for logical replication slot \"%s\"",
+							NameStr(streams[i].slot)),
+					 errhint("Enable track_activities on the publisher and ensure track_activity_query_size can hold the full START_REPLICATION command. Reconnect the subscriber and retry.")));
+	}
+	*count = ready_slots;
+	return streams;
+}
+
+/* A diagnostic may have no downstream route. Registration requires a match. */
+static bool
+check_replication_streams(List *table_pubs, bool require_match)
+{
+	int			count;
+	ReadyStream *streams = ready_replication_streams(&count);
+	bool		covered = false;
+	int			i;
+
+	if (require_match && count == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("no ready logical replication slot found in database \"%s\"",
+						get_database_name(MyDatabaseId)),
+				 errhint("Create the subscription and wait until it is streaming before calling ddlsync.register_table().")));
+
+	for (i = 0; i < count; i++)
+	{
+		List	   *pubs = streams[i].pubs;
+		const char *pub = common_publication(table_pubs, pubs);
+
+		if (!pub)
+			continue;
+		if (!str_list_member(pubs, DDLSYNC_PUBLICATION))
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("logical replication slot \"%s\" streams publication \"%s\" without \"%s\"",
+							NameStr(streams[i].slot), pub, DDLSYNC_PUBLICATION),
+					 errhint("Set streaming = off and add p_ddl to the same subscription. Wait for replication to resume and retry.")));
+		covered = true;
+	}
+
 	pfree(streams);
 	if (require_match && !covered)
 		ereport(ERROR,
@@ -2318,6 +2385,7 @@ open_table_for_reg_op(Oid relid, const char *fnname,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("cannot call %s on a subscriber database", fnname)));
 
+	LockRelationOid(registry, RowExclusiveLock);
 	rel = table_open(relid, AccessExclusiveLock);
 
 	if (relid == *channel_out || relid == registry)
@@ -3089,6 +3157,7 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 	List	   *dropped_defaults = NIL;
 	List	   *attached_cons = NIL;
 	List	   *other_constraints = NIL;
+	StringInfo	type_sql = NULL;
 	bool		has_ri = false;
 	ListCell   *lc;
 	SysScanDesc scan;
@@ -3158,7 +3227,7 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 			has_ri = true;
 	}
 
-	/* Phase 2: Pre-type-change drops (DROP COLUMN, DROP EXPRESSION, DROP IDENTITY, DROP DEFAULT, DROP NOT NULL) */
+	/* Phase 2: Emit drops and collect type changes. */
 	foreach(lc, alter->cmds)
 	{
 		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
@@ -3209,9 +3278,37 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 
 			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
 		}
+		else if (cmd->subtype == AT_AlterColumnType)
+		{
+			AttrNumber	attnum = get_attnum(relid, cmd->name);
+			Form_pg_attribute att;
+
+			if (!AttributeNumberIsValid(attnum))
+				elog(ERROR, "altered column \"%s\" not found", cmd->name);
+			att = TupleDescAttr(desc, attnum - 1);
+
+			if (type_sql == NULL)
+			{
+				type_sql = makeStringInfo();
+				appendStringInfo(type_sql, "ALTER TABLE ONLY %s.%s ",
+								 quote_identifier(schema), quote_identifier(table));
+			}
+			else
+				appendStringInfoString(type_sql, ", ");
+			appendStringInfo(type_sql, "ALTER COLUMN %s TYPE %s",
+							 quote_identifier(cmd->name),
+							 format_type_safe(att->atttypid, att->atttypmod));
+			append_nondefault_collation(att, type_sql);
+		}
 	}
 
-	/* Phase 3: ADD COLUMN and ALTER COLUMN TYPE */
+	/*
+	 * Phase 3: PostgreSQL rebuilds shared constraints after all type changes
+	 * and resolves new generated columns against the resulting types.
+	 */
+	if (type_sql)
+		emit_event(channel, DDL_EXEC, schema, table, pubnames, type_sql->data);
+
 	foreach(lc, alter->cmds)
 	{
 		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
@@ -3236,24 +3333,6 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 							 quote_identifier(schema),
 							 quote_identifier(table));
 			format_column_def(rel, att, &sql);
-			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql.data);
-		}
-		else if (cmd->subtype == AT_AlterColumnType)
-		{
-			AttrNumber	attnum = get_attnum(relid, cmd->name);
-			Form_pg_attribute att;
-			StringInfoData sql;
-
-			if (!AttributeNumberIsValid(attnum))
-				elog(ERROR, "altered column \"%s\" not found", cmd->name);
-			att = TupleDescAttr(desc, attnum - 1);
-			initStringInfo(&sql);
-			appendStringInfo(&sql, "ALTER TABLE ONLY %s.%s ALTER COLUMN %s TYPE %s",
-							 quote_identifier(schema),
-							 quote_identifier(table),
-							 quote_identifier(cmd->name),
-							 format_type_safe(att->atttypid, att->atttypmod));
-			append_nondefault_collation(att, &sql);
 			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql.data);
 		}
 	}
@@ -3600,6 +3679,95 @@ finish_rename(DDLCommand *cmd)
 	emit_command(cmd, DDL_EXEC, sql);
 }
 
+/*
+ * A subscription follows publication names. Remember the old
+ * routes only for commands that can remove members or names. Serialize
+ * removals with each other and with registration so two transactions can't
+ * each rely on a route the other is about to remove.
+ */
+static void
+remember_publication_routes(DDLCommand *cmd, List *publications)
+{
+	ListCell   *lc;
+
+	LockRelationOid(cmd->registry, ShareRowExclusiveLock);
+	if (list_length(publications) == 1)
+	{
+		Publication *pub = GetPublicationByName(linitial(publications), false);
+
+		cmd->prune = managed_publication_members(cmd->registry, pub, true);
+	}
+	else
+		cmd->prune = read_managed_relids(cmd->registry);
+
+	foreach(lc, cmd->prune)
+	{
+		Oid			relid = lfirst_oid(lc);
+		List	   *names = relation_pubnames(relid, false);
+		PublicationRoute *route;
+
+		if (!names || (publications && !common_publication(names, publications)))
+			continue;
+		route = palloc_object(PublicationRoute);
+		route->relid = relid;
+		route->names = names;
+		cmd->routes = lappend(cmd->routes, route);
+	}
+}
+
+/* Let core resolve schema membership and ALL TABLES exclusions first. */
+static void
+check_publication_routes(DDLCommand *cmd)
+{
+	ReadyStream *streams = NULL;
+	int			count = 0;
+	ListCell   *lc;
+
+	foreach(lc, cmd->routes)
+	{
+		PublicationRoute *route = lfirst(lc);
+		List	   *names = relation_pubnames(route->relid, false);
+		List	   *retained = NIL;
+		const char *removed = NULL;
+		ListCell   *pc;
+		int			i;
+
+		foreach(pc, route->names)
+		{
+			char	   *name = lfirst(pc);
+
+			if (str_list_member(names, name))
+				retained = lappend(retained, name);
+			else
+				removed = name;
+		}
+		if (!removed || !is_managed_relid(cmd->registry, route->relid))
+			continue;
+
+		/* A surviving publication must reach every affected stream. */
+		if (retained && !streams)
+			streams = ready_replication_streams(&count);
+		for (i = 0; i < count; i++)
+		{
+			const char *previous = common_publication(streams[i].pubs, route->names);
+
+			if (previous && !common_publication(streams[i].pubs, retained))
+			{
+				removed = previous;
+				break;
+			}
+		}
+		if (!retained || i < count)
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("change to publication \"%s\" would leave registered table \"%s.%s\" without a replication route",
+							removed, get_namespace_name(get_rel_namespace(route->relid)),
+							get_rel_name(route->relid)),
+					 i < count ? errdetail("Logical replication slot \"%s\" would lose coverage.", NameStr(streams[i].slot)) : 0,
+					 errhint("Keep a publication covering this table in each subscription, or call ddlsync.unregister_table() and wait for replay first.")));
+	}
+}
+
 static void
 prepare_rename(DDLCommand *cmd, RenameStmt *r)
 {
@@ -3621,10 +3789,13 @@ prepare_rename(DDLCommand *cmd, RenameStmt *r)
 	}
 	if (r->renameType == OBJECT_PUBLICATION)
 	{
-		if (strcmp(strVal((Node *) r->object), DDLSYNC_PUBLICATION) == 0)
+		char	   *name = strVal(r->object);
+
+		if (strcmp(name, DDLSYNC_PUBLICATION) == 0)
 			ereport(ERROR,
 					(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
 					 errmsg("cannot rename publication \"%s\"", DDLSYNC_PUBLICATION)));
+		remember_publication_routes(cmd, list_make1(name));
 		return;
 	}
 
@@ -3663,7 +3834,8 @@ prepare_drop_owned(DDLCommand *cmd, DropOwnedStmt *drop)
 	ListCell   *lc;
 	List	   *roles = NIL;
 
-	cmd->prune = read_managed_relids(cmd->registry);
+	/* DROP OWNED can remove publications owned by any of these roles. */
+	remember_publication_routes(cmd, NIL);
 	foreach(lc, drop->roles)
 	{
 		Oid			roleid = get_rolespec_oid(lfirst_node(RoleSpec, lc), true);
@@ -3740,6 +3912,7 @@ prepare_drop_relation(DDLCommand *cmd, DropStmt *drop)
 static void
 prepare_drop(DDLCommand *cmd, DropStmt *drop)
 {
+	List	   *publications = NIL;
 	ListCell   *lc;
 
 	if (drop->removeType == OBJECT_TABLE || drop->removeType == OBJECT_INDEX)
@@ -3778,7 +3951,11 @@ prepare_drop(DDLCommand *cmd, DropStmt *drop)
 					(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
 					 errmsg("cannot drop publication \"%s\" while pg_ddlsync is installed",
 							DDLSYNC_PUBLICATION)));
+		else
+			publications = lappend(publications, strVal(lfirst(lc)));
 	}
+	if (publications)
+		remember_publication_routes(cmd, publications);
 }
 
 static void
@@ -3922,6 +4099,61 @@ prepare_publication(DDLCommand *cmd, const char *name, bool all_tables,
 	cmd->after = finish_publication;
 }
 
+/*
+ * Publications cannot belong to extensions. A full pg_dump therefore
+ * declares p_ddl and its member separately after CREATE EXTENSION has
+ * already installed both. Accept only those two redundant declarations.
+ */
+static bool
+is_redundant_channel_declaration(Node *stmt, DDLCommand *cmd)
+{
+	Oid			pubid;
+
+	if (IsA(stmt, CreatePublicationStmt))
+	{
+		CreatePublicationStmt *cp = castNode(CreatePublicationStmt, stmt);
+		DefElem    *opt;
+
+		if (strcmp(cp->pubname, DDLSYNC_PUBLICATION) != 0 ||
+			cp->for_all_tables || cp->for_all_sequences ||
+			cp->pubobjects || list_length(cp->options) != 1)
+			return false;
+		opt = linitial_node(DefElem, cp->options);
+		if (strcmp(opt->defname, "publish") != 0 ||
+			opt->arg == NULL || !IsA(opt->arg, String) ||
+			strcmp(strVal(opt->arg), "insert") != 0)
+			return false;
+	}
+	else if (IsA(stmt, AlterPublicationStmt))
+	{
+		AlterPublicationStmt *ap = castNode(AlterPublicationStmt, stmt);
+		PublicationObjSpec *spec;
+		PublicationTable *pt;
+
+		if (strcmp(ap->pubname, DDLSYNC_PUBLICATION) != 0 ||
+			ap->action != AP_AddObjects || ap->options ||
+			ap->for_all_tables || ap->for_all_sequences ||
+			list_length(ap->pubobjects) != 1)
+			return false;
+		spec = linitial_node(PublicationObjSpec, ap->pubobjects);
+		pt = spec->pubtable;
+		if (spec->pubobjtype != PUBLICATIONOBJ_TABLE || !pt ||
+			pt->except || pt->whereClause || pt->columns || pt->relation->inh ||
+			!pt->relation->schemaname ||
+			RangeVarGetRelid(pt->relation, AccessShareLock, true) != cmd->channel)
+			return false;
+	}
+	else
+		return false;
+
+	pubid = get_publication_oid(DDLSYNC_PUBLICATION, false);
+	LockDatabaseObject(PublicationRelationId, pubid, 0, AccessShareLock);
+	if (!object_ownercheck(PublicationRelationId, pubid, GetUserId()))
+		aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_PUBLICATION, DDLSYNC_PUBLICATION);
+	check_core_objects(cmd->channel, cmd->registry);
+	return true;
+}
+
 /* Commands that may modify a read-only parse tree. */
 static bool
 needs_private_tree(Node *stmt)
@@ -3998,6 +4230,8 @@ prepare_utility(DDLCommand *cmd, Node *stmt)
 					ereport(ERROR,
 							(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
 							 errmsg("invalid pg_ddlsync channel publication")));
+				if (ap->action == AP_SetObjects || ap->action == AP_DropObjects)
+					remember_publication_routes(cmd, list_make1(ap->pubname));
 				prepare_publication(cmd, ap->pubname, ap->for_all_tables, &ap->pubobjects);
 				break;
 			}
@@ -4033,6 +4267,12 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 		cmd.registry = ddlsync_registry_oid();
 		if (OidIsValid(cmd.channel) && OidIsValid(cmd.registry))
 		{
+			if (is_redundant_channel_declaration(pstmt->utilityStmt, &cmd))
+			{
+				if (qc)
+					SetQueryCompletion(qc, CreateCommandTag(pstmt->utilityStmt), 0);
+				return;
+			}
 			if (readOnlyTree && needs_private_tree(pstmt->utilityStmt))
 			{
 				pstmt = copyObject(pstmt);
@@ -4049,10 +4289,13 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 		standard_ProcessUtility(pstmt, queryString, readOnlyTree, context,
 								params, queryEnv, dest, qc);
 
-	if (cmd.after != NULL)
+	if (cmd.after != NULL || cmd.routes)
 	{
 		CommandCounterIncrement();
-		cmd.after(&cmd);
+		if (cmd.after != NULL)
+			cmd.after(&cmd);
+		if (cmd.routes)
+			check_publication_routes(&cmd);
 	}
 }
 

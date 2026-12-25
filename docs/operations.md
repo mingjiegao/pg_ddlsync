@@ -67,6 +67,17 @@ The [schema report](#compare-definitions) compares the identity mode, start, inc
 
 Replicated rows carry their assigned IDs. They do not advance the local sequence. The extension leaves `RESTART` and live counters local. If a new identity bound excludes the subscriber's current counter, PostgreSQL needs a valid value to apply the change. In that case the subscriber restarts at the new definition's start value. Check sequence positions before allowing local inserts after a failover.
 
+### Switch writers on PostgreSQL 19
+
+Keep the subscriber free of local writes. PostgreSQL copies sequence counters on request. After **each** copy, use the [subscription query](#before-registration) to confirm every expected sequence appears with state `r`.
+
+1. On the publisher, run `CREATE PUBLICATION p_seq FOR ALL SEQUENCES;` once. This includes **all persistent sequences in the database**, even unrelated ones. Before copying, check `pg_publication_sequences` for `p_seq`. Each sequence must have a matching name and definition on the subscriber and be safe to overwrite.
+2. On the subscriber, run `ALTER SUBSCRIPTION sub_demo ADD PUBLICATION p_seq;` for the initial copy. After later registrations replay, run `ALTER SUBSCRIPTION sub_demo REFRESH PUBLICATION;` to discover new sequences. This can also copy new tables. Existing counters stay unchanged.
+3. Stop writes, DDL and sequence use on the publisher. Drain sessions holding cached values. Verify the last published transaction arrived, then run `ALTER SUBSCRIPTION sub_demo REFRESH SEQUENCES;` on the subscriber to copy all known counters again.
+4. Compare `last_value` and `is_called` on both nodes for each sequence, e.g. `SELECT last_value, is_called FROM public.orders_id_seq;`. Check for conflicts with manually assigned IDs. Run `ALTER SUBSCRIPTION sub_demo DISABLE;`, wait for apply to stop and redirect writes. Keep the old writer offline.
+
+If the publisher is unavailable, refresh cannot recover its counters. Keep writes paused until the old writer is isolated, missing rows reconciled and safe next values established from trusted records. Deleted rows and reserved values can make `max(id)` misleading.
+
 ## Compare definitions
 
 Wait for catch-up and avoid concurrent DDL. Each node supplies an independent, read-only snapshot. Compare only tables that belong on both nodes, especially with selective fan-out.
@@ -99,6 +110,27 @@ FROM public.invoice WHERE id IN (1, 2) ORDER BY id;
 ```
 
 A corrected default changes future inserts. Check for earlier backfill differences even if the reports now match.
+
+## Restore a publisher
+
+A full `pg_dump` includes registered tables by qualified name and preserves registration timestamps. PostgreSQL resolves the names to the new local OIDs. The dump omits historical channel rows. Restoring creates a new origin ID. The extension accepts the two redundant declarations of the insert-only `p_ddl` channel emitted by `pg_dump`.
+
+For a planned cutover, pause DDL and writes on the old publisher and let the subscriber catch up. Keep the old writer fenced. Install the matching build and preload it on the destination server. Restore into an empty database with the required roles in place.
+
+```sh
+pg_dump -Fc -d "$PUBLISHER" -f publisher.dump
+pg_restore --exit-on-error -d "$RESTORED" publisher.dump
+```
+
+Compare the following list on both publishers, then [check publication membership](#existing-databases) and [compare definitions](#compare-definitions) with the subscriber.
+
+```sql
+SELECT relid::text, registered_at FROM ddlsync.managed_tables ORDER BY 1;
+```
+
+Logical slots do not move with a dump. Establish a new subscription to the restored publisher with the same business publications and `p_ddl`. Use `copy_data = false` only if all target rows and schemas already match the backup. If writes continued past the backup or the target differs, reconcile the data first. Verify the [recovered link](#verify-the-recovered-link) before allowing application traffic.
+
+Older dumps that omitted registrations cannot recover them automatically. Compare against an independent inventory and register missing tables after verifying the data and subscription mappings.
 
 ## Recover replication
 

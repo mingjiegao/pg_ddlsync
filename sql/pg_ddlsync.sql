@@ -138,9 +138,8 @@ DROP SCHEMA ddlsync;
 ALTER PUBLICATION p_ddl RENAME TO p_ddl_moved;
 DROP PUBLICATION p_ddl;
 
--- Business publications remain freely manageable by the user
+-- A subscription uses the original publication name to match DDL events
 ALTER PUBLICATION p_biz RENAME TO p_biz_renamed;
-ALTER PUBLICATION p_biz_renamed RENAME TO p_biz;
 
 CREATE TABLE app.extra (id int PRIMARY KEY);
 ALTER PUBLICATION p_biz ADD TABLE app.extra;

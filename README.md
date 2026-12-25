@@ -154,7 +154,7 @@ For day-to-day checks, [inspect replication](./tools/status.sql), [compare schem
 | `ddlsync.check_downstream(target_table regclass)` | Check outgoing replication coverage for a table on this node. |
 | `ddlsync.unregister_table(target_table regclass)` | Stop DDL tracking for `target_table` across publisher and subscribers without altering publications or interrupting native DML replication. |
 | `ddlsync.local_node_id()` | Return the replication origin ID. A database cloned from a template gets its own ID. A physical standby retains the original ID. |
-| `ddlsync.managed_tables` | Local metadata registry `(relid oid PRIMARY KEY, registered_at timestamptz)` of tracked tables. |
+| `ddlsync.managed_tables` | Local metadata registry `(relid regclass PRIMARY KEY, registered_at timestamptz)` of tracked tables. A [full database backup](./docs/operations.md#restore-a-publisher) preserves registrations by name. |
 | `ddlsync.ddl_channel` | Channel table (`USING ddlsync_am`) published through the insert-only publication `p_ddl`. Terminal subscribers consume events without storing local channel rows. |
 
 ### GUC Parameters (`PGC_SUSET`)
@@ -171,7 +171,9 @@ With the default settings, at least one active `pgoutput` stream must subscribe 
 
 The publisher checks the active senders' `START_REPLICATION` commands before writing the registry or channel. Keep `track_activities` enabled and allow enough space in `track_activity_query_size` for the full command, including long publication lists. If any sender's publication list cannot be verified, registration fails with the slot name and a configuration hint. Recheck coverage when changing subscriptions after registration.
 
-When removing publications with `DROP PUBLICATION` or `SET PUBLICATION`, keep the default refresh so PostgreSQL can verify the remaining table mappings. You can remove a redundant publication. To remove the last route for a registered table, unregister it on the publisher first and wait for the change to reach every subscriber. Before reattaching a populated table, reconcile its data and schema. Use `copy_data = false` only when both already match.
+On the publisher, each subscriber must keep at least one of its current publications covering the registered table. Renaming a publication also removes its old name. To replace a route, add the new publication to the affected subscriptions first and wait for streaming. If a slot is offline or its publications cannot be verified, reconnect it before removing the redundant route.
+
+On the subscriber, keep the default refresh when removing publications so PostgreSQL can verify the remaining table mappings. To remove the last route, call `ddlsync.unregister_table('app.orders')` on the publisher and wait for every subscriber to apply it. Before reattaching a populated table, reconcile its data and schema. Use `copy_data = false` only when both already match.
 
 ### Adding a subscriber to a registered table
 
@@ -218,11 +220,13 @@ After accidental data loss, check `confl_update_missing` in `pg_stat_subscriptio
 
 Registration and unregistration take an exclusive lock on the target table until commit. DDL waiting on that table checks the latest committed registration after taking its lock, including in a `REPEATABLE READ` or `SERIALIZABLE` transaction. DDL on unrelated tables can proceed independently. The channel takes a `RowExclusiveLock` when an event is written.
 
+On the subscriber, ordinary index builds can proceed alongside readers. Writes to the indexed table can still wait. A table rewrite that needs an exclusive lock can delay later transactions on the same subscription.
+
 ## Supported DDL Matrix
 
-You can change or remove a `serial` default before registration and use `SET DEFAULT NULL` on a registered column. [Identity sequence settings](./docs/operations.md#defaults-and-sequences) replicate with the column definition. Each node keeps its own sequence counter.
+You can change or remove a `serial` default before registration and use `SET DEFAULT NULL` on a registered column. [Identity sequence settings](./docs/operations.md#defaults-and-sequences) replicate with the column definition. Each node keeps its own sequence counter. [Synchronize counters before switching writers](./docs/operations.md#switch-writers-on-postgresql-19).
 
-Use `ADD CONSTRAINT ... UNIQUE USING INDEX` or `PRIMARY KEY USING INDEX` to attach an existing unique index on both nodes. A multi-action `ALTER TABLE` can also reuse the name of a constraint removed by `DROP COLUMN`.
+Use `ADD CONSTRAINT ... UNIQUE USING INDEX` or `PRIMARY KEY USING INDEX` to attach an existing unique index on both nodes. A multi-action `ALTER TABLE` can also reuse the name of a constraint removed by `DROP COLUMN`. Related type changes replay together before new generated columns, in either input order.
 
 On a registered table with existing rows, `ADD COLUMN` backfills and implicit `ALTER COLUMN ... TYPE` conversions must be immutable. Both nodes evaluate these expressions independently. For example, `DEFAULT now()` can produce different timestamps, and converting `date` to `timestamptz` depends on the session time zone. The check includes defaults inherited from domains.
 

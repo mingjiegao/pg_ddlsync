@@ -155,6 +155,14 @@ CREATE SUBSCRIPTION sub_bc
     PUBLICATION p_ddl, p_down;
 });
 
+# Logical apply may commit asynchronously on the relay. Its last written
+# WAL position can still precede a commit already acknowledged to node_a.
+sub wait_for_cascade
+{
+	$node_a->wait_for_catchup('sub_ab');
+	$node_b->wait_for_catchup('sub_bc', 'replay', $node_b->lsn('insert'));
+}
+
 # node_d starts as a pre-existing native subscription WITHOUT p_ddl (brownfield pipeline!),
 # then upgrades online via ALTER SUBSCRIPTION ... SET (streaming = off) + ADD PUBLICATION p_ddl!
 $node_d->safe_psql(
@@ -236,8 +244,7 @@ DELETE FROM usr.accounts WHERE username = 'bob';
 INSERT INTO app.shared_dict VALUES ('currency', 'USD');
 });
 
-$node_a->wait_for_catchup('sub_ab');
-$node_b->wait_for_catchup('sub_bc');
+wait_for_cascade();
 $node_a->wait_for_catchup('sub_ad_users');
 
 is($node_c->safe_psql('postgres', "SELECT count(*) FROM ddlsync.managed_tables"),
@@ -262,8 +269,7 @@ $node_a->safe_psql(
 ALTER TABLE usr.accounts ADD COLUMN region text DEFAULT 'global';
 INSERT INTO usr.accounts (username, tier, region) VALUES ('carol', 'vip', 'apac');
 });
-$node_a->wait_for_catchup('sub_ab');
-$node_b->wait_for_catchup('sub_bc');
+wait_for_cascade();
 $node_a->wait_for_catchup('sub_ad_users');
 
 is( $node_d->safe_psql(
@@ -300,8 +306,7 @@ END;
 $$;
 });
 
-$node_a->wait_for_catchup('sub_ab');
-$node_b->wait_for_catchup('sub_bc');
+wait_for_cascade();
 
 is( $node_c->safe_psql(
 		'postgres',
@@ -388,8 +393,7 @@ INSERT INTO app.sales_orders (code, price, qty, sub_total, rebate, note)
 VALUES ('ORD-05', 100, 4, 400, 25, 'renamed_table_row');
 });
 
-$node_a->wait_for_catchup('sub_ab');
-$node_b->wait_for_catchup('sub_bc');
+wait_for_cascade();
 
 is( $node_c->safe_psql(
 		'postgres',
@@ -415,8 +419,7 @@ is( $node_c->safe_psql(
 
 # Verify native TRUNCATE works seamlessly on registered tables
 $node_a->safe_psql('postgres', "TRUNCATE app.audit_events");
-$node_a->wait_for_catchup('sub_ab');
-$node_b->wait_for_catchup('sub_bc');
+wait_for_cascade();
 is($node_c->safe_psql('postgres', "SELECT count(*) FROM app.audit_events"),
 	'0', 'TRUNCATE on registered table replicated cleanly');
 
@@ -507,8 +510,7 @@ $node_a->safe_psql(
 INSERT INTO "App Mixed"."Order Line V2" ("select", sku) VALUES ('paid', 'SKU-100');
 });
 
-$node_a->wait_for_catchup('sub_ab');
-$node_b->wait_for_catchup('sub_bc');
+wait_for_cascade();
 
 is( $node_c->safe_psql(
 		'postgres', q{
@@ -551,8 +553,7 @@ $node_a->safe_psql(
 SET pg_ddlsync.enabled = off;
 COMMENT ON TABLE "App Mixed"."Order Line V2" IS 'local_bypass_only';
 });
-$node_a->wait_for_catchup('sub_ab');
-$node_b->wait_for_catchup('sub_bc');
+wait_for_cascade();
 
 is($node_c->safe_psql('postgres', "SELECT to_regclass('app.ri_switch')"),
 	'', 'DROP TABLE IF EXISTS cascaded cleanly across A -> B -> C');
@@ -569,8 +570,7 @@ is( $node_c->safe_psql(
 my $long_comment = join('', map { sprintf("chunk_%04d_", $_) } (1 .. 1100));
 $node_a->safe_psql('postgres',
 	"COMMENT ON TABLE app.sales_orders IS '$long_comment'");
-$node_a->wait_for_catchup('sub_ab');
-$node_b->wait_for_catchup('sub_bc');
+wait_for_cascade();
 
 is( $node_c->safe_psql(
 		'postgres',
@@ -616,8 +616,7 @@ BEGIN;
   INSERT INTO greenfield.invoices (code, qty, memo) VALUES ('INV-3', 3, 'same_tx');
 COMMIT;
 });
-$node_a->wait_for_catchup('sub_ab');
-$node_b->wait_for_catchup('sub_bc');
+wait_for_cascade();
 
 is( $node_c->safe_psql(
 		'postgres',
@@ -651,8 +650,8 @@ is( $node_c->safe_psql('postgres', $greenfield_sig_query),
 # Test orthogonal lifecycle paths on app.dyn_tbl:
 # 1) Pre-existing empty table on node_b in SUBREL_STATE_UNKNOWN (no REFRESH PUBLICATION)
 #    auto-attaches to SUBREL_STATE_READY while cascading auto-create to node_c;
-# 2) Dynamic publication removal (pubs == NIL -> silent DDL skip) & re-addition;
-# 3) unregister_table stops DDL tracking while preserving native DML replication!
+# 2) unregister_table stops DDL tracking and allows publication removal;
+# 3) re-adding a publication resumes native DML replication.
 $node_b->safe_psql('postgres',
 	"CREATE TABLE app.dyn_tbl (id int PRIMARY KEY, v text)");
 $node_a->safe_psql(
@@ -660,25 +659,23 @@ $node_a->safe_psql(
 CREATE TABLE app.dyn_tbl (id int PRIMARY KEY, v text);
 ALTER PUBLICATION p_orders ADD TABLE app.dyn_tbl;
 SELECT ddlsync.register_table('app.dyn_tbl');
-
--- Temporarily remove app.dyn_tbl from all business publications (pubs == NIL):
--- local COMMENT must not emit any ddl_channel event or fail
-ALTER PUBLICATION p_orders DROP TABLE app.dyn_tbl;
-COMMENT ON TABLE app.dyn_tbl IS 'local_only_while_unpublished';
-
--- Re-add to publication: incremental DDL routing immediately resumes
-ALTER PUBLICATION p_orders ADD TABLE app.dyn_tbl;
 ALTER TABLE app.dyn_tbl ADD COLUMN extra int DEFAULT 7;
 SELECT ddlsync.unregister_table('app.dyn_tbl');
 });
-$node_a->wait_for_catchup('sub_ab');
-$node_b->wait_for_catchup('sub_bc');
+wait_for_cascade();
+
+$node_a->safe_psql('postgres', q{
+ALTER PUBLICATION p_orders DROP TABLE app.dyn_tbl;
+COMMENT ON TABLE app.dyn_tbl IS 'local_only_while_unpublished';
+ALTER PUBLICATION p_orders ADD TABLE app.dyn_tbl;
+});
+wait_for_cascade();
 
 is( $node_c->safe_psql(
 		'postgres',
 		"SELECT obj_description('app.dyn_tbl'::regclass, 'pg_class') IS NULL"),
 	't',
-	'DDL executed while registered table had zero publications (pubs == NIL) was cleanly skipped'
+	'a local comment after unregistration stays on the publisher'
 );
 
 # Native DML continues replicating after unregister_table, while local DDL is unlocked!
@@ -686,12 +683,11 @@ $node_a->safe_psql('postgres',
 	"INSERT INTO app.dyn_tbl (id, v, extra) VALUES (1, 'still_dml', 9)");
 $node_a->safe_psql('postgres',
 	"CREATE INDEX CONCURRENTLY idx_dyn_unlocked ON app.dyn_tbl (v)");
-$node_a->wait_for_catchup('sub_ab');
-$node_b->wait_for_catchup('sub_bc');
+wait_for_cascade();
 
 is($node_c->safe_psql('postgres', "SELECT id, v, extra FROM app.dyn_tbl"),
 	'1|still_dml|9',
-	'SUBREL_STATE_UNKNOWN empty attach on node_b, dynamic pub re-add DDL, and post-unregister DML all succeeded'
+	'empty attach on node_b and DDL before unregistration allow DML after reattachment'
 );
 
 # Allowed publication operations while p_orders has registered tables
@@ -709,8 +705,7 @@ pass('publication option and owner updates coexist cleanly with registered table
 # DROP TABLE on registered tables cleans up across A -> B -> C
 $node_a->safe_psql('postgres', "DROP TABLE app.sales_orders");
 $node_a->safe_psql('postgres', "DROP TABLE app.audit_events");
-$node_a->wait_for_catchup('sub_ab');
-$node_b->wait_for_catchup('sub_bc');
+wait_for_cascade();
 
 is($node_c->safe_psql('postgres', "SELECT to_regclass('app.sales_orders')"),
 	'', 'DROP TABLE cascaded cleanly across A -> B -> C');
