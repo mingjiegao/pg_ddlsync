@@ -24,7 +24,6 @@
 #include "catalog/objectaddress.h"
 #include "catalog/partition.h"
 #include "catalog/pg_am_d.h"
-#include "catalog/pg_collation_d.h"
 #include "catalog/pg_constraint.h"
 #include "catalog/pg_depend.h"
 #include "catalog/pg_extension.h"
@@ -741,15 +740,23 @@ push_ddlsync_sql_settings(void)
 	return nestlevel;
 }
 
+/*
+ * Use the same type spelling for registration checks, CREATE TABLE and ALTER.
+ * COLLATE "default" can override a domain's own non-default collation.
+ */
 static char *
-format_type_safe(Oid typid, int32 typmod)
+format_column_type(Form_pg_attribute att)
 {
 	int			nestlevel = push_ddlsync_search_path();
 	char	   *res = NULL;
 
 	PG_TRY();
 	{
-		res = format_type_with_typemod(typid, typmod);
+		res = format_type_with_typemod(att->atttypid, att->atttypmod);
+		if (OidIsValid(att->attcollation) &&
+			att->attcollation != get_typcollation(att->atttypid))
+			res = psprintf("%s COLLATE %s", res,
+						   generate_collation_name(att->attcollation));
 	}
 	PG_FINALLY();
 	{
@@ -865,28 +872,6 @@ build_replica_identity_sql(Relation rel, const char *schema, const char *table)
 	return NULL;
 }
 
-static void
-append_nondefault_collation(Form_pg_attribute att, StringInfo buf)
-{
-	if (OidIsValid(att->attcollation) &&
-		att->attcollation != DEFAULT_COLLATION_OID &&
-		att->attcollation != get_typcollation(att->atttypid))
-	{
-		int			nestlevel = push_ddlsync_search_path();
-
-		PG_TRY();
-		{
-			appendStringInfo(buf, " COLLATE %s",
-							 generate_collation_name(att->attcollation));
-		}
-		PG_FINALLY();
-		{
-			AtEOXact_GUC(false, nestlevel);
-		}
-		PG_END_TRY();
-	}
-}
-
 /* Resolve local OIDs to SQL names before comparing expressions across nodes. */
 static char *
 generation_expression(Relation rel, AttrNumber attnum)
@@ -971,8 +956,7 @@ format_column_def(Relation rel, Form_pg_attribute att, StringInfo buf)
 {
 	appendStringInfo(buf, "%s %s",
 					 quote_identifier(NameStr(att->attname)),
-					 format_type_safe(att->atttypid, att->atttypmod));
-	append_nondefault_collation(att, buf);
+					 format_column_type(att));
 
 	if (att->attidentity != '\0')
 		append_identity_clause(buf, rel, att, NIL);
@@ -1010,7 +994,7 @@ build_column_signature(Relation rel, const char *expected, bool byte_lengths)
 			continue;
 		appendStringInfo(&sig, "%s:%s:%d:%c;",
 						 NameStr(att->attname),
-						 format_type_safe(att->atttypid, att->atttypmod),
+						 format_column_type(att),
 						 att->attnotnull ? 1 : 0,
 						 att->attgenerated ? att->attgenerated : '-');
 	}
@@ -1055,7 +1039,8 @@ layout_mismatch:
 			(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 			 errmsg("subscriber table \"%s.%s\" column layout does not match publisher",
 					get_namespace_name(RelationGetNamespace(rel)),
-					RelationGetRelationName(rel))));
+					RelationGetRelationName(rel)),
+			 errhint("Compare column names, types, collations, nullability and generation modes before retrying.")));
 }
 
 static SysScanDesc
@@ -1108,7 +1093,7 @@ append_owned_sequences(Oid relid, const char *schema, const char *table,
 
 		seqname = quote_qualified_identifier(schema, get_rel_name(seqid));
 		appendStringInfo(ddl, "; CREATE SEQUENCE %s AS %s", seqname,
-						 format_type_safe(typid, -1));
+						 format_type_be_qualified(typid));
 		append_sequence_options(ddl, seqid, NIL);
 		appendStringInfo(post, "; ALTER SEQUENCE %s OWNED BY %s.%s.%s",
 						 seqname, quote_identifier(schema), quote_identifier(table),
@@ -3297,8 +3282,7 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 				appendStringInfoString(type_sql, ", ");
 			appendStringInfo(type_sql, "ALTER COLUMN %s TYPE %s",
 							 quote_identifier(cmd->name),
-							 format_type_safe(att->atttypid, att->atttypmod));
-			append_nondefault_collation(att, type_sql);
+							 format_column_type(att));
 		}
 	}
 

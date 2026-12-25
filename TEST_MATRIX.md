@@ -5,7 +5,7 @@
 | What I want to do | Start here |
 | --- | --- |
 | Install, connect, or adopt existing tables | [First use](#first-use) |
-| Plan a migration or find out which changes stay local | [Schema changes](#schema-changes) |
+| Plan a migration or find out which changes stay local | [Schema changes](#schema-changes) · [Data types and conversions](#data-types-and-conversions) |
 | Deploy while applications are reading and writing | [Transactions and concurrency](#transactions-and-concurrency) |
 | Change who receives a table or stop tracking it | [Subscriptions and routing](#subscriptions-and-routing) |
 | Diagnose a problem, restore a backup, or switch writers | [Operations and recovery](#operations-and-recovery) |
@@ -143,6 +143,14 @@ These rows specify additional combinations. They do not multiply the entire grid
 | MIX-12 | P1 | Add a generated column to a publication that would also send stored generated values, or enable that publication option later. | registration, change-column, change-publication | **Reject** the incompatible operation. Retry with generated values computed locally. |
 | MIX-13 | P1 | Run routine local administration on A. | owner, grants, statistics, compression, vacuum, reindex, cluster | **Local**. Verify the intended local effect and unchanged business definitions and rows on B. |
 | MIX-14 | P1 | Attempt a restricted change on a tracked table. | set-schema, set-unlogged, add-serial, foreign-key, exclusion, deferrable, concurrent-index-create, concurrent-index-drop, cascade-drop | **Reject**. The table and dependent objects remain usable. Run concurrent-index requests outside a transaction. |
+
+### Data types and conversions
+
+Use matching type definitions on both nodes. Choose values that distinguish the old and new behavior. Compare typed values as well as the column definition. For a change on populated tables check an old row, a new row and an independent payment.
+
+| ID | Priority | Starting point and user action | Run | Expected result |
+| --- | --- | --- | --- | --- |
+| DOMAIN-01 | P0 | In UTF-8 databases with C locale, define a text domain with `pg_unicode_fast`. Override it with `COLLATE "default"` during registration, column addition or type conversion. For `inherit`, leave the domain collation unchanged. Add a stored column computing `lower(name)`. | register, add, convert, inherit | **Sync**. Verify the effective collation and the computed value for an old and a new name starting with É. Only the inherited rule lowercases É to é. |
 
 ## Transactions and concurrency
 

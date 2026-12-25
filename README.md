@@ -193,6 +193,8 @@ Registration supports different database encodings when PostgreSQL can convert a
 
 When registering a table that already exists on a subscriber, pg_ddlsync compares the SQL expressions for stored and virtual generated columns. If the expressions differ, replay stops before the subscriber registers the table or forwards the event. Correct the column named in the error on the subscriber and retry the original transaction. If the subscription disabled itself on error, enable it again after the correction.
 
+Keep domain definitions, collations and database locale settings consistent across nodes. An explicit `COLLATE "default"` on a domain column overrides the domain's own collation. If the column was replicated by an earlier build, [compare the column definitions](docs/operations.md#compare-definitions) and check existing generated values on both nodes. A new build does not recalculate old rows.
+
 Keep the definitions of referenced functions consistent across nodes. The check compares the expressions that call those functions and does not inspect their bodies.
 
 ### Local TRUNCATE on a subscriber

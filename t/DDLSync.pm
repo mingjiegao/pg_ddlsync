@@ -11,9 +11,9 @@ our @EXPORT_OK = qw(node subscribe);
 
 sub node
 {
-	my ($name, $sql) = @_;
+	my ($name, $sql, @options) = @_;
 	my $node = PostgreSQL::Test::Cluster->new($name);
-	$node->init(allows_streaming => 'logical');
+	$node->init(allows_streaming => 'logical', @options);
 	$node->append_conf('postgresql.conf',
 		"shared_preload_libraries = 'pg_ddlsync'");
 	$node->start;
