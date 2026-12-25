@@ -1692,6 +1692,31 @@ lookup_ddl_operation(const char *op_name)
 	return DDL_UNSUPPORTED;
 }
 
+/*
+ * Take core's heap lock before checking registration, avoiding an upgrade
+ * during replay. For an index rename or a comment on an index or constraint,
+ * keep the heap stable and let ProcessUtility lock the dependent object.
+ */
+static LOCKMODE
+replay_heap_lockmode(Node *stmt)
+{
+	if (IsA(stmt, AlterTableStmt))
+		return AlterTableGetLockLevel(castNode(AlterTableStmt, stmt)->cmds);
+	if (IsA(stmt, IndexStmt))
+		return ShareLock;		/* only non-concurrent builds are emitted */
+	if (IsA(stmt, CommentStmt))
+	{
+		ObjectType	type = castNode(CommentStmt, stmt)->objtype;
+
+		return type == OBJECT_INDEX || type == OBJECT_TABCONSTRAINT
+			? AccessShareLock : ShareUpdateExclusiveLock;
+	}
+	if (IsA(stmt, RenameStmt) &&
+		castNode(RenameStmt, stmt)->renameType == OBJECT_INDEX)
+		return AccessShareLock;
+	return AccessExclusiveLock;
+}
+
 static void
 apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 			const char *op_name)
@@ -1803,8 +1828,8 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 	{
 		List	   *stmts = raw_parser(event->sql, RAW_PARSE_DEFAULT);
 		RawStmt    *raw;
-		Oid			nspoid = get_namespace_oid(event->schema, false);
-		Oid			relid = get_relname_relid(event->table, nspoid);
+		RangeVar   *target;
+		Oid			relid;
 		XLogRecPtr	lsn;
 
 		if (list_length(stmts) != 1)
@@ -1812,13 +1837,15 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 					 errmsg("pg_ddlsync event must contain exactly one DDL command")));
 
+		raw = linitial_node(RawStmt, stmts);
+		target = makeRangeVar(pstrdup(event->schema), pstrdup(event->table), -1);
+		relid = RangeVarGetRelid(target, replay_heap_lockmode(raw->stmt), true);
 		if (!OidIsValid(relid))
 			ereport(ERROR,
 					(errcode(ERRCODE_UNDEFINED_TABLE),
 					 errmsg("table \"%s.%s\" does not exist on subscriber",
 							event->schema, event->table)));
 
-		LockRelationOid(relid, AccessExclusiveLock);
 		if (!is_managed_relid(registry, relid))
 			ereport(ERROR,
 					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
@@ -1832,7 +1859,6 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 							event->schema, event->table)));
 
 		forward_pubs = relation_pubnames(relid, false);
-		raw = linitial_node(RawStmt, stmts);
 		if (IsA(raw->stmt, AlterTableStmt))
 		{
 			foreach_node(AlterTableCmd, cmd, castNode(AlterTableStmt, raw->stmt)->cmds)

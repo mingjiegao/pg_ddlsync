@@ -1,0 +1,66 @@
+# Copyright (c) 2026, PostgreSQL Global Development Group
+
+use strict;
+use warnings FATAL => 'all';
+use Test::More;
+use t::DDLSync qw(node subscribe);
+
+my $pub = node('pub', 'CREATE PUBLICATION p_biz FOR ALL TABLES');
+my $sub = node('sub');
+subscribe($pub, $sub, 's');
+
+$pub->safe_psql('postgres', q{
+CREATE TABLE orders (id int PRIMARY KEY, qty int);
+CREATE TABLE payments (id int PRIMARY KEY);
+SELECT ddlsync.register_table('orders');
+SELECT ddlsync.register_table('payments');
+INSERT INTO orders VALUES (1, 2);
+ALTER TABLE orders ADD CONSTRAINT positive CHECK (qty > 0) NOT VALID;
+});
+$pub->wait_for_catchup('s');
+
+my $reader = $sub->background_psql('postgres');
+$reader->query_safe('BEGIN; SELECT * FROM orders');
+my $pid = $reader->query_safe('SELECT pg_backend_pid()');
+
+$pub->safe_psql('postgres', q{
+CREATE INDEX qty_idx ON orders(qty);
+ALTER INDEX qty_idx RENAME TO orders_qty;
+COMMENT ON INDEX orders_qty IS 'lookup';
+COMMENT ON TABLE orders IS 'sales';
+COMMENT ON COLUMN orders.qty IS 'units';
+COMMENT ON CONSTRAINT positive ON orders IS 'minimum';
+ALTER TABLE orders VALIDATE CONSTRAINT positive;
+INSERT INTO payments VALUES (1);
+ALTER TABLE orders ADD COLUMN note text;
+INSERT INTO orders VALUES (2, 3, 'after');
+});
+
+# Wait for a real conflict, then inspect catalogs without joining the lock
+# queue. Only ADD COLUMN should wait, after the payment has committed.
+$sub->poll_query_until('postgres', qq{
+SELECT EXISTS (
+    SELECT FROM pg_locks l JOIN pg_stat_subscription s USING (pid)
+    WHERE s.subname = 's' AND l.relation = 'orders'::regclass
+      AND NOT l.granted AND l.mode = 'AccessExclusiveLock'
+      AND $pid = ANY(pg_blocking_pids(l.pid)))})
+  or die 'ADD COLUMN did not wait for the subscriber reader';
+is($sub->safe_psql('postgres', 'SELECT id FROM payments'), '1',
+	'unrelated writes reach the subscriber while the reader is active');
+is($sub->safe_psql('postgres', q{
+SELECT obj_description(to_regclass('orders_qty'), 'pg_class'),
+       obj_description(conrelid, 'pg_class'), col_description(conrelid, 2),
+       obj_description(oid, 'pg_constraint'), convalidated
+FROM pg_constraint WHERE conrelid = 'orders'::regclass AND conname = 'positive'}),
+	'lookup|sales|units|minimum|t',
+	'index build, rename, comments and validation coexist with the reader');
+
+$reader->query_safe('COMMIT');
+$reader->quit;
+$pub->wait_for_catchup('s');
+is($sub->safe_psql('postgres', 'SELECT note FROM orders WHERE id = 2'),
+	'after', 'ADD COLUMN and its dependent write finish after the reader commits');
+
+$sub->stop;
+$pub->stop;
+done_testing();
