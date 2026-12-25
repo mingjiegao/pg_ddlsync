@@ -296,6 +296,7 @@ Use the [operations guide](docs/operations.md) as the operator's playbook. After
 | LOAD-01 | P2 | Register and alter 1,000 tables with 20 initial rows and one post-change row per table. | base | **Sync**. Check the expected inventory, all 21 rows per table and each new definition. Report elapsed time and lag. |
 | LOAD-02 | P2 | Insert 100,000 rows → add a column → insert another 100,000 in the same transaction. | commit, rollback | **Sync** both row shapes or **Undo** everything. Compare keys and values for both batches. |
 | LOAD-03 | P2 | Run 20,000 single-row transactions from eight clients during migrations. | fan-out, cascade | Compare committed keys, values, indexes and errors at each destination. Record writer latency and time to catch up after writes stop. |
+| LOAD-04 | P2 | Run four writers during repeated default changes and index rebuilds. Pause one subscriber, observe a payment on a live subscriber, then resume the paused one. | soak | **Sync** the backlog and final payment. Verify every increment, row, registration, column, default and index. Check for apply errors and missing updates. Record latency, WAL, storage, I/O and catch-up times. |
 
 ## Case examples
 
@@ -343,7 +344,7 @@ Verify that B also defines `DEFAULT 10` and `NOT NULL`. A row sent with 10 does 
 
 ## Checking routine coverage
 
-CI checks routine coverage after the full test suite succeeds. To reproduce it locally after a successful full `make check`, run `perl tools/check_matrix.pl` from the extension directory. For a separate build tree, pass its `tmp_check/log` directory as the argument. The command compares P0 and P1 IDs with passing TAP descriptions. It reports missing IDs and unknown names. The full matrix requires a PostgreSQL build with libxml. Without it, TAP skips XML and the checker reports the two missing IDs.
+CI checks routine coverage after the full test suite succeeds. To reproduce it locally after a successful full `make check`, run `perl tools/check_matrix.pl` from the extension directory. For a separate build tree, pass its `tmp_check/log` directory as the argument. The command compares P0 and P1 IDs with passing TAP descriptions. It reports missing IDs and unknown names. The full matrix requires a PostgreSQL build with libxml. Without it, TAP skips XML and the checker reports missing XML IDs.
 
 To run the P2 workloads as well, use the following commands from the PostgreSQL source root. The load suite reports timings in the TAP log. Compare results on equivalent machines. There is no fixed latency threshold.
 
@@ -353,6 +354,20 @@ PG_DDLSYNC_LOAD=1 make -C contrib/pg_ddlsync check
 ```
 
 An ID can appear on several assertions. It counts once. Review the observations in the test against the row before claiming coverage. A matching label alone cannot establish that the test checks the right result.
+
+### Sustained writes and delayed delivery
+
+`LOAD-04.soak` defaults to six seconds of writes, two direct subscribers and a total target of 200 transactions per second. Use at least four seconds, two subscribers and ten transactions per second. Run a longer qualification on a dedicated host with enough CPU, memory and disk for each local cluster and retained WAL. For example, to run for 24 hours with eight subscribers, use the following command from the PostgreSQL source root.
+
+```sh
+PG_DDLSYNC_LOAD=1 PG_DDLSYNC_SOAK_SECONDS=86400 \
+  PG_DDLSYNC_SUBSCRIBERS=8 PG_DDLSYNC_SOAK_TPS=1000 \
+  make -C contrib/pg_ddlsync check PROVE_TESTS=t/091_soak.pl
+```
+
+Four pgbench clients update 1,024 keys. The table owner changes the default and rebuilds an index about every 30 seconds on long runs. One subscriber pauses for half the run or approximately 60 seconds, whichever comes first. Watch disk space and the per-round samples in `contrib/pg_ddlsync/tmp_check/log/regress_log_091_soak`. They report WAL generated since startup of the writers, maximum slot backlog and retention, database size and cumulative PostgreSQL read and write bytes on the publisher.
+
+Compare the writer and migration p50, p95 and p99 latencies, time to replay the queued marker and time to reach the final marker everywhere. Writer latency includes scheduling delay at the requested rate. Long runs sample about 50,000 transactions. Migration latency includes opening the connection. Set `PG_TEST_TIMEOUT_DEFAULT` in seconds if a single catch-up operation needs more than the TAP timeout. A short run checks the workflow only.
 
 ## Adding cases
 
