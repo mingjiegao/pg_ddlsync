@@ -1,0 +1,29 @@
+name: Nightly pg_ddlsync stress
+
+on:
+  schedule:
+    - cron: '23 18 * * *'
+  workflow_dispatch:
+    inputs:
+      soak_seconds:
+        description: Duration of sustained writes in seconds
+        type: number
+        default: 3600
+        required: true
+      subscribers:
+        description: Number of direct subscribers
+        type: number
+        default: 8
+        required: true
+
+permissions:
+  contents: read
+
+concurrency: pg-ddlsync-stress
+
+jobs:
+  nightly:
+    uses: ./.github/workflows/test.yml
+    with:
+      soak_seconds: ${{ inputs.soak_seconds || 3600 }}
+      subscribers: ${{ inputs.subscribers || 8 }}
