@@ -117,6 +117,25 @@ publish('ALTER TABLE regions DETACH PARTITION pending CONCURRENTLY');
 is(publish(q{SELECT relispartition FROM pg_class WHERE oid='pending'::regclass}),
 	'f', 'BOUND-02.concurrent native concurrent detach completes');
 
+# Hold a snapshot that has seen the partition. The first detach phase
+# commits, then the second waits for the reader and can be interrupted.
+publish('ALTER TABLE regions ATTACH PARTITION pending FOR VALUES FROM (1) TO (10)');
+my $reader = $pub->background_psql('postgres');
+$reader->query_safe('BEGIN; SELECT count(*) FROM regions');
+{
+	local $ENV{PGOPTIONS} = '-c lock_timeout=500ms';
+	rejected('BOUND-02.interrupt', 'ALTER TABLE regions DETACH PARTITION pending CONCURRENTLY',
+		qr/lock timeout/);
+}
+is(publish(q{SELECT inhdetachpending FROM pg_inherits
+WHERE inhrelid='pending'::regclass}), 't', 'first phase has committed');
+$reader->query_safe('COMMIT');
+$reader->quit;
+publish('ALTER TABLE regions DETACH PARTITION pending FINALIZE');
+is(publish(q{SELECT relispartition, EXISTS (SELECT 1 FROM pg_inherits WHERE inhrelid=c.oid)
+FROM pg_class c WHERE oid='pending'::regclass}), 'f|f',
+	'BOUND-02.resume finalization removes the remaining partition link');
+
 publish(q{
 ALTER TABLE items ADD COLUMN qty int DEFAULT 3;
 INSERT INTO items(id) VALUES (11);
