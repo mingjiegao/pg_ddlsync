@@ -33,6 +33,7 @@ COMMENT ON CONSTRAINT positive ON orders IS 'minimum';
 ALTER TABLE orders VALIDATE CONSTRAINT positive;
 INSERT INTO payments SELECT generate_series(1, 10000);
 ALTER TABLE orders ALTER COLUMN qty TYPE bigint;
+INSERT INTO payments VALUES (10001);
 ALTER TABLE orders ADD COLUMN note text;
 INSERT INTO orders VALUES (2, 3, 'after');
 });
@@ -47,7 +48,7 @@ SELECT EXISTS (
       AND $pid = ANY(pg_blocking_pids(l.pid)))})
   or die 'ALTER TYPE did not wait for the subscriber reader';
 is($sub->safe_psql('postgres', 'SELECT count(*) FROM payments'), '10000',
-	'unrelated writes reach the subscriber while the reader is active');
+	'CON-02.ordinary-index unrelated writes reach the subscriber while the reader is active');
 is($sub->safe_psql('postgres', q{
 SELECT obj_description(to_regclass('orders_qty'), 'pg_class'),
        obj_description(conrelid, 'pg_class'), col_description(conrelid, 2),
@@ -60,7 +61,10 @@ $reader->query_safe('COMMIT');
 $reader->quit;
 $pub->wait_for_catchup('s');
 is($sub->safe_psql('postgres', 'SELECT pg_typeof(qty), note FROM orders WHERE id = 2'),
-	'bigint|after', 'rewrite, ADD COLUMN and its dependent write finish after the reader commits');
+	'bigint|after', 'CON-02.table-rewrite rewrite, ADD COLUMN and its dependent write finish after the reader commits');
+
+is($sub->safe_psql('postgres', 'SELECT count(*) FROM payments'), '10001',
+	'CON-02.table-rewrite the queued payment follows the rewrite');
 
 $sub->stop;
 $pub->stop;

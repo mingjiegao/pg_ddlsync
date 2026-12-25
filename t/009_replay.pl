@@ -30,10 +30,10 @@ $pub->wait_for_catchup('s');
 my $columns = q{SELECT attname FROM pg_attribute
   WHERE attrelid = 'orders'::regclass AND attnum > 0 ORDER BY attnum};
 is($sub->safe_psql('postgres', $columns), "id\nqty",
-	'turning off local capture still replays incoming DDL')
+	'ROUTE-10.local-capture-off turning off local capture still replays incoming DDL')
   or BAIL_OUT('subscriber acknowledged a missing column');
 is($sub->safe_psql('postgres', 'SELECT * FROM heartbeat'), '1',
-	'the transaction commits its business row too');
+	'ROUTE-10.local-capture-off the transaction commits its business row too');
 
 $sub->append_conf('postgresql.conf', 'pg_ddlsync.enabled = on');
 $sub->restart;
@@ -48,13 +48,21 @@ INSERT INTO orders VALUES (1, 2, 3);
 COMMIT;
 });
 is($sub->safe_psql('postgres', $columns), "id\nqty",
-	'pausing the subscription queues the schema change');
+	'ROUTE-10.disable-enable pausing the subscription queues the schema change');
+is($sub->safe_psql('postgres', 'SELECT count(*) FROM orders'), '0',
+	'ROUTE-10.disable-enable the new order is queued too');
+$pub->poll_query_until('postgres', q{
+SELECT NOT active FROM pg_replication_slots WHERE slot_name = 's'})
+  or die 'publisher did not release the disabled slot';
+my ($ret, $msg, $err) = $pub->psql('postgres', "SELECT ddlsync.check_downstream('orders')");
+isnt($ret, 0, 'ROUTE-09.offline-slot disabled subscriber cannot verify coverage');
+like($err, qr/slot "s"/, 'the diagnostic identifies the offline slot');
 $sub->safe_psql('postgres', 'ALTER SUBSCRIPTION s ENABLE');
 $pub->wait_for_catchup('s');
 is($sub->safe_psql('postgres', $columns), $pub->safe_psql('postgres', $columns),
 	'resuming catches up to the same schema');
 is($sub->safe_psql('postgres', 'SELECT * FROM orders'), '1|2|3',
-	'the queued order uses the new column');
+	'ROUTE-10.disable-enable the queued order uses the new column');
 
 $pub->safe_psql('postgres', q{
 CREATE INDEX qty_idx ON orders(qty);
@@ -107,12 +115,21 @@ is($pub->safe_psql('postgres', $events), $before + 3,
 
 # Local TRUNCATE is a data operation, but can still break replication.
 $sub->safe_psql('postgres', 'CREATE TABLE scratch (n int); INSERT INTO scratch VALUES (1)');
-for my $tables ('orders', 'scratch, orders')
+for my $case (
+	['alter', 'ALTER TABLE orders ADD COLUMN local_note text'],
+	['drop', 'DROP TABLE orders'],
+	['truncate', 'TRUNCATE orders'],
+	['truncate-with-local-table', 'TRUNCATE scratch, orders'])
 {
-	my ($ret, $out, $err) = $sub->psql('postgres', "TRUNCATE $tables");
-	isnt($ret, 0, "local TRUNCATE $tables is rejected");
-	like($err, qr/cannot locally modify.*orders/, 'error identifies the managed target');
+	my ($name, $sql) = @$case;
+	my ($rc, $out, $error) = $sub->psql('postgres', $sql);
+	isnt($rc, 0, "TX-07.$name local change is rejected");
+	like($error, qr/cannot locally modify.*orders/, "TX-07.$name identifies the target");
 }
+$pub->safe_psql('postgres', 'UPDATE orders SET qty = 7 WHERE id = 1');
+$pub->wait_for_catchup('s');
+is($sub->safe_psql('postgres', 'SELECT * FROM orders'), '1|7|3|1|',
+	'the original definition accepts a publisher update after all rejected edits');
 my $counts = 'SELECT (SELECT count(*) FROM scratch), (SELECT count(*) FROM orders)';
 is($sub->safe_psql('postgres', $counts), '1|1', 'both tables survive a rejected TRUNCATE');
 $sub->safe_psql('postgres', 'TRUNCATE scratch');

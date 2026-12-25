@@ -3,25 +3,12 @@
 # Registration must serialize with DDL on the same table.
 use strict;
 use warnings FATAL => 'all';
-use PostgreSQL::Test::Cluster;
-use PostgreSQL::Test::Utils;
+use t::DDLSync qw(node subscribe);
 use Test::More;
 
-my $pub = PostgreSQL::Test::Cluster->new('pub');
-my $sub = PostgreSQL::Test::Cluster->new('sub');
-for my $node ($pub, $sub)
-{
-	$node->init(allows_streaming => 'logical');
-	$node->append_conf('postgresql.conf',
-		"shared_preload_libraries = 'pg_ddlsync'");
-	$node->start;
-	$node->safe_psql('postgres', 'CREATE EXTENSION pg_ddlsync');
-}
-my $connstr = $pub->connstr . ' dbname=postgres';
-$pub->safe_psql('postgres', 'CREATE PUBLICATION p_biz FOR ALL TABLES');
-$sub->safe_psql('postgres',
-	"CREATE SUBSCRIPTION sub_locks CONNECTION '$connstr' PUBLICATION p_ddl, p_biz");
-$sub->wait_for_subscription_sync($pub, 'sub_locks');
+my $pub = node('pub', 'CREATE PUBLICATION p_biz FOR ALL TABLES');
+my $sub = node('sub');
+subscribe($pub, $sub, 'sub_locks');
 
 my $holder = $pub->background_psql('postgres');
 my $ddl = $pub->background_psql('postgres');
@@ -55,6 +42,60 @@ WHERE table_name = '$table' AND op_type = 'ddl'}),
 SELECT attname FROM pg_attribute
 WHERE attrelid = '$table'::regclass AND attnum > 0 ORDER BY attnum}),
 		"id\namount", "$level replicates the added column");
+}
+
+# Both commit and rollback decide whether the waiting comment is replicated.
+my $id = 0;
+for my $op (qw(register unregister))
+{
+	for my $end (qw(commit abort))
+	{
+		my $case = "CON-01.$op-$end";
+		my $table = join('_', $op, $end);
+		$_->safe_psql('postgres', "CREATE TABLE $table (id int PRIMARY KEY)")
+		  for ($pub, $sub);
+		if ($op eq 'unregister')
+		{
+			$pub->safe_psql('postgres', "SELECT ddlsync.register_table('$table')");
+			$pub->wait_for_catchup('sub_locks');
+		}
+		my $function = $op . '_table';
+		$holder->query_safe("BEGIN; SELECT ddlsync.$function('$table')");
+		$ddl->query_until(qr/starting/,
+			"\\echo starting\nCOMMENT ON TABLE $table IS 'changed';\n");
+		$pub->poll_query_until('postgres', $blocked)
+		  or die "$case comment did not wait for enrollment";
+		$holder->query_safe($end);
+		$ddl->query_safe('SELECT 1');
+		$id++;
+		$pub->safe_psql('postgres', "INSERT INTO orders_rc (id) VALUES ($id)");
+		$pub->wait_for_catchup('sub_locks');
+		is($sub->safe_psql('postgres', 'SELECT max(id) FROM orders_rc'), $id,
+			"$case next unrelated write arrives");
+		my $comment = "SELECT obj_description('$table'::regclass, 'pg_class')";
+		is($pub->safe_psql('postgres', $comment), 'changed', "$case comment finishes");
+		my $managed = ($op eq 'register') == ($end eq 'commit');
+		is($sub->safe_psql('postgres', $comment), $managed ? 'changed' : '',
+			"$case final enrollment determines replay");
+	}
+}
+
+# Exercise both outcomes while the first session still holds the ALTER lock.
+for my $end (qw(commit abort))
+{
+	my $column = "during_$end";
+	$holder->query_safe("BEGIN; ALTER TABLE orders_rc ADD COLUMN $column int");
+	$ddl->query_safe("SET lock_timeout = '3s'; ALTER TABLE orders_rr ADD COLUMN $column int");
+	$pub->wait_for_catchup('sub_locks');
+	my $changes = qq{SELECT attrelid::regclass FROM pg_attribute
+WHERE attname = '$column' ORDER BY attrelid::regclass::text};
+	is($sub->safe_psql('postgres', $changes), 'orders_rr',
+		"CON-03.$end-orders other migration finishes first");
+	$holder->query_safe($end);
+	$pub->wait_for_catchup('sub_locks');
+	is($sub->safe_psql('postgres', $changes),
+		$end eq 'commit' ? "orders_rc\norders_rr" : 'orders_rr',
+		"CON-03.$end-orders independent changes persist");
 }
 
 # An older snapshot must not leave a stale registry row on unregistration.
