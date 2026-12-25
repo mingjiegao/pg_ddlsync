@@ -52,6 +52,7 @@ CROSS JOIN LATERAL (
         AND dep.objsubid = 0
     CROSS JOIN LATERAL (VALUES
         ('type', format_type(a.atttypid, a.atttypmod)),
+        ('array dimensions', nullif(a.attndims, 0)::text),
         ('not null', a.attnotnull::text),
         ('collation', nullif(a.attcollation, 0)::regcollation::text),
         ('identity', CASE a.attidentity WHEN 'a' THEN 'always' WHEN 'd' THEN 'by default' END),

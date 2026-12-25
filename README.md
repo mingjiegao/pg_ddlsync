@@ -230,6 +230,10 @@ You can change or remove a `serial` default before registration and use `SET DEF
 
 Use `ADD CONSTRAINT ... UNIQUE USING INDEX` or `PRIMARY KEY USING INDEX` to attach an existing unique index on both nodes. A multi-action `ALTER TABLE` can also reuse the name of a constraint removed by `DROP COLUMN`. Related type changes replay together before new generated columns, in either input order.
 
+Use separate statements in one transaction to drop and recreate the same column name, or to add a column and then alter its default or nullability. Combining these actions on the same column in one `ALTER TABLE` is rejected. For a single backfill, `ADD COLUMN qty integer NOT NULL DEFAULT 4` works directly.
+
+Declare array columns as `integer[]` or the corresponding element type with one pair of brackets. A single declaration accepts multidimensional values. Registration and migrations reject declarations like `integer[][]` because replay would lose the declared dimension count. The [schema report](docs/operations.md#compare-definitions) shows declared array dimensions.
+
 On a registered table with existing rows, `ADD COLUMN` backfills and implicit `ALTER COLUMN ... TYPE` conversions must be immutable. Both nodes evaluate these expressions independently. For example, `DEFAULT now()` can produce different timestamps, and converting `date` to `timestamptz` depends on the session time zone. The check includes defaults inherited from domains.
 
 To use a time-dependent default for future inserts only, add a nullable column first and then use `ALTER COLUMN ... SET DEFAULT now()`. On an empty table you can specify the default directly.
@@ -240,7 +244,7 @@ The extension uses ISO dates and full floating-point precision when it generates
 | :--- | :--- | :--- |
 | **Set B: Synchronized** | Deparsed from `pg_catalog` into canonical SQL and replayed on subscribers | `ALTER TABLE` (`ADD/DROP COLUMN`, `ALTER TYPE [COLLATE]`, `SET/DROP DEFAULT`, `SET/DROP NOT NULL`, `SET/DROP EXPRESSION`, `ADD/SET/DROP IDENTITY`, `ADD/VALIDATE/DROP CONSTRAINT` for `PRIMARY KEY` / `UNIQUE` / `CHECK` / named `NOT NULL`, `REPLICA IDENTITY`, multi-subcommand `ALTER TABLE`), `CREATE/ALTER RENAME/DROP INDEX`, `RENAME TABLE/COLUMN/CONSTRAINT`, `COMMENT ON TABLE/COLUMN/INDEX/CONSTRAINT`, single-table `DROP TABLE`, `unregister_table()` |
 | **Set A: Pass-Through** | Allowed locally on publisher with zero channel overhead | `ALTER TABLE SET/RESET (...)` (`fillfactor`, `autovacuum_*`), `ALTER COLUMN SET STATISTICS/STORAGE/COMPRESSION/OPTIONS`, `OWNER TO`, `GRANT/REVOKE`, publisher triggers/rules/RLS, `CLUSTER`, `REINDEX`, `VACUUM` |
-| **Set C: Guarded** | Rejected during registration or migration | Unpublished tables, unready slots, partitioned/inherited/unlogged/temp/foreign/zero-column tables, foreign keys/exclusion/deferrable constraints, publication row/column filters, `SET SCHEMA`, `SET UNLOGGED`, `ALTER COLUMN TYPE ... USING`, `ADD COLUMN` with `serial`/`IDENTITY`, publisher `CREATE/DROP INDEX CONCURRENTLY`, `DROP ... CASCADE`, `DROP OWNED BY`, and unapproved subscriber local DDL |
+| **Set C: Guarded** | Rejected during registration or migration | Unpublished tables, unready slots, partitioned/inherited/unlogged/temp/foreign/zero-column tables, multidimensional array declarations, foreign keys/exclusion/deferrable constraints (including inline keys), publication row/column filters, `SET SCHEMA`, `SET UNLOGGED`, `ALTER COLUMN TYPE ... USING`, `ADD COLUMN` with `serial`/`IDENTITY`, publisher `CREATE/DROP INDEX CONCURRENTLY`, `DROP ... CASCADE`, `DROP OWNED BY`, and unapproved subscriber local DDL |
 
 ---
 

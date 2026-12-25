@@ -747,9 +747,18 @@ push_ddlsync_sql_settings(void)
 static char *
 format_column_type(Form_pg_attribute att)
 {
-	int			nestlevel = push_ddlsync_search_path();
+	int			nestlevel;
 	char	   *res = NULL;
 
+	/* format_type_with_typemod cannot distinguish int[] from int[][]. */
+	if (att->attndims > 1)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("table \"%s\" has an unsupported multidimensional array declaration for column \"%s\"",
+						get_rel_name(att->attrelid), NameStr(att->attname)),
+				 errhint("Declare a single array dimension. PostgreSQL still accepts multidimensional values.")));
+
+	nestlevel = push_ddlsync_search_path();
 	PG_TRY();
 	{
 		res = format_type_with_typemod(att->atttypid, att->atttypmod);
@@ -2830,6 +2839,17 @@ identity_restart_only(AlterTableCmd *cmd)
 	return list_length(options) == 1 && find_defelem(options, "restart");
 }
 
+static void
+check_column_actions(List *added_or_dropped, const char *name)
+{
+	if (str_list_member(added_or_dropped, name))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot combine actions on column \"%s\" with its addition or removal in one ALTER TABLE",
+						name),
+				 errhint("Use separate ALTER TABLE statements in the same transaction.")));
+}
+
 /*
  * Classify ALTER TABLE subcommands under the A / B / C model:
  * - Set B (structural changes): validated and synchronized to subscribers
@@ -2843,8 +2863,7 @@ identity_restart_only(AlterTableCmd *cmd)
 static bool
 validate_alter_table_cmds_pre(AlterTableStmt *alter, Oid relid)
 {
-	List	   *added_cols = NIL;
-	List	   *dropped_cols = NIL;
+	List	   *added_or_dropped = NIL;
 	List	   *type_cols = NIL;
 	List	   *dropdef_cols = NIL;
 	List	   *setdef_cols = NIL;
@@ -2876,9 +2895,7 @@ validate_alter_table_cmds_pre(AlterTableStmt *alter, Oid relid)
 						ereport_unsupported_managed_ddl(relid);
 					coldef = castNode(ColumnDef, cmd->def);
 					cname = coldef->colname;
-					if (str_list_member(added_cols, cname) ||
-						str_list_member(dropped_cols, cname))
-						ereport_unsupported_managed_ddl(relid);
+					check_column_actions(added_or_dropped, cname);
 
 					foreach(clc, coldef->constraints)
 					{
@@ -2889,22 +2906,27 @@ validate_alter_table_cmds_pre(AlterTableStmt *alter, Oid relid)
 									(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 									 errmsg("adding serial or IDENTITY column \"%s\" via ALTER TABLE is not supported by pg_ddlsync",
 											cname)));
+						/* Inline attributes are separate nodes before parse analysis. */
+						if (c->deferrable || c->contype == CONSTR_ATTR_DEFERRABLE ||
+							c->contype == CONSTR_ATTR_DEFERRED)
+							ereport(ERROR,
+									(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+									 errmsg("deferrable constraints on column \"%s\" are not supported by pg_ddlsync",
+											cname)));
 						if (c->contype == CONSTR_FOREIGN ||
-							c->contype == CONSTR_EXCLUSION ||
-							c->deferrable)
+							c->contype == CONSTR_EXCLUSION)
 							ereport_unsupported_managed_ddl(relid);
 					}
-					added_cols = lappend(added_cols, pstrdup(cname));
+					added_or_dropped = lappend(added_or_dropped, pstrdup(cname));
 					has_sync_cmd = true;
 					break;
 				}
 
 			case AT_DropColumn:
-				if (cmd->behavior != DROP_RESTRICT || cmd->name == NULL ||
-					str_list_member(dropped_cols, cmd->name) ||
-					str_list_member(added_cols, cmd->name))
+				if (cmd->behavior != DROP_RESTRICT || cmd->name == NULL)
 					ereport_unsupported_managed_ddl(relid);
-				dropped_cols = lappend(dropped_cols, pstrdup(cmd->name));
+				check_column_actions(added_or_dropped, cmd->name);
+				added_or_dropped = lappend(added_or_dropped, pstrdup(cmd->name));
 				has_sync_cmd = true;
 				break;
 
@@ -3044,11 +3066,7 @@ validate_alter_table_cmds_pre(AlterTableStmt *alter, Oid relid)
 			 cmd->subtype == AT_SetIdentity ||
 			 cmd->subtype == AT_DropIdentity) &&
 			cmd->name != NULL)
-		{
-			if (str_list_member(added_cols, cmd->name) ||
-				str_list_member(dropped_cols, cmd->name))
-				ereport_unsupported_managed_ddl(relid);
-		}
+			check_column_actions(added_or_dropped, cmd->name);
 	}
 
 	return has_sync_cmd;

@@ -143,6 +143,8 @@ These rows specify additional combinations. They do not multiply the entire grid
 | MIX-12 | P1 | Add a generated column to a publication that would also send stored generated values, or enable that publication option later. | registration, change-column, change-publication | **Reject** the incompatible operation. Retry with generated values computed locally. |
 | MIX-13 | P1 | Run routine local administration on A. | owner, grants, statistics, compression, vacuum, reindex, cluster | **Local**. Verify the intended local effect and unchanged business definitions and rows on B. |
 | MIX-14 | P1 | Attempt a restricted change on a tracked table. | set-schema, set-unlogged, add-serial, foreign-key, exclusion, deferrable, concurrent-index-create, concurrent-index-drop, cascade-drop | **Reject**. The table and dependent objects remain usable. Run concurrent-index requests outside a transaction. |
+| MIX-15 | P1 | In a single ALTER, drop and recreate a column under the same name, add a column then set its default, or add one with a default then set NOT NULL. | replace, default, not-null | **Reject** the entire statement with guidance naming the column. Repeat as separate statements in one transaction. Verify backfill, future-only defaults and nullability. |
+| KEY-07 | P1 | Add a column with an inline deferrable UNIQUE or PRIMARY KEY, specify only INITIALLY DEFERRED, or explicitly request an immediate UNIQUE key. | unique, primary, deferred, immediate | **Reject** the deferred forms, retaining the old key and data. **Sync** the immediate form. Refresh registration and write again. |
 
 ### Data types and conversions
 
@@ -151,6 +153,7 @@ Use matching type definitions on both nodes. Choose values that distinguish the 
 | ID | Priority | Starting point and user action | Run | Expected result |
 | --- | --- | --- | --- | --- |
 | DOMAIN-01 | P0 | In UTF-8 databases with C locale, define a text domain with `pg_unicode_fast`. Override it with `COLLATE "default"` during registration, column addition or type conversion. For `inherit`, leave the domain collation unchanged. Add a stored column computing `lower(name)`. | register, add, convert, inherit | **Sync**. Verify the effective collation and the computed value for an old and a new name starting with É. Only the inherited rule lowercases É to é. |
+| ARRAY-01 | P1 | Declare `integer[][]` at registration, in ADD COLUMN or during ALTER TYPE. For `value`, use `integer[]` with a two-dimensional value. | register, add, convert, value | **Reject** multi-dimensional declarations without partial registration or migration. **Sync** the value. Check the reported declaration separately from the stored dimensions and all elements. |
 
 ## Transactions and concurrency
 

@@ -69,6 +69,85 @@ FROM $table ORDER BY id};
 	}
 }
 
+# PostgreSQL stores the declared dimension count separately from the type.
+publish('CREATE TABLE grid (id int PRIMARY KEY, cells integer[][])');
+my ($rc, undef, $err) = $pub->psql('postgres', "SELECT ddlsync.register_table('grid')");
+isnt($rc, 0, 'ARRAY-01.register refuses an unsupported declaration');
+like($err, qr/multidimensional.*"cells"/, 'identify the array column');
+progress();
+is(publish(q{SELECT count(*) FROM ddlsync.managed_tables WHERE relid='grid'::regclass}),
+	'0', 'no local registration');
+is(target(q{SELECT to_regclass('grid') IS NULL}), 't', 'no target table');
+my $report = "\\set table public.grid\n\\i tools/schema.sql";
+like(publish($report), qr/"column cells", "array dimensions", "2"/,
+	'ARRAY-01.register the schema report identifies the declared dimensions');
+
+# A one-dimensional declaration still allows multidimensional values.
+publish(q{
+ALTER TABLE grid ALTER COLUMN cells TYPE integer[];
+SELECT ddlsync.register_table('grid');
+INSERT INTO grid VALUES (1,ARRAY[[1,2],[3,4]]);
+ALTER TABLE grid ADD COLUMN note text DEFAULT 'old'});
+progress();
+my $grid = q{SELECT id, array_ndims(cells), cells, note FROM grid ORDER BY id};
+is(target($grid), '1|2|{{1,2},{3,4}}|old', 'ARRAY-01.value all four elements arrive');
+like(target($report), qr/"column cells", "array dimensions", "1"/,
+	'ARRAY-01.value a two-dimensional value does not change the declaration');
+
+# Every rejected migration must leave the whole table intact, even with
+# another valid subcommand in the statement.
+my $before = publish("$report\n$grid");
+my $events = 'SELECT count(*) FROM ddlsync.ddl_channel';
+my $count = publish($events);
+my $dims = qr/multidimensional.*"cells/;
+my $deferred = qr/deferrable constraints.*"code"/i;
+my $split = qr/column "note".*separate ALTER TABLE statements/s;
+for my $case (
+	['ARRAY-01.add', 'ADD COLUMN v int, ADD COLUMN cells2 integer[][]', $dims],
+	['ARRAY-01.convert', 'ALTER COLUMN cells TYPE integer[][]', $dims],
+	['KEY-07.unique', 'ADD COLUMN code text UNIQUE DEFERRABLE INITIALLY DEFERRED', $deferred],
+	['KEY-07.primary', 'DROP CONSTRAINT grid_pkey, ADD COLUMN code int DEFAULT 7 PRIMARY KEY DEFERRABLE', $deferred],
+	['KEY-07.deferred', 'ADD COLUMN code int UNIQUE INITIALLY DEFERRED', $deferred],
+	['MIX-15.replace', 'DROP COLUMN note, ADD COLUMN note integer DEFAULT 10', $split],
+	['MIX-15.default', 'ADD COLUMN price int, ALTER COLUMN price SET DEFAULT 9',
+	 qr/column "price".*separate ALTER TABLE statements/s],
+	['MIX-15.not-null', 'ADD COLUMN qty int DEFAULT 4, ALTER COLUMN qty SET NOT NULL',
+	 qr/column "qty".*separate ALTER TABLE statements/s])
+{
+	my ($id, $alter, $reason) = @$case;
+	my ($ret, undef, $message) = $pub->psql('postgres', "ALTER TABLE grid $alter");
+	isnt($ret, 0, "$id rejects the statement");
+	like($message, $reason, "$id explains the restriction");
+	is(publish($events), $count, "$id emits no event");
+	progress();
+	for my $node ($pub, $sub)
+	{
+		is($node->safe_psql('postgres', "$report\n$grid"), $before,
+			"$id preserves rows and definition on " . $node->name);
+	}
+}
+
+publish(q{
+BEGIN;
+ALTER TABLE grid DROP COLUMN note;
+ALTER TABLE grid ADD COLUMN note int DEFAULT 10;
+ALTER TABLE grid ADD COLUMN price int;
+ALTER TABLE grid ALTER COLUMN price SET DEFAULT 9;
+ALTER TABLE grid ADD COLUMN qty int DEFAULT 4;
+ALTER TABLE grid ALTER COLUMN qty SET NOT NULL;
+COMMIT;
+ALTER TABLE grid ADD COLUMN code text UNIQUE NOT DEFERRABLE;
+SELECT ddlsync.refresh_table('grid');
+INSERT INTO grid(id, code) VALUES (2, 'abc')});
+progress();
+is(target($report), publish($report), 'the split migrations and registration refresh agree');
+is(target('SELECT id, note, price IS NULL, price, qty, code FROM grid ORDER BY id'),
+	"1|10|t||4|\n2|10|f|9|4|abc", 'split actions distinguish backfill from future defaults');
+is(target(q{SELECT attnotnull FROM pg_attribute WHERE attrelid='grid'::regclass AND attname='qty'}),
+	't', 'the split migration enforces NOT NULL');
+is(target(q{SELECT condeferrable FROM pg_constraint WHERE conrelid='grid'::regclass AND contype='u'}),
+	'f', 'KEY-07.immediate the ordinary inline constraint survives refresh');
+
 $sub->stop;
 $pub->stop;
 done_testing();
