@@ -64,9 +64,11 @@ closedir $dir;
 die "No matrix IDs found in $logdir\n" unless %seen;
 
 my @unknown = sort grep { !exists $priority{$_} } keys %seen;
-my @required = grep { $priority{$_} =~ /^P[01]$/ } keys %priority;
+my $load = $ENV{PG_DDLSYNC_LOAD};
+my @required = grep { $load || $priority{$_} ne 'P2' } keys %priority;
 my @missing = sort grep { !$seen{$_} } @required;
-printf "%d/%d P0 and P1 cases observed in passing TAP results\n",
+my $levels = $load ? 'P0, P1 and P2' : 'P0 and P1';
+printf "%d/%d $levels cases observed in passing TAP results\n",
   scalar(@required) - scalar(@missing), scalar @required;
 print "Unknown IDs: @unknown\n" if @unknown;
 print "Missing IDs: @missing\n" if @missing;
