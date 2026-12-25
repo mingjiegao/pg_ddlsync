@@ -24,7 +24,6 @@
 #include "catalog/objectaddress.h"
 #include "catalog/partition.h"
 #include "catalog/pg_am_d.h"
-#include "catalog/pg_collation_d.h"
 #include "catalog/pg_constraint.h"
 #include "catalog/pg_depend.h"
 #include "catalog/pg_extension.h"
@@ -741,15 +740,38 @@ push_ddlsync_sql_settings(void)
 	return nestlevel;
 }
 
+/*
+ * Use the same type spelling for registration checks, CREATE TABLE and ALTER.
+ * COLLATE "default" can override a domain's own non-default collation.
+ */
 static char *
-format_type_safe(Oid typid, int32 typmod)
+format_column_type(Form_pg_attribute att)
 {
-	int			nestlevel = push_ddlsync_search_path();
+	int			nestlevel;
 	char	   *res = NULL;
 
+	/*
+	 * format_type emits exactly one [] for a regular array. LIKE and
+	 * CREATE TABLE AS can record zero dimensions. Plain storage types
+	 * such as oidvector are printed by name and need no such restriction.
+	 */
+	if (att->attndims != 1 && type_is_array(att->atttypid) &&
+		TypeIsToastable(att->atttypid))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("table \"%s\" has an unsupported array declaration for column \"%s\"",
+						get_rel_name(att->attrelid), NameStr(att->attname)),
+				 errdetail("The column has %d declared dimensions, but replay would declare one.", att->attndims),
+				 errhint("Declare a single array dimension. PostgreSQL still accepts multidimensional values.")));
+
+	nestlevel = push_ddlsync_search_path();
 	PG_TRY();
 	{
-		res = format_type_with_typemod(typid, typmod);
+		res = format_type_with_typemod(att->atttypid, att->atttypmod);
+		if (OidIsValid(att->attcollation) &&
+			att->attcollation != get_typcollation(att->atttypid))
+			res = psprintf("%s COLLATE %s", res,
+						   generate_collation_name(att->attcollation));
 	}
 	PG_FINALLY();
 	{
@@ -865,28 +887,6 @@ build_replica_identity_sql(Relation rel, const char *schema, const char *table)
 	return NULL;
 }
 
-static void
-append_nondefault_collation(Form_pg_attribute att, StringInfo buf)
-{
-	if (OidIsValid(att->attcollation) &&
-		att->attcollation != DEFAULT_COLLATION_OID &&
-		att->attcollation != get_typcollation(att->atttypid))
-	{
-		int			nestlevel = push_ddlsync_search_path();
-
-		PG_TRY();
-		{
-			appendStringInfo(buf, " COLLATE %s",
-							 generate_collation_name(att->attcollation));
-		}
-		PG_FINALLY();
-		{
-			AtEOXact_GUC(false, nestlevel);
-		}
-		PG_END_TRY();
-	}
-}
-
 /* Resolve local OIDs to SQL names before comparing expressions across nodes. */
 static char *
 generation_expression(Relation rel, AttrNumber attnum)
@@ -971,8 +971,7 @@ format_column_def(Relation rel, Form_pg_attribute att, StringInfo buf)
 {
 	appendStringInfo(buf, "%s %s",
 					 quote_identifier(NameStr(att->attname)),
-					 format_type_safe(att->atttypid, att->atttypmod));
-	append_nondefault_collation(att, buf);
+					 format_column_type(att));
 
 	if (att->attidentity != '\0')
 		append_identity_clause(buf, rel, att, NIL);
@@ -1010,7 +1009,7 @@ build_column_signature(Relation rel, const char *expected, bool byte_lengths)
 			continue;
 		appendStringInfo(&sig, "%s:%s:%d:%c;",
 						 NameStr(att->attname),
-						 format_type_safe(att->atttypid, att->atttypmod),
+						 format_column_type(att),
 						 att->attnotnull ? 1 : 0,
 						 att->attgenerated ? att->attgenerated : '-');
 	}
@@ -1055,7 +1054,8 @@ layout_mismatch:
 			(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 			 errmsg("subscriber table \"%s.%s\" column layout does not match publisher",
 					get_namespace_name(RelationGetNamespace(rel)),
-					RelationGetRelationName(rel))));
+					RelationGetRelationName(rel)),
+			 errhint("Compare column names, types, collations, nullability and generation modes before retrying.")));
 }
 
 static SysScanDesc
@@ -1108,7 +1108,7 @@ append_owned_sequences(Oid relid, const char *schema, const char *table,
 
 		seqname = quote_qualified_identifier(schema, get_rel_name(seqid));
 		appendStringInfo(ddl, "; CREATE SEQUENCE %s AS %s", seqname,
-						 format_type_safe(typid, -1));
+						 format_type_be_qualified(typid));
 		append_sequence_options(ddl, seqid, NIL);
 		appendStringInfo(post, "; ALTER SEQUENCE %s OWNED BY %s.%s.%s",
 						 seqname, quote_identifier(schema), quote_identifier(table),
@@ -2845,6 +2845,17 @@ identity_restart_only(AlterTableCmd *cmd)
 	return list_length(options) == 1 && find_defelem(options, "restart");
 }
 
+static void
+check_column_actions(List *added_or_dropped, const char *name)
+{
+	if (str_list_member(added_or_dropped, name))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot combine actions on column \"%s\" with its addition or removal in one ALTER TABLE",
+						name),
+				 errhint("Use separate ALTER TABLE statements in the same transaction.")));
+}
+
 /*
  * Classify ALTER TABLE subcommands under the A / B / C model:
  * - Set B (structural changes): validated and synchronized to subscribers
@@ -2858,8 +2869,7 @@ identity_restart_only(AlterTableCmd *cmd)
 static bool
 validate_alter_table_cmds_pre(AlterTableStmt *alter, Oid relid)
 {
-	List	   *added_cols = NIL;
-	List	   *dropped_cols = NIL;
+	List	   *added_or_dropped = NIL;
 	List	   *type_cols = NIL;
 	List	   *dropdef_cols = NIL;
 	List	   *setdef_cols = NIL;
@@ -2891,9 +2901,7 @@ validate_alter_table_cmds_pre(AlterTableStmt *alter, Oid relid)
 						ereport_unsupported_managed_ddl(relid);
 					coldef = castNode(ColumnDef, cmd->def);
 					cname = coldef->colname;
-					if (str_list_member(added_cols, cname) ||
-						str_list_member(dropped_cols, cname))
-						ereport_unsupported_managed_ddl(relid);
+					check_column_actions(added_or_dropped, cname);
 
 					foreach(clc, coldef->constraints)
 					{
@@ -2904,22 +2912,27 @@ validate_alter_table_cmds_pre(AlterTableStmt *alter, Oid relid)
 									(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 									 errmsg("adding serial or IDENTITY column \"%s\" via ALTER TABLE is not supported by pg_ddlsync",
 											cname)));
+						/* Inline attributes are separate nodes before parse analysis. */
+						if (c->deferrable || c->contype == CONSTR_ATTR_DEFERRABLE ||
+							c->contype == CONSTR_ATTR_DEFERRED)
+							ereport(ERROR,
+									(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+									 errmsg("deferrable constraints on column \"%s\" are not supported by pg_ddlsync",
+											cname)));
 						if (c->contype == CONSTR_FOREIGN ||
-							c->contype == CONSTR_EXCLUSION ||
-							c->deferrable)
+							c->contype == CONSTR_EXCLUSION)
 							ereport_unsupported_managed_ddl(relid);
 					}
-					added_cols = lappend(added_cols, pstrdup(cname));
+					added_or_dropped = lappend(added_or_dropped, pstrdup(cname));
 					has_sync_cmd = true;
 					break;
 				}
 
 			case AT_DropColumn:
-				if (cmd->behavior != DROP_RESTRICT || cmd->name == NULL ||
-					str_list_member(dropped_cols, cmd->name) ||
-					str_list_member(added_cols, cmd->name))
+				if (cmd->behavior != DROP_RESTRICT || cmd->name == NULL)
 					ereport_unsupported_managed_ddl(relid);
-				dropped_cols = lappend(dropped_cols, pstrdup(cmd->name));
+				check_column_actions(added_or_dropped, cmd->name);
+				added_or_dropped = lappend(added_or_dropped, pstrdup(cmd->name));
 				has_sync_cmd = true;
 				break;
 
@@ -3059,11 +3072,7 @@ validate_alter_table_cmds_pre(AlterTableStmt *alter, Oid relid)
 			 cmd->subtype == AT_SetIdentity ||
 			 cmd->subtype == AT_DropIdentity) &&
 			cmd->name != NULL)
-		{
-			if (str_list_member(added_cols, cmd->name) ||
-				str_list_member(dropped_cols, cmd->name))
-				ereport_unsupported_managed_ddl(relid);
-		}
+			check_column_actions(added_or_dropped, cmd->name);
 	}
 
 	return has_sync_cmd;
@@ -3297,8 +3306,7 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 				appendStringInfoString(type_sql, ", ");
 			appendStringInfo(type_sql, "ALTER COLUMN %s TYPE %s",
 							 quote_identifier(cmd->name),
-							 format_type_safe(att->atttypid, att->atttypmod));
-			append_nondefault_collation(att, type_sql);
+							 format_column_type(att));
 		}
 	}
 

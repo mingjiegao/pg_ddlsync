@@ -74,9 +74,27 @@ Keep the subscriber free of local writes. PostgreSQL copies sequence counters on
 1. On the publisher, run `CREATE PUBLICATION p_seq FOR ALL SEQUENCES;` once. This includes **all persistent sequences in the database**, even unrelated ones. Before copying, check `pg_publication_sequences` for `p_seq`. Each sequence must have a matching name and definition on the subscriber and be safe to overwrite.
 2. On the subscriber, run `ALTER SUBSCRIPTION sub_demo ADD PUBLICATION p_seq;` for the initial copy. After later registrations replay, run `ALTER SUBSCRIPTION sub_demo REFRESH PUBLICATION;` to discover new sequences. This can also copy new tables. Existing counters stay unchanged.
 3. Stop writes, DDL and sequence use on the publisher. Drain sessions holding cached values. Verify the last published transaction arrived, then run `ALTER SUBSCRIPTION sub_demo REFRESH SEQUENCES;` on the subscriber to copy all known counters again.
-4. Compare `last_value` and `is_called` on both nodes for each sequence, e.g. `SELECT last_value, is_called FROM public.orders_id_seq;`. Check for conflicts with manually assigned IDs. Run `ALTER SUBSCRIPTION sub_demo DISABLE;`, wait for apply to stop and redirect writes. Keep the old writer offline.
+4. Compare `last_value` and `is_called` on both nodes for each sequence, e.g. `SELECT last_value, is_called FROM public.orders_id_seq;`. Check for conflicts with manually assigned IDs. Run `ALTER SUBSCRIPTION sub_demo DISABLE;` and wait until no worker for it has a non-null `pid` in `pg_stat_subscription`. Fence the old writer before redirecting writes.
 
 If the publisher is unavailable, refresh cannot recover its counters. Keep writes paused until the old writer is isolated, missing rows reconciled and safe next values established from trusted records. Deleted rows and reserved values can make `max(id)` misleading.
+
+#### Run migrations after a permanent handoff
+
+Disabling a subscription pauses apply. As long as the subscription includes `p_ddl`, pg_ddlsync still rejects local DDL on registered tables. Keep the subscription during a temporary pause. Once the new writer has accepted local writes, reconcile both sides before any attempt to resume the old stream.
+
+For a **permanent switch**, complete the checks above and keep the old writer isolated. Retire the entire incoming subscription, including its data stream. If the old publisher is reachable for maintenance, `DROP SUBSCRIPTION sub_demo;` on the new writer normally removes its remote slot too. If the old publisher is offline, record the slot name first and run these commands separately on the new writer.
+
+```sql
+SELECT subslotname FROM pg_subscription
+WHERE subname = 'sub_demo'
+  AND subdbid = (SELECT oid FROM pg_database WHERE datname = current_database());
+ALTER SUBSCRIPTION sub_demo SET (slot_name = NONE);
+DROP SUBSCRIPTION sub_demo;
+```
+
+The tables and their registrations remain. Verify the inventory in `ddlsync.managed_tables`, then check the first migration and write. If the new writer has subscribers, verify their [publication coverage](#before-registration) first.
+
+The offline procedure leaves a slot that can retain WAL on the former publisher. When it is available for isolated maintenance, confirm the recorded slot in `pg_replication_slots` is inactive and permanently retired before removing it with `pg_drop_replication_slot`.
 
 ## Compare definitions
 

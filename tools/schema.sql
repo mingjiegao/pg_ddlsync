@@ -43,6 +43,7 @@ CROSS JOIN LATERAL (
     UNION ALL
     SELECT 'column ' || quote_ident(a.attname), p.key, p.val
     FROM pg_attribute a
+    JOIN pg_type t ON t.oid = a.atttypid
     LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
     -- A converted serial column can still own its old sequence.
     LEFT JOIN (pg_depend dep JOIN pg_sequence s ON s.seqrelid = dep.objid)
@@ -52,6 +53,8 @@ CROSS JOIN LATERAL (
         AND dep.objsubid = 0
     CROSS JOIN LATERAL (VALUES
         ('type', format_type(a.atttypid, a.atttypmod)),
+        ('array dimensions', CASE WHEN t.typsubscript = 'array_subscript_handler'::regproc
+             AND t.typelem <> 0 AND t.typstorage <> 'p' THEN a.attndims::text END),
         ('not null', a.attnotnull::text),
         ('collation', nullif(a.attcollation, 0)::regcollation::text),
         ('identity', CASE a.attidentity WHEN 'a' THEN 'always' WHEN 'd' THEN 'by default' END),

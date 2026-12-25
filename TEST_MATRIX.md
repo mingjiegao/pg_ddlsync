@@ -5,7 +5,7 @@
 | What I want to do | Start here |
 | --- | --- |
 | Install, connect, or adopt existing tables | [First use](#first-use) |
-| Plan a migration or find out which changes stay local | [Schema changes](#schema-changes) |
+| Plan a migration or find out which changes stay local | [Schema changes](#schema-changes) · [Data types and conversions](#data-types-and-conversions) |
 | Deploy while applications are reading and writing | [Transactions and concurrency](#transactions-and-concurrency) |
 | Change who receives a table or stop tracking it | [Subscriptions and routing](#subscriptions-and-routing) |
 | Diagnose a problem, restore a backup, or switch writers | [Operations and recovery](#operations-and-recovery) |
@@ -143,6 +143,38 @@ These rows specify additional combinations. They do not multiply the entire grid
 | MIX-12 | P1 | Add a generated column to a publication that would also send stored generated values, or enable that publication option later. | registration, change-column, change-publication | **Reject** the incompatible operation. Retry with generated values computed locally. |
 | MIX-13 | P1 | Run routine local administration on A. | owner, grants, statistics, compression, vacuum, reindex, cluster | **Local**. Verify the intended local effect and unchanged business definitions and rows on B. |
 | MIX-14 | P1 | Attempt a restricted change on a tracked table. | set-schema, set-unlogged, add-serial, foreign-key, exclusion, deferrable, concurrent-index-create, concurrent-index-drop, cascade-drop | **Reject**. The table and dependent objects remain usable. Run concurrent-index requests outside a transaction. |
+| MIX-15 | P1 | In a single ALTER, drop and recreate a column under the same name, add a column then set its default, or add one with a default then set NOT NULL. | replace, default, not-null | **Reject** the entire statement with guidance naming the column. Repeat as separate statements in one transaction. Verify backfill, future-only defaults and nullability. |
+| KEY-07 | P1 | Add a column with an inline deferrable UNIQUE or PRIMARY KEY, specify only INITIALLY DEFERRED, or explicitly request an immediate UNIQUE key. | unique, primary, deferred, immediate | **Reject** the deferred forms, retaining the old key and data. **Sync** the immediate form. Refresh registration and write again. |
+| RETRY-01 | P0 | Shorten `varchar`, narrow `numeric`, set `NOT NULL`, or add `UNIQUE` or `CHECK` with a violating row. | varchar, numeric, not-null, unique, check | **Reject** the migration. Check the diagnostic, original rows and definitions on both nodes. Correct only the offending row and retry the same migration. **Sync** the repaired and untouched rows and a new write. The old violation now fails on insert. |
+| RETRY-02 | P0 | Replace a single-column primary key with `(region, id)`. Reuse an ID across regions, change one region and delete by the new key. | composite | **Sync** the ordered key and each row change. The other region keeps its row. |
+| RETRY-03 | P1 | Add `UNIQUE NULLS NOT DISTINCT` to a column containing one NULL. | nulls-not-distinct | **Sync** the constraint. Both nodes reject a second NULL. After replacing the first NULL with a value, insert a new NULL and verify both rows. |
+| RETRY-04 | P1 | Drop a column `IF EXISTS` and add a column `IF NOT EXISTS` with a default. Change one backfilled value and rerun the same migration. | repeat | **Sync** the first change. Repeating it preserves the updated value and the untouched backfill. A new row still receives the default. |
+
+### Data types and conversions
+
+For TYPE-01, TYPE-02 and CAST-01, use a separate table for each case. Provide matching definitions for the enum, composite type and domain on both nodes. For each successful migration, compare the type, length or precision, default expression and values on both nodes. Check the existing row before writing new rows. Include a new omitted value, a different explicit value and SQL NULL. Distinguish JSON null from SQL NULL, empty binary data from NULL, and empty arrays from arrays with a NULL element.
+
+| ID | Priority | User action | Run | Expected result |
+| --- | --- | --- | --- | --- |
+| TYPE-01 | P1 | Register an empty table with a typed column and a constant default. B has no table. | varchar, char, smallint, numeric, timestamp, timestamptz, time, real, json, cidr, array, bit, inet, range, multirange, composite, domain, enum, boolean, uuid, jsonb, bytea, interval | **Sync**. The first row uses the declared default. Check later values independently. |
+| TYPE-02 | P0 | Add a typed column with a constant default to a populated table. After more inserts, replace the default. | varchar, char, smallint, numeric, timestamp, timestamptz, time, real, json, cidr, array, bit, inet, range, multirange, composite, domain, enum, boolean, uuid, jsonb, bytea, interval | **Sync**. The historical row gets the original default. Replacing the default changes only subsequent omitted values. |
+| TYPE-03 | P0 | Register an empty table against an existing target with a narrower declaration of the same type. | length, precision | **Blocked**. Registration and a later payment wait. Widen varchar(8) to varchar(32) or numeric(5,2) to numeric(12,2) on B. Verify replay once and write a value beyond the previous limit. |
+| DOMAIN-01 | P0 | In UTF-8 databases with C locale, define a text domain with `pg_unicode_fast`. Override it with `COLLATE "default"` during registration, column addition or type conversion. For `inherit`, leave the domain collation unchanged. Add a stored column computing `lower(name)`. | register, add, convert, inherit | **Sync**. Verify the effective collation and the computed value for an old and a new name starting with É. Only the inherited rule lowercases É to é. |
+| DOMAIN-02 | P0 | Register against an existing target that inherits a domain's collation while the source column overrides it. | existing | **Blocked**. Match the column collation on B, then check registration, a queued payment and a subsequent write. |
+| ARRAY-01 | P1 | Declare `integer[][]` at registration, in ADD COLUMN or during ALTER TYPE. Also try registering inferred arrays from LIKE and CREATE TABLE AS. For `value`, use `integer[]` with a two-dimensional value. | register, add, convert, like, ctas, value | **Reject** zero or multiple declared dimensions without partial registration or migration. Retry after declaring `integer[]`. **Sync** the value. Check the reported declaration separately from the stored dimensions and all elements. |
+| ARRAY-02 | P1 | Register an `integer[]` column against an existing `integer[][]` target. | existing | **Blocked** until B declares one dimension. Check the registration, queued payment and a two-dimensional value after repair. |
+| CAST-01 | P0 | Change the type of a populated column with a default. Observe the new definition inside a transaction and roll back. Repeat and commit. | varchar, char, smallint, numeric, timestamp, timestamptz, time, real, json, cidr, array, bit | **Undo** preserves the original definition and value. **Sync** converts both the historical value and the default. Exercise the target type with a new input. |
+
+Use these contrasting inputs for CAST-01. The key names the source type.
+
+| Key | Conversion | Observable boundary |
+| --- | --- | --- |
+| varchar, char | varchar(10) → varchar(64), char(5) → char(12) | Write 64 or 12 characters respectively. |
+| smallint, real | smallint → integer, real → double precision | Preserve 32767 or 4.125. Write 60000 or 9.123456789012345. |
+| numeric | numeric(10,4) → numeric(12,2) | 12.3456 rounds to 12.35. Write 9999999999.99. |
+| timestamp, timestamptz, time | Timestamp precision 6 → 3 with and without time zone, time precision 6 → 0 | Round through midnight, preserve the instant across offsets and round 09:59:59.999999 to 10:00. |
+| json, cidr | json → jsonb, cidr → inet | Preserve object content or the original network. Write nested JSON or a host address with a subnet mask. |
+| array, bit | integer[] → bigint[], bit(4) → bit varying(8) | Preserve NULL elements or the initial bit pattern. Write an element of 3000000000 or an eight-bit string. |
 
 ## Transactions and concurrency
 
@@ -152,12 +184,14 @@ Run these scenarios with ordinary application sessions. In a transaction that to
 | --- | --- | --- | --- | --- |
 | TX-01 | P0 | In one transaction, insert an order → add `discount DEFAULT 10` → insert another order with discount 50 → write a payment. | commit, rollback | **Sync** on commit with discounts 10 and 50, or **Undo** on rollback. Nothing is visible remotely before commit. |
 | TX-02 | P0 | Write an order → savepoint → add a column and write a payment → roll back to the savepoint → update the order → commit. | base | **Sync** only the final order. The temporary column and payment never appear. |
-| TX-03 | P0 | Add a column → rename it → update it → drop it → add the same name with a different type. | one-transaction, separate-commits | **Sync**. Only the replacement definition and its own values survive. Insert using the final type. |
-| TX-04 | P0 | Change a column and write through the new definition in one transaction. | insert, update, delete, bulk-copy | **Sync**. Check exact keys, values and deleted keys, including unaffected rows. |
+| TX-03 | P0 | Add a column → rename it → update it → drop it → add the same name with a different type. | one-transaction, separate-commits | **Sync**. With separate commits, check each intermediate name and value on B, including the update before the drop. After the final commit, only the replacement definition and its own values survive. Insert using the final type. |
+| TX-04 | P0 | Change a column and write through the new definition in one transaction. | insert, update, delete, bulk-copy, upsert, merge | **Sync**. Check exact keys, values and deleted keys, including unaffected rows. For both ON CONFLICT and MERGE, update an existing order and insert a new order in one statement. |
 | TX-05 | P0 | Register two new tables within one transaction. Leave the second unpublished for `second-invalid`. | commit, rollback, second-invalid | Commit enrolls both. Rollback or an unhandled second error leaves neither enrolled. Verify each with a later compatible change. |
 | TX-06 | P0 | Truncate orders on A, then insert again. | commit, rollback | **Sync** only the replacement row on commit. **Undo** restores the old rows on rollback. Payments are unaffected. |
 | TX-07 | P0 | On B, attempt a local change to a registered table. | alter, drop, truncate, truncate-with-local-table | **Reject** the entire statement, including local tables in the same truncate. A publisher write still arrives. |
 | TX-08 | P1 | Intentionally correct a local comment on B with the documented override, then turn it off. | terminal, relay | **Local**. C retains its prior comment on a relay. The next unauthorized local edit fails. |
+| TX-09 | P1 | Keep a prepared quantity update open in an application session. Execute it before and after a second session adds a column with a default or widens the quantity to bigint. | prepared-add, prepared-type | **Sync**. Observe the first change on B before migrating. Reuse the same statement. Verify the original quantity plus both increments and the new default or a quantity above the integer limit. |
+| TX-10 | P1 | Write a large JSONB document, then add a column and update other fields in the same transaction. | unchanged-jsonb | **Sync**. Verify the complete original document on B before and after the migration. Check both updated fields on the same order. |
 | CON-01 | P0 | Hold enrollment open on A while a second session alters the same table. | register-commit, register-abort, unregister-commit, unregister-abort | **Wait**. Use a comment on a table present on both nodes. Only `register-commit` and `unregister-abort` replicate it. |
 | CON-02 | P0 | Hold a reader on B. On A, perform the operation on orders, then commit a separate payment. | ordinary-index, table-rewrite | Index and payment arrive with the reader open. A conflicting rewrite must **wait**. The later payment follows it after release. |
 | CON-03 | P1 | Hold a migration open on orders on A. Migrate payments from another session. | commit-orders, abort-orders | The independent migration can finish before orders is released. Check both tables after the first session commits or aborts. |
@@ -198,6 +232,7 @@ Use the [operations guide](docs/operations.md) as the operator's playbook. After
 | REC-06 | P0 | Provision a database with the extension already installed. | template-clone, promoted-physical-standby | A template clone has a distinct stable identity and can receive DDL. A promoted physical standby retains the writer's identity. Verify the next migration. |
 | REC-07 | P0 | Switch writers after stopping source writes, checking catch-up and explicitly synchronizing sequence counters. | serial, identity-step-five | Verify the first new key is 4 after 1–3, or 20 after 10 and 15. No duplicates. The old writer stays fenced. |
 | REC-08 | P0 | The old writer is unreachable and its final sequence values are unknown. | base | **Check**. Keep writes paused until the old writer is isolated, data reconciled and safe next keys established. A matching maximum ID alone is insufficient. |
+| REC-09 | P1 | After REC-07, try to add a column on the new writer while the incoming subscription is disabled. Then permanently retire the subscription with the former writer offline and retry. | paused, retired | **Reject** while paused. After retirement, retain registration timestamps, backfill all prior rows and write through the new column using the next key. Clean up the inactive slot in isolation. |
 | LOAD-01 | P2 | Register and alter 1,000 tables with 20 initial rows and one post-change row per table. | base | **Sync**. Check the expected inventory, all 21 rows per table and each new definition. Report elapsed time and lag. |
 | LOAD-02 | P2 | Insert 100,000 rows → add a column → insert another 100,000 in the same transaction. | commit, rollback | **Sync** both row shapes or **Undo** everything. Compare keys and values for both batches. |
 | LOAD-03 | P2 | Run 20,000 single-row transactions from eight clients during migrations. | fan-out, cascade | Compare committed keys, values, indexes and errors at each destination. Record writer latency and time to catch up after writes stop. |

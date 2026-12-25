@@ -2,19 +2,14 @@
 
 use strict;
 use warnings FATAL => 'all';
-use t::DDLSync qw(subscribe);
+use t::DDLSync qw(node subscribe);
 use Test::More;
 
 sub encoded_node
 {
 	my ($name, $encoding) = @_;
-	my $node = PostgreSQL::Test::Cluster->new($name);
-	$node->init(allows_streaming => 'logical',
+	return node($name, undef,
 		extra => ["--encoding=$encoding", '--locale=C']);
-	$node->append_conf('postgresql.conf', "shared_preload_libraries = 'pg_ddlsync'");
-	$node->start;
-	$node->safe_psql('postgres', 'CREATE EXTENSION pg_ddlsync');
-	return $node;
 }
 
 # Unicode escapes keep the test independent of the client's locale.
