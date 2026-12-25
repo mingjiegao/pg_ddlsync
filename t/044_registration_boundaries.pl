@@ -1,0 +1,136 @@
+# Copyright (c) 2026, PostgreSQL Global Development Group
+
+# Registration rules must hold even for changes made through another table.
+use strict;
+use warnings FATAL => 'all';
+use Test::More;
+use t::DDLSync qw(node subscribe);
+
+my $type = 'CREATE TYPE payload AS (id int, tag text)';
+my $pub = node('pub', "$type; CREATE PUBLICATION p_biz FOR ALL TABLES");
+my $sub = node('sub', $type);
+subscribe($pub, $sub, 'bounds', undef, 'WITH (disable_on_error = true)');
+
+sub publish { $pub->safe_psql('postgres', shift); }
+sub target { $sub->safe_psql('postgres', shift); }
+
+sub rejected
+{
+	my ($id, $sql, $error) = @_;
+	my ($rc, undef, $err) = $pub->psql('postgres', $sql);
+	isnt($rc, 0, "$id refused");
+	like($err, $error, "$id diagnostic");
+}
+
+my $events = 'SELECT count(*) FROM ddlsync.ddl_channel';
+my $before = publish($events);
+for my $variant (qw(key plain))
+{
+	my $key = $variant eq 'key' ? '(PRIMARY KEY (id))' : '';
+	my $table = "typed_$variant";
+	publish("CREATE TABLE $table OF payload $key");
+	rejected("BOUND-01.$variant", "SELECT ddlsync.register_table('$table')",
+		qr/typed table "public.$table" is not supported/);
+	is(publish("SELECT count(*) FROM ddlsync.managed_tables WHERE relid='$table'::regclass"),
+		'0', 'rejected typed table is not registered');
+}
+is(publish($events), $before, 'no registration was emitted');
+
+# A matching column list on an existing target is insufficient as well.
+target('CREATE TABLE typed_key OF payload (PRIMARY KEY (id))');
+my $offset = -s $sub->logfile;
+publish(q{
+ALTER TABLE typed_key NOT OF;
+SELECT ddlsync.register_table('typed_key');
+INSERT INTO typed_key VALUES (1,'first')});
+$sub->wait_for_log(qr/typed table "public.typed_key" is not supported/, $offset);
+$sub->poll_query_until('postgres',
+	"SELECT NOT subenabled FROM pg_subscription WHERE subname='bounds'")
+  or die 'subscription did not stop';
+is(target(q{
+SELECT (SELECT count(*) FROM ddlsync.managed_tables), count(*) FROM typed_key}),
+	'0|0', 'BOUND-01.target no registration or later write before repair');
+target('ALTER TABLE typed_key NOT OF; ALTER SUBSCRIPTION bounds ENABLE');
+$pub->wait_for_catchup('bounds');
+is(target('TABLE typed_key'), '1|first', 'repair releases the queued row once');
+for my $action ('OF payload', 'NOT OF')
+{
+	rejected('BOUND-01.alter', "ALTER TABLE typed_key $action", qr/unsupported DDL.*typed_key/);
+}
+
+publish(q{
+ALTER TABLE typed_key ADD COLUMN detail payload;
+INSERT INTO typed_key VALUES (2,'second',ROW(7,'ok'))});
+$pub->wait_for_catchup('bounds');
+is(target('SELECT (detail).tag FROM typed_key WHERE id=2'), 'ok',
+	'BOUND-01.column composite columns remain supported');
+
+# A registered table must remain standalone even when the named target
+# is an unregistered partition root or an ordinary inheritance child.
+publish(q{
+CREATE TABLE items(id int NOT NULL);
+SELECT ddlsync.register_table('items');
+CREATE TABLE regions(id int NOT NULL) PARTITION BY RANGE(id);
+CREATE TABLE other(id int NOT NULL);
+CREATE TABLE pending(id int NOT NULL)});
+$pub->wait_for_catchup('bounds');
+$before = publish($events);
+for my $spec (
+	['attach', 'ALTER TABLE regions ATTACH PARTITION items FOR VALUES FROM (1) TO (10)'],
+	['create', 'CREATE TABLE new_child () INHERITS (other, items)'],
+	['inherit', 'ALTER TABLE pending INHERIT items'])
+{
+	rejected("BOUND-02.$spec->[0]", $spec->[1], qr/unsupported DDL.*items/);
+}
+is(publish($events), $before, 'no new DDL for the rejected links');
+is(publish(q{
+SELECT to_regclass('new_child') IS NULL, count(*) FROM pg_inherits
+WHERE inhparent='items'::regclass OR inhrelid='items'::regclass}),
+	't|0', 'neither a child nor a link survives rejection');
+
+# Unregistered tables can still be attached and detached, including indexes.
+publish(q{
+CREATE TABLE IF NOT EXISTS pending () INHERITS (items);
+ALTER TABLE pending INHERIT other;
+ALTER TABLE pending NO INHERIT other;
+ALTER TABLE regions ATTACH PARTITION pending FOR VALUES FROM (1) TO (10);
+CREATE INDEX regions_idx ON ONLY regions(id);
+CREATE INDEX pending_idx ON pending(id);
+ALTER INDEX regions_idx ATTACH PARTITION pending_idx});
+is(publish(q{SELECT count(*) FROM pg_inherits
+WHERE inhparent IN ('regions'::regclass, 'regions_idx'::regclass)}),
+	'2', 'BOUND-02.local unrelated table and index attachments work');
+publish('ALTER TABLE regions DETACH PARTITION pending');
+is(publish(q{SELECT relispartition FROM pg_class WHERE oid='pending'::regclass}),
+	'f', 'ordinary detach works');
+
+publish(q{
+ALTER TABLE items ADD COLUMN qty int DEFAULT 3;
+INSERT INTO items(id) VALUES (11);
+CREATE INDEX items_idx ON items(qty);
+SET allow_in_place_tablespaces = on;
+CREATE TABLESPACE hot LOCATION ''});
+$pub->wait_for_catchup('bounds');
+$before = publish($events);
+my $storage = q{SELECT relname, reltablespace <> 0 FROM pg_class
+WHERE oid IN ('items'::regclass,'items_idx'::regclass) ORDER BY relname};
+publish(q{
+ALTER TABLE items SET TABLESPACE hot;
+ALTER INDEX items_idx SET TABLESPACE hot});
+is(publish($storage), "items|t\nitems_idx|t", 'BOUND-03.single both objects moved');
+is(target($storage), "items|f\nitems_idx|f", 'target retains its own placement');
+publish(q{
+ALTER TABLE ALL IN TABLESPACE hot OWNED BY CURRENT_USER SET TABLESPACE pg_default NOWAIT;
+ALTER INDEX ALL IN TABLESPACE hot SET TABLESPACE pg_default NOWAIT});
+is(publish($storage), "items|f\nitems_idx|f", 'BOUND-03.all objects moved back');
+is(publish($events), $before, 'tablespace moves produce no events');
+publish(q{
+ALTER TABLE items RENAME qty TO units;
+INSERT INTO items VALUES (12,9)});
+$pub->wait_for_catchup('bounds');
+is(target('SELECT id,units FROM items ORDER BY id'), "11|3\n12|9",
+	'after local moves a migration and both rows arrive');
+
+$sub->stop;
+$pub->stop;
+done_testing();

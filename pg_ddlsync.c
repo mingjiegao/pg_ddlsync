@@ -200,6 +200,7 @@ typedef struct DDLCommand
 	AlterTablePreInfo *alter;
 	List	   *indexes;
 	List	   *prune;
+	List	   *inheritance_peers;
 	List	   *routes;
 	const char *publication;
 } DDLCommand;
@@ -1438,6 +1439,14 @@ validate_managed_table(Relation rel)
 	int			i;
 
 	check_schema_allowed(schema);
+
+	/* A column list alone cannot preserve a typed table's dependency. */
+	if (OidIsValid(relform->reloftype))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("typed table \"%s.%s\" is not supported by pg_ddlsync",
+						schema, table),
+				 errhint("Use an ordinary table or detach it from its type with ALTER TABLE ... NOT OF before registration.")));
 
 	if (relform->relkind != RELKIND_RELATION ||
 		relform->relpersistence != RELPERSISTENCE_PERMANENT ||
@@ -3602,6 +3611,25 @@ finish_alter_table(DDLCommand *cmd)
 	table_close(rel, AccessShareLock);
 }
 
+/*
+ * The named DDL target can be unregistered while the other end of an
+ * inheritance link is managed. Check after core has locked both ends in
+ * its normal order. CREATE IF NOT EXISTS may have added no link at all.
+ */
+static void
+check_inheritance_peers(DDLCommand *cmd)
+{
+	foreach_node(RangeVar, peer, cmd->inheritance_peers)
+	{
+		Oid			oid = RangeVarGetRelid(peer, NoLock, true);
+
+		if (managed_target(cmd, oid) &&
+			(get_rel_relispartition(oid) || has_subclass(oid)) &&
+			!subscriber_override(cmd, oid))
+			ereport_unsupported_managed_ddl(oid);
+	}
+}
+
 static void
 prepare_alter_table(DDLCommand *cmd, AlterTableStmt *alter)
 {
@@ -3610,7 +3638,25 @@ prepare_alter_table(DDLCommand *cmd, AlterTableStmt *alter)
 		? lock_ddl_target(alter->relation, true, mode, false)
 		: AlterTableLookupRelation(alter, mode);
 
-	if (!capture_target(cmd, relid) || !validate_alter_table_cmds_pre(alter, relid))
+	if (!OidIsValid(relid))
+		return;
+	if (!capture_target(cmd, relid))
+	{
+		if (alter->objtype != OBJECT_TABLE)
+			return;
+		foreach_node(AlterTableCmd, subcmd, alter->cmds)
+		{
+			if (subcmd->subtype == AT_AddInherit)
+				cmd->inheritance_peers = lappend(cmd->inheritance_peers, subcmd->def);
+			else if (subcmd->subtype == AT_AttachPartition)
+				cmd->inheritance_peers = lappend(cmd->inheritance_peers,
+												 castNode(PartitionCmd, subcmd->def)->name);
+		}
+		if (cmd->inheritance_peers)
+			cmd->after = check_inheritance_peers;
+		return;
+	}
+	if (!validate_alter_table_cmds_pre(alter, relid))
 		return;
 	cmd->relid = relid;
 	cmd->alter = capture_alter_pre_info(relid, alter->cmds);
@@ -4189,6 +4235,11 @@ prepare_utility(DDLCommand *cmd, Node *stmt)
 	{
 		case T_TruncateStmt:
 			check_truncate(cmd, castNode(TruncateStmt, stmt));
+			break;
+		case T_CreateStmt:
+			cmd->inheritance_peers = castNode(CreateStmt, stmt)->inhRelations;
+			if (cmd->inheritance_peers)
+				cmd->after = check_inheritance_peers;
 			break;
 		case T_AlterTableStmt:
 			prepare_alter_table(cmd, castNode(AlterTableStmt, stmt));
