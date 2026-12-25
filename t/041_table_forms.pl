@@ -124,7 +124,7 @@ both('SELECT * FROM stock', '1|tea|in stock', 'FORM-03.storage row copied');
 
 publish(q{
 CREATE TABLE sales(
-    tenant int, id int, tag text NULL, units int CHECK(units>0), tax int,
+    tenant int, id int, tag text NULL, units int CHECK(units>0), tax int UNIQUE NULLS DISTINCT,
     PRIMARY KEY(tenant,id) INCLUDE(tax), UNIQUE NULLS NOT DISTINCT (tag,tenant) INCLUDE(id),
     CONSTRAINT required NOT NULL units NO INHERIT,
     CONSTRAINT local_check CHECK(units<100) NO INHERIT,
@@ -157,6 +157,7 @@ for my $node ($pub, $sub)
 {
 	rejected($node, "INSERT INTO stock VALUES (2,'tea')", qr/duplicate key/, 'FORM-03.storage');
 	rejected($node, 'INSERT INTO sales VALUES (1,3,NULL,20,1)', qr/duplicate key/, 'FORM-04.keys');
+	rejected($node, "INSERT INTO sales VALUES (1,3,'tax',20,-1)", qr/duplicate key/, 'FORM-04.keys');
 	rejected($node, "INSERT INTO sales VALUES (1,3,'bad',0,1)", qr/check constraint/, 'FORM-04.checks');
 	for my $table (qw(bookings stays))
 	{
