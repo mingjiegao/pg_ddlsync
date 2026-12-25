@@ -1,76 +1,108 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
-     width="1280" height="384" viewBox="0 0 1280 384" role="img" aria-labelledby="title desc">
+     width="1280" height="414" viewBox="0 0 1280 414" role="img" aria-labelledby="title desc">
   <title id="title">Trigger-free DDL replication</title>
-  <desc id="desc">The publisher adds qty to orders and inserts (7, 3). One logical stream carries the DDL event before the row. The subscriber replays the DDL through the channel's ddlsync_am callback, then inserts the row into orders using heap.</desc>
+  <desc id="desc">A Table AM is a table's storage engine. The publisher uses heap inserts for both the DDL event in ddl_channel and the row in orders. PostgreSQL decodes the same WAL stream with pgoutput. On the subscriber, the channel's custom ddlsync_am replays ADD COLUMN qty before the built-in heap AM inserts (7, 3) into orders.</desc>
   <defs>
     <style>
       text {font-family:"Segoe UI",Arial,"Liberation Sans",sans-serif;font-size:30px;font-weight:700;fill:#edf5ff}
-      .code {font-family:"SFMono-Regular",Consolas,"Liberation Mono",monospace;font-size:25px}
+      .code {font-family:"SFMono-Regular",Consolas,"Liberation Mono",monospace;font-size:23px}
+      .label {font-size:21px}
+      .large {font-size:26px}
       .center {text-anchor:middle}
       .mint {fill:#6ce9c3}
       .blue {fill:#a7d3ff}
       .gold {fill:#ffca88}
       .panel {fill:#122236;stroke:#50799f;stroke-width:2}
+      .ddl {fill:#113a37;stroke:#48bb9b;stroke-width:2}
+      .heap {fill:#1e3955;stroke:#669ecb;stroke-width:2}
       .line {fill:none;stroke-width:4;stroke-linecap:round;stroke-linejoin:round}
-      .am {font-size:22px}
-      .num {font-size:22px;fill:#0c1522}
-      .event {font-size:26px}
+      .num {font-size:21px;fill:#0c1522}
     </style>
     <g id="db" fill="none" stroke="#a7d3ff" stroke-width="2.5">
       <ellipse cx="18" cy="7" rx="16" ry="6"/>
       <path d="M2 7v22c0 8 32 8 32 0V7M2 18c0 8 32 8 32 0"/>
     </g>
-    <path id="arrow" class="line" d="M0 0h38m-11-10 11 10-11 10"/>
+    <path id="arrow" class="line" d="M0 0h28m-9-9 9 9-9 9"/>
+    <g id="heap-insert" class="center">
+      <rect width="96" height="80" rx="11" class="heap"/>
+      <text x="48" y="34" class="code blue">heap</text>
+      <text x="48" y="60" class="label blue">insert</text>
+    </g>
   </defs>
 
-  <rect width="1280" height="384" rx="20" fill="#0c1522"/>
-  <text x="36" y="70" style="font-size:48px"><tspan class="mint">Trigger-free</tspan> DDL replication</text>
+  <rect width="1280" height="414" rx="20" fill="#0c1522"/>
+  <text x="28" y="69" style="font-size:46px"><tspan class="mint">Trigger-free</tspan> DDL replication</text>
+  <rect x="830" y="24" width="430" height="60" rx="13" class="panel"/>
+  <use xlink:href="#db" x="851" y="36"/>
+  <text x="905" y="63" class="large"><tspan class="blue">Table AM</tspan> = storage engine</text>
 
   <g id="publisher">
-    <rect class="panel" x="32" y="110" width="320" height="242" rx="18"/>
-    <use xlink:href="#db" x="56" y="132"/>
-    <text x="107" y="161">Publisher</text>
-    <rect x="55" y="192" width="274" height="58" rx="10" fill="#113a37"/>
-    <rect x="55" y="265" width="274" height="58" rx="10" fill="#1e3955"/>
-    <text x="192" y="230" class="code mint center">ADD COLUMN qty</text>
-    <text x="192" y="303" class="code blue center">INSERT (7, 3)</text>
+    <rect class="panel" x="20" y="108" width="418" height="286" rx="18"/>
+    <use xlink:href="#db" x="41" y="130"/>
+    <text x="93" y="159">Publisher</text>
+
+    <rect class="ddl" x="36" y="190" width="230" height="80" rx="11"/>
+    <text x="51" y="224" class="code mint">ADD COLUMN qty</text>
+    <text x="51" y="253" class="code label">via ddl_channel</text>
+    <use xlink:href="#arrow" x="274" y="230" stroke="#6ce9c3"/>
+    <use xlink:href="#heap-insert" x="310" y="190"/>
+
+    <rect class="heap" x="36" y="292" width="230" height="80" rx="11"/>
+    <text x="51" y="326" class="code blue">INSERT (7, 3)</text>
+    <text x="51" y="355" class="code label">into orders</text>
+    <use xlink:href="#arrow" x="274" y="332" stroke="#a7d3ff"/>
+    <use xlink:href="#heap-insert" x="310" y="292"/>
   </g>
 
   <g id="wal-stream" class="center">
-    <use xlink:href="#arrow" x="366" y="231" stroke="#ffca88"/>
-    <rect x="418" y="150" width="354" height="162" rx="18" fill="#30271e" stroke="#cc985b" stroke-width="2"/>
-    <text x="595" y="200" class="gold">One WAL stream</text>
-    <rect x="439" y="224" width="126" height="60" rx="10" fill="#113a37"/>
-    <circle cx="466" cy="254" r="17" class="mint"/>
-    <text x="466" y="262" class="num">1</text>
-    <text x="525" y="264" class="event mint">DDL</text>
-    <use xlink:href="#arrow" x="576" y="254" stroke="#ffca88"/>
-    <rect x="625" y="224" width="126" height="60" rx="10" fill="#1e3955"/>
-    <circle cx="652" cy="254" r="17" class="blue"/>
-    <text x="652" y="262" class="num">2</text>
-    <text x="711" y="264" class="event blue">Row</text>
-    <use xlink:href="#arrow" x="786" y="231" stroke="#ffca88"/>
+    <path class="line" stroke="#6ce9c3" d="M407 230h13q16 0 16 16v19q0 16 16 16"/>
+    <path class="line" stroke="#a7d3ff" d="M407 332h13q16 0 16-16v-19q0-16 16-16"/>
+    <use xlink:href="#arrow" x="452" y="281" stroke="#ffca88"/>
+    <rect x="488" y="185" width="300" height="192" rx="18" fill="#30271e" stroke="#e5a75e" stroke-width="2"/>
+    <text x="638" y="230" class="gold" style="font-size:28px">One WAL stream</text>
+    <rect x="502" y="251" width="113" height="60" rx="10" fill="#113a37"/>
+    <circle cx="528" cy="281" r="17" class="mint"/>
+    <text x="528" y="289" class="num">1</text>
+    <text x="579" y="290" class="large mint">DDL</text>
+    <use xlink:href="#arrow" x="624" y="281" stroke="#ffca88"/>
+    <rect x="661" y="251" width="113" height="60" rx="10" fill="#1e3955"/>
+    <circle cx="687" cy="281" r="17" class="blue"/>
+    <text x="687" y="289" class="num">2</text>
+    <text x="738" y="290" class="large blue">Row</text>
+    <text x="638" y="352" class="code gold">pgoutput</text>
+    <use xlink:href="#arrow" x="795" y="281" stroke="#ffca88"/>
   </g>
 
   <g id="subscriber">
-    <rect class="panel" x="838" y="110" width="410" height="242" rx="18"/>
-    <use xlink:href="#db" x="862" y="132"/>
-    <text x="913" y="161">Subscriber</text>
-    <text x="928" y="260" class="code am mint center">ddlsync_am</text>
-    <use xlink:href="#arrow" x="1007" y="252" stroke="#6ce9c3"/>
-    <text x="928" y="309" class="code am blue center">heap</text>
-    <use xlink:href="#arrow" x="1007" y="301" stroke="#a7d3ff"/>
+    <rect class="panel" x="832" y="108" width="428" height="286" rx="18"/>
+    <use xlink:href="#db" x="853" y="130"/>
+    <text x="905" y="159">Subscriber</text>
+
+    <path class="line" stroke="#6ce9c3" d="M832 281q16 0 16-16v-19q0-16 16-16h10m-9-9 9 9-9 9"/>
+    <path class="line" stroke="#a7d3ff" d="M832 281q16 0 16 16v19q0 16 16 16h10m-9-9 9 9-9 9"/>
+
+    <g class="center">
+      <rect class="ddl" x="882" y="190" width="181" height="80" rx="11"/>
+      <text x="973" y="220" class="label mint">Custom AM</text>
+      <text x="973" y="253" class="code mint">ddlsync_am</text>
+      <rect class="heap" x="882" y="292" width="181" height="80" rx="11"/>
+      <text x="973" y="322" class="label blue">Built-in AM</text>
+      <text x="973" y="355" class="code large blue">heap</text>
+    </g>
+
+    <path class="line" stroke="#6ce9c3" d="M1064 230h10q11 0 11 11v33q0 11 11 11h14m-9-9 9 9-9 9"/>
+    <path class="line" stroke="#a7d3ff" d="M1064 332h10q11 0 11 6t11 6h14m-9-9 9 9-9 9"/>
 
     <g id="orders" class="center">
-      <rect x="1061" y="184" width="164" height="142" rx="10" fill="#1e3955" stroke="#50799f" stroke-width="2"/>
-      <path d="M1062 227h162v-33q0-9-9-9h-144q-9 0-9 9Z" fill="#294a69"/>
-      <path d="M1143 228h81v48h-81Z" fill="#113a37"/>
-      <path d="M1143 228v98M1061 228h164M1061 277h164" stroke="#50799f" stroke-width="2"/>
-      <text x="1143" y="214" class="code">orders</text>
-      <text x="1102" y="261" class="code">id</text>
-      <text x="1184" y="261" class="code mint">qty</text>
-      <text x="1102" y="310" class="code blue">7</text>
-      <text x="1184" y="310" class="code blue">3</text>
+      <rect x="1118" y="190" width="126" height="182" rx="10" fill="#1e3955" stroke="#669ecb" stroke-width="2"/>
+      <path d="M1119 251h124v-51q0-9-9-9h-106q-9 0-9 9Z" fill="#294a69"/>
+      <path d="M1181 251h62v60h-62Z" fill="#113a37"/>
+      <path d="M1181 251v121M1118 251h126M1118 311h126" stroke="#669ecb" stroke-width="2"/>
+      <text x="1181" y="229" class="code">orders</text>
+      <text x="1150" y="290" class="code">id</text>
+      <text x="1213" y="290" class="code mint">qty</text>
+      <text x="1150" y="351" class="code large blue">7</text>
+      <text x="1213" y="351" class="code large blue">3</text>
     </g>
   </g>
 </svg>
