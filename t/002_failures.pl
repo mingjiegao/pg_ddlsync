@@ -71,7 +71,7 @@ expect_psql_error(
 	$node_pub,
 	"SELECT ddlsync.register_table('app.items')",
 	qr/no ready logical replication slot found/,
-	'reject register_table before subscription slot exists');
+	'JOIN-06.no-ready-slot reject register_table before subscription slot exists');
 
 # -------------------------------------------------------------------------
 # 1. Subscription creation & option guard failures on subscriber
@@ -86,13 +86,13 @@ expect_psql_error(
 	$node_sub,
 	"CREATE SUBSCRIPTION sub_bad_stream CONNECTION '$pub_connstr' PUBLICATION p_ddl, p_biz WITH (streaming = on)",
 	qr/streaming must be off on a pg_ddlsync subscription/,
-	'reject streaming = on');
+	'START-06.streaming-on reject streaming = on');
 
 expect_psql_error(
 	$node_sub,
 	"CREATE SUBSCRIPTION sub_bad_2pc CONNECTION '$pub_connstr' PUBLICATION p_ddl, p_biz WITH (two_phase = on, streaming = off)",
 	qr/two_phase = true is not supported on a pg_ddlsync subscription/,
-	'reject two_phase = on');
+	'START-06.two-phase-on reject two_phase = on');
 
 # Start as a native subscription (default streaming = parallel), verify ADD PUBLICATION p_ddl
 # requires streaming = off first, then attach p_ddl online cleanly!
@@ -126,7 +126,7 @@ expect_psql_error(
 	$node_sub,
 	"CREATE SUBSCRIPTION sub_dup CONNECTION '$pub_connstr' PUBLICATION p_ddl, p_biz WITH (streaming = off)",
 	qr/only one incoming pg_ddlsync subscription is supported per database/,
-	'reject second incoming pg_ddlsync subscription');
+	'START-06.second-incoming-ddl reject second incoming pg_ddlsync subscription');
 
 # -------------------------------------------------------------------------
 # 2. Registration & unregistration guard failures on publisher
@@ -136,7 +136,17 @@ expect_psql_error(
 	$node_pub,
 	"SELECT ddlsync.register_table('app.unpublished_tbl')",
 	qr/table "app\.unpublished_tbl" is not published in any publication/,
-	'reject unpublished table in register_table');
+	'JOIN-06.unpublished reject unpublished table in register_table');
+
+$node_pub->safe_psql('postgres', q{
+ALTER PUBLICATION p_biz ADD TABLE app.unpublished_tbl;
+SELECT ddlsync.register_table('app.unpublished_tbl');
+INSERT INTO app.unpublished_tbl VALUES (1)});
+$node_pub->wait_for_catchup('sub_fail');
+is($node_sub->safe_psql('postgres', 'SELECT * FROM app.unpublished_tbl'),
+	'1', 'enrollment succeeds after adding the table to the publication');
+$node_pub->safe_psql('postgres', 'DROP TABLE app.unpublished_tbl');
+$node_pub->wait_for_catchup('sub_fail');
 
 # Reject when a logical replication slot is inactive / disabled
 $node_sub->safe_psql('postgres', "ALTER SUBSCRIPTION sub_fail DISABLE");
@@ -147,7 +157,7 @@ expect_psql_error(
 	$node_pub,
 	"SELECT ddlsync.register_table('app.items')",
 	qr/logical replication slot "sub_fail" is not ready/,
-	'reject register_table when replication slot is not ready');
+	'JOIN-06.inactive-slot reject register_table when replication slot is not ready');
 $node_sub->safe_psql('postgres', "ALTER SUBSCRIPTION sub_fail ENABLE");
 $node_pub->wait_for_catchup('sub_fail');
 
@@ -183,18 +193,23 @@ expect_psql_error(
 	qr/cannot manage pg_ddlsync internal tables/,
 	'reject registering internal extension table');
 
-# Row filter or column list on published table rejected at registration
-$node_pub->safe_psql(
-	'postgres', q{
-CREATE TABLE app.filtered_tbl (id int PRIMARY KEY, v text);
-CREATE PUBLICATION p_filtered FOR TABLE app.filtered_tbl (id) WHERE (id > 0);
-});
-expect_psql_error(
-	$node_pub,
-	"SELECT ddlsync.register_table('app.filtered_tbl')",
-	qr/has a row filter or column list on table "app\.filtered_tbl"/,
-	'reject publication row filter / column list at registration');
-$node_pub->safe_psql('postgres', "DROP PUBLICATION p_filtered");
+# Exercise the two publication restrictions independently.
+$node_pub->safe_psql('postgres', 'CREATE TABLE app.filtered_tbl (id int PRIMARY KEY, v text)');
+for my $case (
+	['JOIN-07.row-filter', 'WHERE (id > 0)'],
+	['JOIN-07.column-list', '(id)'],
+	['combined publication filter', '(id) WHERE (id > 0)'])
+{
+	my ($name, $clause) = @$case;
+	$node_pub->safe_psql('postgres',
+		"CREATE PUBLICATION p_filtered FOR TABLE app.filtered_tbl $clause");
+	expect_psql_error(
+		$node_pub,
+		"SELECT ddlsync.register_table('app.filtered_tbl')",
+		qr/has a row filter or column list on table "app\.filtered_tbl"/,
+		"$name rejects a partial publication");
+	$node_pub->safe_psql('postgres', "DROP PUBLICATION p_filtered");
+}
 
 # Privilege check (non-superuser rejected)
 $node_pub->safe_psql('postgres', "CREATE ROLE ddlsync_unpriv LOGIN");
@@ -218,47 +233,81 @@ CREATE TABLE app.bad_part (id int) PARTITION BY RANGE (id);
 CREATE TABLE app.bad_parent (id int PRIMARY KEY);
 CREATE TABLE app.bad_child () INHERITS (app.bad_parent);
 CREATE TABLE app.bad_zerocol ();
-CREATE TABLE app.bad_fk_tbl (id int PRIMARY KEY, pid int REFERENCES app.bad_parent(id));
+CREATE FOREIGN DATA WRAPPER dummy;
+CREATE SERVER local_dummy FOREIGN DATA WRAPPER dummy;
+CREATE FOREIGN TABLE app.bad_foreign (id int) SERVER local_dummy;
 
 CREATE PUBLICATION p_bad_candidates FOR TABLE
-    app.bad_part, app.bad_child, app.bad_zerocol, app.bad_fk_tbl;
+    app.bad_part, app.bad_child, app.bad_zerocol;
 });
 
 expect_psql_error(
 	$node_pub,
 	"SELECT ddlsync.register_table('app.bad_unlogged')",
 	qr/is not published|ordinary permanent heap table/,
-	'reject UNLOGGED table');
+	'JOIN-07.unlogged reject UNLOGGED table');
 
 expect_psql_error(
 	$node_pub,
 	"SELECT ddlsync.register_table('app.bad_part')",
 	qr/ordinary permanent heap table/,
-	'reject partitioned table');
+	'JOIN-07.partitioned reject partitioned table');
 
 expect_psql_error(
 	$node_pub,
 	"SELECT ddlsync.register_table('app.bad_child')",
 	qr/ordinary permanent heap table/,
-	'reject inherited table');
+	'JOIN-07.inherited reject inherited table');
 
 expect_psql_error(
 	$node_pub,
 	"SELECT ddlsync.register_table('app.bad_zerocol')",
 	qr/zero-column tables are not supported/,
-	'reject zero-column table');
+	'JOIN-07.zero-column reject zero-column table');
 
 expect_psql_error(
 	$node_pub,
-	"SELECT ddlsync.register_table('app.bad_fk_tbl')",
-	qr/constraint .* is not supported/,
-	'reject table with FOREIGN KEY constraint at registration');
+	"CREATE TEMP TABLE bad_temp (id int); SELECT ddlsync.register_table('bad_temp')",
+	qr/is not published|ordinary permanent heap table|cannot be managed/,
+	'JOIN-07.temporary rejects a temporary table');
+
+expect_psql_error(
+	$node_pub,
+	"SELECT ddlsync.register_table('app.bad_foreign')",
+	qr/is not published|ordinary permanent heap table/,
+	'JOIN-07.foreign rejects a foreign table');
+
+# A failed enrollment must leave both existing data and constraints intact.
+for my $case (
+	['foreign-key', 'FOREIGN KEY (v) REFERENCES app.bad_parent(id)'],
+	['exclusion', 'EXCLUDE USING btree (v WITH =)'],
+	['deferrable', 'UNIQUE (v) DEFERRABLE'])
+{
+	my ($name, $constraint) = @$case;
+	$node_pub->safe_psql('postgres', qq{
+CREATE TABLE app.restricted (id int PRIMARY KEY, v int, CONSTRAINT bad $constraint);
+INSERT INTO app.restricted VALUES (1, NULL);
+ALTER PUBLICATION p_bad_candidates ADD TABLE app.restricted});
+	my $snapshot = q{
+SELECT id, v IS NULL, pg_get_constraintdef(oid)
+FROM app.restricted CROSS JOIN pg_constraint
+WHERE conrelid = 'app.restricted'::regclass AND conname = 'bad'};
+	my $before = $node_pub->safe_psql('postgres', $snapshot);
+	expect_psql_error($node_pub, "SELECT ddlsync.register_table('app.restricted')",
+		qr/constraint "bad".* is not supported/, "JOIN-08.$name rejects enrollment");
+	is($node_pub->safe_psql('postgres', $snapshot), $before,
+		"$name rejection preserves existing rows and constraints");
+	$node_pub->safe_psql('postgres', 'DROP TABLE app.restricted');
+}
 
 expect_psql_error(
 	$node_pub,
 	"SELECT ddlsync.unregister_table('app.items')",
 	qr/is not registered in pg_ddlsync/,
 	'reject unregistering an unregistered table');
+
+is($node_pub->safe_psql('postgres', 'SELECT count(*) FROM ddlsync.managed_tables'),
+	'0', 'none of the rejected tables was registered');
 
 # Register valid app.items (even with pre-existing rows!)
 $node_pub->safe_psql('postgres',
@@ -268,11 +317,23 @@ $node_pub->wait_for_catchup('sub_fail');
 $node_pub->safe_psql('postgres', "SELECT ddlsync.register_table('app.items')");
 $node_pub->wait_for_catchup('sub_fail');
 
+my $registrations = q{SELECT relid, registered_at FROM ddlsync.managed_tables ORDER BY 1};
+my @peers = ($node_pub, $node_sub);
+my @before = map { $_->safe_psql('postgres', $registrations) } @peers;
 expect_psql_error(
 	$node_pub,
 	"SELECT ddlsync.register_table('app.items')",
 	qr/already registered in pg_ddlsync/,
-	'reject duplicate registration');
+	'JOIN-11.duplicate reject duplicate registration');
+
+expect_psql_error(
+	$node_sub,
+	"SELECT ddlsync.register_table('app.items')",
+	qr/cannot call ddlsync\.register_table on a subscriber/,
+	'JOIN-11.subscriber reject register_table on subscriber');
+
+is_deeply([map { $_->safe_psql('postgres', $registrations) } @peers],
+	\@before, 'duplicate and subscriber attempts preserve registrations and timestamps');
 
 # -------------------------------------------------------------------------
 # 3. Full transaction ROLLBACK and SAVEPOINT subtransaction rollback safety
@@ -454,12 +515,6 @@ expect_psql_error(
 # -------------------------------------------------------------------------
 # 5. Subscriber-side local modification guards
 # -------------------------------------------------------------------------
-expect_psql_error(
-	$node_sub,
-	"SELECT ddlsync.register_table('app.items')",
-	qr/cannot call ddlsync\.register_table on a subscriber/,
-	'reject register_table on subscriber');
-
 expect_psql_error(
 	$node_sub,
 	"ALTER SUBSCRIPTION sub_fail DROP PUBLICATION p_ddl",

@@ -32,6 +32,7 @@ CREATE SEQUENCE seq;
 CREATE PUBLICATION "All tables" FOR ALL TABLES EXCEPT (TABLE ONLY parent, region),
     ALL SEQUENCES WITH (publish = 'insert', publish_via_partition_root = true);
 CREATE PUBLICATION explicit_orders FOR TABLE orders;
+CREATE PUBLICATION schema_orders FOR TABLES IN SCHEMA public;
 CREATE PUBLICATION p_ddl FOR ALL TABLES;
 });
 my $business = q{
@@ -42,7 +43,7 @@ SELECT pubname, puballtables, puballsequences, pubinsert, pubupdate, pubviaroot,
 FROM pg_publication p WHERE pubname <> 'p_ddl' ORDER BY pubname};
 my $original = $pub->safe_psql('postgres', $business);
 my ($rc, $out, $err) = $pub->psql('postgres', 'CREATE EXTENSION pg_ddlsync');
-isnt($rc, 0, 'reserved publication name conflict aborts installation');
+isnt($rc, 0, 'START-04.base reserved publication name conflict aborts installation');
 like($err, qr/p_ddl.*already has members/, 'name conflict identifies the existing publication');
 is($pub->safe_psql('postgres', q{
 SELECT puballtables FROM pg_publication WHERE pubname = 'p_ddl'}), 't',
@@ -56,7 +57,7 @@ DROP EXTENSION pg_ddlsync;
 CREATE EXTENSION pg_ddlsync;
 });
 is($pub->safe_psql('postgres', $business), $original,
-	'preserve ONLY, partition exclusions, sequence membership and options');
+	'START-03.all-with-exclusions preserves exclusions, sequence membership and options');
 is($pub->safe_psql('postgres', q{
 SELECT pubname, tablename FROM pg_publication_tables WHERE schemaname = 'ddlsync'}),
 	'p_ddl|ddl_channel', 'only p_ddl publishes the channel and no publication publishes the registry')
@@ -66,9 +67,14 @@ SELECT tablename FROM pg_publication_tables WHERE pubname = 'All tables' ORDER B
 	"child\norders", 'excluded parent does not exclude its inheritance child');
 is($pub->safe_psql('postgres', q{
 SELECT tablename FROM pg_publication_tables WHERE pubname = 'explicit_orders'}),
-	'orders', 'explicit publication is unchanged');
+	'orders', 'START-03.explicit retains the selected table');
+is($pub->safe_psql('postgres', q{
+SELECT tablename FROM pg_publication_tables WHERE pubname = 'schema_orders' ORDER BY 1}),
+	"child\neast\norders\nparent", 'START-03.schema retains the business schema');
 
-$sub->safe_psql('postgres', 'ALTER SUBSCRIPTION live ADD PUBLICATION p_ddl');
+$sub->safe_psql('postgres', 'CREATE SEQUENCE seq');
+$sub->safe_psql('postgres', q{
+ALTER SUBSCRIPTION live ADD PUBLICATION p_ddl, explicit_orders, schema_orders, "All tables"});
 $sub->wait_for_subscription_sync($pub, 'live');
 $pub->poll_query_until('postgres', q{
 SELECT EXISTS (SELECT FROM pg_stat_replication r JOIN pg_stat_activity a USING (pid)
