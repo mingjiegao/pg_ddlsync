@@ -21,9 +21,11 @@
 #include "catalog/dependency.h"
 #include "catalog/index.h"
 #include "catalog/namespace.h"
+#include "catalog/objectaccess.h"
 #include "catalog/objectaddress.h"
 #include "catalog/partition.h"
 #include "catalog/pg_am_d.h"
+#include "catalog/pg_attrdef.h"
 #include "catalog/pg_constraint.h"
 #include "catalog/pg_depend.h"
 #include "catalog/pg_extension.h"
@@ -210,6 +212,8 @@ static bool ddlsync_require_ready_slot = true;
 static bool ddlsync_allow_subscriber_ddl = false;
 static bool ddlsync_internal = false;
 static ProcessUtility_hook_type prev_ProcessUtility_hook = NULL;
+static object_access_hook_type prev_object_access_hook = NULL;
+static DDLCommand *cascade_command = NULL;
 
 /* -------------------------------------------------------------------------
  * Identity & Core Extension Object Lookups
@@ -3642,7 +3646,7 @@ prepare_alter_table(DDLCommand *cmd, AlterTableStmt *alter)
 		return;
 	if (!capture_target(cmd, relid))
 	{
-		if (alter->objtype != OBJECT_TABLE)
+		if (alter->objtype != OBJECT_TABLE && alter->objtype != OBJECT_FOREIGN_TABLE)
 			return;
 		foreach_node(AlterTableCmd, subcmd, alter->cmds)
 		{
@@ -3880,6 +3884,58 @@ check_indirect_drop(DDLCommand *cmd, Oid relid)
 	if (!subscriber_override(cmd, relid))
 		ereport_unsupported_managed_ddl(relid);
 	cmd->after = finish_prune;
+}
+
+/*
+ * Core discovers the full dependency graph under lock. Inspect actual
+ * deletions instead of maintaining a second traversal of pg_depend.
+ */
+static void
+guard_cascade(ObjectAccessType access, Oid classid, Oid objid,
+			  int subid, void *arg)
+{
+	Oid			relid = InvalidOid;
+
+	if (prev_object_access_hook)
+		prev_object_access_hook(access, classid, objid, subid, arg);
+	if (access != OAT_DROP)
+		return;
+
+	if (classid == RelationRelationId)
+		relid = get_rel_relkind(objid) == RELKIND_INDEX
+			? IndexGetRelation(objid, true) : objid;
+	else if (classid == AttrDefaultRelationId)
+		relid = GetAttrDefaultColumnAddress(objid).objectId;
+	else if (classid == ConstraintRelationId)
+	{
+		HeapTuple	tup = SearchSysCache1(CONSTROID, ObjectIdGetDatum(objid));
+
+		if (HeapTupleIsValid(tup))
+		{
+			relid = ((Form_pg_constraint) GETSTRUCT(tup))->conrelid;
+			ReleaseSysCache(tup);
+		}
+	}
+
+	if (managed_target(cascade_command, relid))
+		check_indirect_drop(cascade_command, relid);
+}
+
+static bool
+is_cascading_drop(Node *stmt)
+{
+	if (IsA(stmt, DropOwnedStmt))
+		return castNode(DropOwnedStmt, stmt)->behavior == DROP_CASCADE;
+	if (IsA(stmt, DropStmt))
+	{
+		DropStmt   *drop = castNode(DropStmt, stmt);
+
+		/* Uninstalling pg_ddlsync removes the registry itself. */
+		return drop->behavior == DROP_CASCADE &&
+			!(drop->removeType == OBJECT_EXTENSION &&
+			  list_member(drop->objects, makeString("pg_ddlsync")));
+	}
+	return false;
 }
 
 static void
@@ -4237,7 +4293,8 @@ prepare_utility(DDLCommand *cmd, Node *stmt)
 			check_truncate(cmd, castNode(TruncateStmt, stmt));
 			break;
 		case T_CreateStmt:
-			cmd->inheritance_peers = castNode(CreateStmt, stmt)->inhRelations;
+		case T_CreateForeignTableStmt:
+			cmd->inheritance_peers = ((CreateStmt *) stmt)->inhRelations;
 			if (cmd->inheritance_peers)
 				cmd->after = check_inheritance_peers;
 			break;
@@ -4304,8 +4361,12 @@ static bool
 should_inspect_utility(Node *stmt, ProcessUtilityContext context)
 {
 	if (!ddlsync_enabled || stmt == NULL || creating_extension ||
-		ddlsync_internal || MyLogicalRepWorker != NULL ||
-		context == PROCESS_UTILITY_SUBCOMMAND)
+		ddlsync_internal || MyLogicalRepWorker != NULL)
+		return false;
+
+	/* CREATE SCHEMA runs its table definitions as subcommands. */
+	if (context == PROCESS_UTILITY_SUBCOMMAND &&
+		!IsA(stmt, CreateStmt) && !IsA(stmt, CreateForeignTableStmt))
 		return false;
 
 	return IsA(stmt, CreateSubscriptionStmt) || IsA(stmt, AlterSubscriptionStmt) ||
@@ -4319,6 +4380,8 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 					   DestReceiver *dest, QueryCompletion *qc)
 {
 	DDLCommand	cmd = {0};
+	ProcessUtility_hook_type next = prev_ProcessUtility_hook ?
+		prev_ProcessUtility_hook : standard_ProcessUtility;
 
 	if (should_inspect_utility(pstmt->utilityStmt, context))
 	{
@@ -4341,12 +4404,27 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 		}
 	}
 
-	if (prev_ProcessUtility_hook != NULL)
-		prev_ProcessUtility_hook(pstmt, queryString, readOnlyTree, context,
-								 params, queryEnv, dest, qc);
+	/* Install the object hook only while core processes DROP CASCADE. */
+	if (cmd.stmt && !cascade_command && is_cascading_drop(cmd.stmt))
+	{
+		cascade_command = &cmd;
+		prev_object_access_hook = object_access_hook;
+		object_access_hook = guard_cascade;
+		PG_TRY();
+		{
+			next(pstmt, queryString, readOnlyTree, context,
+				 params, queryEnv, dest, qc);
+		}
+		PG_FINALLY();
+		{
+			object_access_hook = prev_object_access_hook;
+			cascade_command = NULL;
+		}
+		PG_END_TRY();
+	}
 	else
-		standard_ProcessUtility(pstmt, queryString, readOnlyTree, context,
-								params, queryEnv, dest, qc);
+		next(pstmt, queryString, readOnlyTree, context,
+			 params, queryEnv, dest, qc);
 
 	if (cmd.after != NULL || cmd.routes)
 	{

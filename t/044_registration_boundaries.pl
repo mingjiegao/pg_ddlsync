@@ -72,19 +72,26 @@ CREATE TABLE items(id int NOT NULL);
 SELECT ddlsync.register_table('items');
 CREATE TABLE regions(id int NOT NULL) PARTITION BY RANGE(id);
 CREATE TABLE other(id int NOT NULL);
+CREATE FOREIGN DATA WRAPPER dummy;
+CREATE SERVER dummy FOREIGN DATA WRAPPER dummy;
+CREATE FOREIGN TABLE pending_ext(id int NOT NULL) SERVER dummy;
 CREATE TABLE pending(id int NOT NULL)});
 $pub->wait_for_catchup('bounds');
 $before = publish($events);
 for my $spec (
 	['attach', 'ALTER TABLE regions ATTACH PARTITION items FOR VALUES FROM (1) TO (10)'],
 	['create', 'CREATE TABLE new_child () INHERITS (other, items)'],
+	['nested', 'CREATE SCHEMA archive CREATE TABLE old_items () INHERITS (public.items)'],
+	['foreign', 'CREATE FOREIGN TABLE ext_items () INHERITS (items) SERVER dummy'],
+	['foreign-alter', 'ALTER FOREIGN TABLE pending_ext INHERIT items'],
 	['inherit', 'ALTER TABLE pending INHERIT items'])
 {
 	rejected("BOUND-02.$spec->[0]", $spec->[1], qr/unsupported DDL.*items/);
 }
 is(publish($events), $before, 'no new DDL for the rejected links');
 is(publish(q{
-SELECT to_regclass('new_child') IS NULL, count(*) FROM pg_inherits
+SELECT to_regclass('new_child') IS NULL
+    AND to_regclass('ext_items') IS NULL AND to_regnamespace('archive') IS NULL, count(*) FROM pg_inherits
 WHERE inhparent='items'::regclass OR inhrelid='items'::regclass}),
 	't|0', 'neither a child nor a link survives rejection');
 
@@ -136,6 +143,76 @@ INSERT INTO items VALUES (12,9)});
 $pub->wait_for_catchup('bounds');
 is(target('SELECT id,units FROM items ORDER BY id'), "11|3\n12|9",
 	'after local moves a migration and both rows arrive');
+
+# Shared dependencies can remove a column, just its default, a CHECK or
+# an expression index. An unrelated dependent object must survive errors.
+my $deps = q{
+CREATE DOMAIN amount AS integer;
+CREATE TYPE state AS ENUM ('open','closed');
+CREATE FUNCTION tax(int) RETURNS int LANGUAGE SQL IMMUTABLE RETURN $1+1;
+CREATE FUNCTION price() RETURNS int LANGUAGE SQL IMMUTABLE RETURN 8;
+CREATE FUNCTION positive(int) RETURNS bool LANGUAGE SQL IMMUTABLE RETURN $1 > 0;
+CREATE FUNCTION bucket(int) RETURNS int LANGUAGE SQL IMMUTABLE RETURN $1/10;
+CREATE COLLATION local_c FROM "C"};
+target($deps);
+publish(qq{
+$deps;
+CREATE ROLE type_owner;
+ALTER DOMAIN amount OWNER TO type_owner;
+CREATE UNLOGGED TABLE local_sales(id int, total amount);
+CREATE TABLE sales(id int PRIMARY KEY, total amount DEFAULT price(),
+    status state, code text COLLATE local_c,
+    cost int GENERATED ALWAYS AS (tax(total)) STORED,
+    CHECK (positive(id)));
+CREATE INDEX by_bucket ON sales(bucket(id));
+CREATE TABLE returns(id int PRIMARY KEY, refund amount);
+SELECT ddlsync.register_table('sales');
+SELECT ddlsync.register_table('returns');
+INSERT INTO sales(id,status) VALUES (1,'open')});
+$pub->wait_for_catchup('bounds');
+$before = publish($events);
+for my $spec (
+	['domain', 'DOMAIN amount'], ['enum', 'TYPE state'],
+	['generated', 'FUNCTION tax(int)'], ['default', 'FUNCTION price()'],
+	['check', 'FUNCTION positive(int)'], ['index', 'FUNCTION bucket(int)'],
+	['collation', 'COLLATION local_c'])
+{
+	rejected("BOUND-04.$spec->[0]", "DROP $spec->[1] CASCADE",
+		qr/unsupported DDL.*(sales|returns)/);
+}
+rejected('BOUND-04.owner', 'DROP OWNED BY type_owner CASCADE', qr/unsupported DDL.*(sales|returns)/);
+is(publish($events), $before, 'failed cascades leave no channel events');
+my ($rc, undef, $err) = $sub->psql('postgres', 'DROP FUNCTION price() CASCADE');
+isnt($rc, 0, 'subscriber cannot drop a replicated default');
+like($err, qr/cannot locally modify.*sales/, 'BOUND-04.subscriber guarded on the target');
+
+# Catch an error and perform another DROP in the same backend.
+publish(q{
+DO $$
+BEGIN
+    DROP DOMAIN amount CASCADE;
+    RAISE EXCEPTION 'unexpected success';
+EXCEPTION WHEN feature_not_supported THEN NULL;
+END $$;
+CREATE DOMAIN unused AS int;
+ALTER TABLE local_sales ADD COLUMN scratch unused;
+DROP DOMAIN unused CASCADE;
+INSERT INTO local_sales VALUES (2,9);
+ALTER TABLE sales ADD COLUMN details text DEFAULT 'kept';
+INSERT INTO sales(id,status) VALUES (2,'closed');
+INSERT INTO returns VALUES (3,10)});
+is(publish('TABLE local_sales'), '2|9', 'BOUND-04.rollback only the unrelated drop commits');
+$pub->wait_for_catchup('bounds');
+for my $n ($pub, $sub)
+{
+	is($n->safe_psql('postgres', q{
+SELECT id,total,status,cost,details FROM sales ORDER BY id;
+SELECT * FROM returns;
+SELECT to_regclass('by_bucket') IS NOT NULL, count(*) FROM pg_constraint
+WHERE conrelid='sales'::regclass AND contype='c'}),
+		"1|8|open|9|kept\n2|8|closed|9|kept\n3|10\nt|1",
+		'dependencies and subsequent changes on ' . $n->name);
+}
 
 $sub->stop;
 $pub->stop;
