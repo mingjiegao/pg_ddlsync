@@ -3089,6 +3089,7 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 	List	   *dropped_defaults = NIL;
 	List	   *attached_cons = NIL;
 	List	   *other_constraints = NIL;
+	StringInfo	type_sql = NULL;
 	bool		has_ri = false;
 	ListCell   *lc;
 	SysScanDesc scan;
@@ -3158,7 +3159,7 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 			has_ri = true;
 	}
 
-	/* Phase 2: Pre-type-change drops (DROP COLUMN, DROP EXPRESSION, DROP IDENTITY, DROP DEFAULT, DROP NOT NULL) */
+	/* Phase 2: Emit drops and collect type changes. */
 	foreach(lc, alter->cmds)
 	{
 		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
@@ -3209,9 +3210,37 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 
 			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
 		}
+		else if (cmd->subtype == AT_AlterColumnType)
+		{
+			AttrNumber	attnum = get_attnum(relid, cmd->name);
+			Form_pg_attribute att;
+
+			if (!AttributeNumberIsValid(attnum))
+				elog(ERROR, "altered column \"%s\" not found", cmd->name);
+			att = TupleDescAttr(desc, attnum - 1);
+
+			if (type_sql == NULL)
+			{
+				type_sql = makeStringInfo();
+				appendStringInfo(type_sql, "ALTER TABLE ONLY %s.%s ",
+								 quote_identifier(schema), quote_identifier(table));
+			}
+			else
+				appendStringInfoString(type_sql, ", ");
+			appendStringInfo(type_sql, "ALTER COLUMN %s TYPE %s",
+							 quote_identifier(cmd->name),
+							 format_type_safe(att->atttypid, att->atttypmod));
+			append_nondefault_collation(att, type_sql);
+		}
 	}
 
-	/* Phase 3: ADD COLUMN and ALTER COLUMN TYPE */
+	/*
+	 * Phase 3: PostgreSQL rebuilds shared constraints after all type changes
+	 * and resolves new generated columns against the resulting types.
+	 */
+	if (type_sql)
+		emit_event(channel, DDL_EXEC, schema, table, pubnames, type_sql->data);
+
 	foreach(lc, alter->cmds)
 	{
 		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
@@ -3236,24 +3265,6 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 							 quote_identifier(schema),
 							 quote_identifier(table));
 			format_column_def(rel, att, &sql);
-			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql.data);
-		}
-		else if (cmd->subtype == AT_AlterColumnType)
-		{
-			AttrNumber	attnum = get_attnum(relid, cmd->name);
-			Form_pg_attribute att;
-			StringInfoData sql;
-
-			if (!AttributeNumberIsValid(attnum))
-				elog(ERROR, "altered column \"%s\" not found", cmd->name);
-			att = TupleDescAttr(desc, attnum - 1);
-			initStringInfo(&sql);
-			appendStringInfo(&sql, "ALTER TABLE ONLY %s.%s ALTER COLUMN %s TYPE %s",
-							 quote_identifier(schema),
-							 quote_identifier(table),
-							 quote_identifier(cmd->name),
-							 format_type_safe(att->atttypid, att->atttypmod));
-			append_nondefault_collation(att, &sql);
 			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql.data);
 		}
 	}
