@@ -4,11 +4,11 @@
 use strict;
 use warnings FATAL => 'all';
 use Test::More;
-use t::DDLSync qw(node subscribe);
+use t::DDLSync qw(node subscribe check_payment);
 
 my $pub = node('pub', 'CREATE PUBLICATION p_biz FOR ALL TABLES');
 my $sub = node('sub');
-subscribe($pub, $sub, 'retry');
+subscribe($pub, $sub, 'retry', undef, 'WITH (disable_on_error = true)');
 sub publish { $pub->safe_psql('postgres', shift); }
 publish(q{
 CREATE TABLE payments(id int PRIMARY KEY);
@@ -19,9 +19,7 @@ sub progress
 {
 	++$marker;
 	publish("INSERT INTO payments VALUES ($marker)");
-	$pub->wait_for_catchup('retry');
-	is($sub->safe_psql('postgres', "SELECT count(*) FROM payments WHERE id=$marker"),
-		'1', "payment $marker arrives once");
+	check_payment($sub, 'retry', $marker);
 }
 
 sub rejected

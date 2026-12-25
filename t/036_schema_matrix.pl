@@ -4,7 +4,7 @@
 # the table, while only the administrator calls the registration functions.
 use strict;
 use warnings FATAL => 'all';
-use t::DDLSync qw(node subscribe);
+use t::DDLSync qw(node subscribe check_payment);
 use Test::More;
 
 my $pub = node('pub', 'CREATE PUBLICATION p_biz FOR ALL TABLES');
@@ -48,13 +48,7 @@ sub progress
 {
 	++$marker;
 	$a->query_safe("INSERT INTO public.payments VALUES ($marker)");
-	$sub->poll_query_until('postgres', qq{
-SELECT NOT subenabled OR EXISTS (SELECT FROM public.payments WHERE id = $marker)
-FROM pg_subscription WHERE subname = 'grid'})
-	  or die "timed out waiting for payment $marker";
-	is($b->query_safe("SELECT count(*) FROM public.payments WHERE id = $marker"),
-		'1', "payment $marker arrived once")
-	  or BAIL_OUT("apply stopped in $schema");
+	check_payment($sub, 'grid', $marker);
 }
 
 sub check_table

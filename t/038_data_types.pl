@@ -4,7 +4,7 @@
 use strict;
 use warnings FATAL => 'all';
 use Test::More;
-use t::DDLSync qw(node subscribe);
+use t::DDLSync qw(node subscribe check_payment);
 
 my $types = q{
 CREATE TYPE stage AS ENUM ('draft', 'done');
@@ -26,16 +26,11 @@ GRANT INSERT ON payments TO merchant;
 SELECT ddlsync.register_table('payments');
 SET ROLE merchant});
 
-sub advance
+sub progress
 {
 	++$marker;
 	$a->query_safe("INSERT INTO payments VALUES ($marker)");
-	$sub->poll_query_until('postgres', qq{
-SELECT NOT subenabled OR EXISTS (SELECT FROM payments WHERE id = $marker)
-FROM pg_subscription WHERE subname = 'types'})
-	  or die "timed out waiting for payment $marker";
-	is($b->query_safe("SELECT count(*) FROM payments WHERE id = $marker"), '1',
-		"payment $marker arrived once") or BAIL_OUT('type migration blocked replay');
+	check_payment($sub, 'types', $marker);
 }
 
 # Cast expected literals independently on each node. JSON has no equality
@@ -66,7 +61,7 @@ RESET ROLE;
 SELECT ddlsync.register_table('$table');
 SET ROLE merchant;
 INSERT INTO $table (id) VALUES (1)});
-	advance();
+	progress();
 
 	my $definition = qq{
 SELECT format_type(atttypid, atttypmod), pg_get_expr(adbin, adrelid)
@@ -76,7 +71,7 @@ WHERE attrelid = '$table'::regclass AND attname = 'v'};
 	{
 		is($b->query_safe("SELECT id FROM $table"), '1', 'row predates the column');
 		$a->query_safe("ALTER TABLE $table ADD COLUMN $column");
-		advance();
+		progress();
 	}
 	elsif ($path eq 'CAST-01')
 	{
@@ -86,12 +81,12 @@ WHERE attrelid = '$table'::regclass AND attname = 'v'};
 		$a->query_safe("BEGIN; $alter");
 		isnt($a->query_safe($definition), $before, 'definition changed before rollback');
 		$a->query_safe('ROLLBACK');
-		advance();
+		progress();
 		is($_->query_safe($definition), $before, 'rollback preserved the original declaration')
 		  for ($a, $b);
 		check_values($table, $type, $first);
 		$a->query_safe($alter);
-		advance();
+		progress();
 		($type, $first, $other) = ($target, $converted, $next);
 	}
 	my $decl = $a->query_safe($definition);
@@ -99,17 +94,17 @@ WHERE attrelid = '$table'::regclass AND attname = 'v'};
 	is($b->query_safe($definition), $decl, 'type, modifiers and default match');
 	check_values($table, $type, $first);
 	$a->query_safe("INSERT INTO $table VALUES (2, DEFAULT), (3, $other), (4, NULL)");
-	advance();
+	progress();
 	check_values($table, $type, $first, $first, $other, 'NULL');
 	if ($path eq 'TYPE-02')
 	{
 		$a->query_safe("ALTER TABLE $table ALTER COLUMN v SET DEFAULT $other");
-		advance();
+		progress();
 		my $changed = $a->query_safe($definition);
 		isnt($changed, $decl, 'the default changed');
 		is($b->query_safe($definition), $changed, 'new default reached the subscriber');
 		$a->query_safe("INSERT INTO $table (id) VALUES (5)");
-		advance();
+		progress();
 		check_values($table, $type, $first, $first, $other, 'NULL', $other);
 	}
 }

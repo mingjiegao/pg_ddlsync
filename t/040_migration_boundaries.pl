@@ -3,14 +3,14 @@
 use strict;
 use warnings FATAL => 'all';
 use Test::More;
-use t::DDLSync qw(node subscribe);
+use t::DDLSync qw(node subscribe check_payment);
 
 # C and pg_unicode_fast lowercase the same accented capital differently.
 my @init = (extra => ['--encoding=UTF8', '--locale=C']);
 my $domain = 'CREATE DOMAIN product_name AS text COLLATE pg_catalog.pg_unicode_fast';
 my $pub = node('pub', "$domain; CREATE PUBLICATION p_biz FOR ALL TABLES", @init);
 my $sub = node('sub', $domain, @init);
-subscribe($pub, $sub, 'migrate');
+subscribe($pub, $sub, 'migrate', undef, 'WITH (disable_on_error = true)');
 
 sub publish { return $pub->safe_psql('postgres', shift); }
 sub target { return $sub->safe_psql('postgres', shift); }
@@ -23,9 +23,7 @@ sub progress
 {
 	++$marker;
 	publish("INSERT INTO payments VALUES ($marker)");
-	$pub->wait_for_catchup('migrate');
-	is(target("SELECT count(*) FROM payments WHERE id=$marker"), '1',
-		"independent payment $marker arrived once");
+	check_payment($sub, 'migrate', $marker);
 }
 
 my $first = q{U&'\00C9t\00E9'};
