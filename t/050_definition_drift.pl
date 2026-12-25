@@ -8,10 +8,12 @@ use t::DDLSync qw(node subscribe check_payment);
 
 my $pub = node('pub', q{
 CREATE PUBLICATION p_biz FOR ALL TABLES;
-CREATE DOMAIN fee AS int DEFAULT 1 CHECK (VALUE >= 0);
+CREATE FUNCTION valid_fee(int) RETURNS bool LANGUAGE sql IMMUTABLE RETURN $1 >= 0;
+CREATE DOMAIN fee AS int DEFAULT 1 CHECK (valid_fee(VALUE));
 CREATE DOMAIN rebate AS int});
 my $sub = node('sub', q{
-CREATE DOMAIN fee AS int DEFAULT 9 CHECK (VALUE >= 0);
+CREATE FUNCTION valid_fee(int) RETURNS bool LANGUAGE sql IMMUTABLE RETURN $1 >= 1;
+CREATE DOMAIN fee AS int DEFAULT 9 CHECK (valid_fee(VALUE));
 CREATE DOMAIN rebate AS int DEFAULT 7});
 subscribe($pub, $sub, 'drift', undef, 'WITH (disable_on_error = true)');
 
@@ -45,6 +47,9 @@ my $bills = report('bills');
 like(publish($bills), qr/"type public.fee", "domain default", "1"/, 'source domain default');
 like(target($bills), qr/"type public.fee", "domain default", "9"/,
 	'DOMAIN-03.compare the local domain still differs');
+like(target($bills), qr/"function public.valid_fee\(integer\)", "definition", .*>= 1/,
+	'DOMAIN-03.check-function domain CHECK depends on a local function');
+target(q{CREATE OR REPLACE FUNCTION valid_fee(int) RETURNS bool LANGUAGE sql IMMUTABLE RETURN $1 >= 0});
 for my $n ($pub, $sub)
 {
 	$n->safe_psql('postgres', 'ALTER DOMAIN fee SET DEFAULT 5; ALTER DOMAIN rebate DROP DEFAULT');

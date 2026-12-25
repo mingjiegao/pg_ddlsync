@@ -104,7 +104,8 @@ CROSS JOIN LATERAL (
     FROM (
         SELECT 'pg_attrdef'::regclass AS classid, oid FROM pg_attrdef WHERE adrelid = c.oid
         UNION ALL
-        SELECT 'pg_constraint'::regclass, oid FROM pg_constraint WHERE conrelid = c.oid
+        SELECT 'pg_constraint'::regclass, oid FROM pg_constraint
+        WHERE conrelid = c.oid OR contypid IN (SELECT atttypid FROM attrs)
         UNION ALL
         SELECT 'pg_class'::regclass, indexrelid FROM pg_index WHERE indrelid = c.oid
         UNION ALL

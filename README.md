@@ -200,9 +200,11 @@ Registration supports different database encodings when PostgreSQL can convert a
 
 When registering a table that already exists on a subscriber, pg_ddlsync compares the SQL expressions for stored and virtual generated columns. If the expressions differ, replay stops before the subscriber registers the table or forwards the event. Correct the column named in the error on the subscriber and retry the original transaction. If the subscription disabled itself on error, enable it again after the correction.
 
-Keep domain definitions, functions, collations and database locale settings consistent across nodes. Text replication of `money` requires matching `lc_monetary` settings. [Compare existing tables](docs/operations.md#compare-definitions) before registration. For an added domain column, replay uses the publisher's default for historical rows, then restores domain inheritance. This does not change the subscriber's domain definition. An explicit `COLLATE "default"` on a domain column overrides the domain's own collation. If the column was replicated by an earlier build, [compare the column definitions](docs/operations.md#compare-definitions) and check existing generated values on both nodes. A new build does not recalculate old rows.
+### Shared types, functions and locales
 
-Keep the definitions of referenced functions consistent across nodes. The check compares the expressions that call those functions and does not inspect their bodies.
+[Compare existing tables](docs/operations.md#compare-definitions) before registration. Registration compares generated expressions, including the names of the functions they call. Use the schema report to compare the function definitions. Keep locale settings consistent across nodes, especially `lc_monetary` for text replication of `money`.
+
+For an added domain column, replay uses the publisher's default for historical rows and then restores domain inheritance. Keep the domain definitions aligned. An explicit `COLLATE "default"` overrides the domain's own collation. After upgrading an earlier build, check column definitions and existing generated values on both nodes. Installing a new build does not recalculate old rows.
 
 ### Local TRUNCATE on a subscriber
 
