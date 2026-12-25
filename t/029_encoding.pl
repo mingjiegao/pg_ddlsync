@@ -42,10 +42,12 @@ INSERT INTO sales VALUES (1, 4);
 INSERT INTO existing VALUES (2, 5);
 INSERT INTO other VALUES (9)});
 	$pub->wait_for_catchup('sync');
-	is($sub->safe_psql('postgres', 'SELECT * FROM sales'), '1|4|8|7',
-		"$tag bootstraps a missing table and replays subsequent DDL");
-	is($sub->safe_psql('postgres', 'SELECT * FROM existing ORDER BY id'),
-		"1|3|6\n2|5|10", "$tag matches an existing generated expression");
+	my $pair_id = lc(join('-', @$pair));
+	my $name = q{U&"caf\00E9"};
+	is($sub->safe_psql('postgres', "SELECT id,$name,doubled,qty FROM sales"), '1|4|8|7',
+		($from eq $to ? $tag : "JOIN-10.$pair_id-new") . ' bootstraps a missing table');
+	is($sub->safe_psql('postgres', "SELECT id,$name,doubled FROM existing ORDER BY id"),
+		"1|3|6\n2|5|10", "JOIN-10.$pair_id-existing matches an existing generated expression");
 	is($sub->safe_psql('postgres', 'SELECT * FROM other'), '9',
 		"$tag continues applying writes to other tables");
 	$sub->stop;

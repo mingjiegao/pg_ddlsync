@@ -64,15 +64,51 @@ sync_sequences('REFRESH SEQUENCES', 2);
 is($sub->safe_psql('postgres', $counters), $pub->safe_psql('postgres', $counters),
 	'final refresh copies both stopped counters');
 
-$sub->safe_psql('postgres', 'ALTER SUBSCRIPTION sub_demo DISABLE');
-$sub->poll_query_until('postgres', q{
+sub pause_subscription
+{
+	my ($subscriber) = @_;
+	$subscriber->safe_psql('postgres', 'ALTER SUBSCRIPTION sub_demo DISABLE');
+	$subscriber->poll_query_until('postgres', q{
 SELECT NOT EXISTS (SELECT FROM pg_stat_subscription
                    WHERE subname = 'sub_demo' AND pid IS NOT NULL)})
-  or die 'waiting for subscription workers to stop';
+	  or die 'waiting for subscription workers to stop';
+}
+
+pause_subscription($sub);
 $pub->stop;
-is($sub->safe_psql('postgres', q{
-INSERT INTO orders DEFAULT VALUES RETURNING id;
-INSERT INTO tickets DEFAULT VALUES RETURNING id;
-}), "4\n20", 'first local writes continue serial and identity with their own increments');
+is($sub->safe_psql('postgres', 'INSERT INTO orders DEFAULT VALUES RETURNING id'), '4',
+	'REC-07.serial the new writer follows keys 1 through 3');
+is($sub->safe_psql('postgres', 'INSERT INTO tickets DEFAULT VALUES RETURNING id'), '20',
+	'REC-07.identity-step-five the new writer follows keys 10 and 15');
 $sub->stop;
+
+# Unplanned loss of a different publisher. An external ledger records a
+# committed order and subsequent reservations during a subscription outage.
+my $writer = node('writer', 'CREATE PUBLICATION p_biz FOR ALL TABLES');
+my $target = node('target');
+subscribe($writer, $target, 'sub_demo');
+$writer->safe_psql('postgres', q{
+CREATE TABLE orders(id serial PRIMARY KEY);
+SELECT ddlsync.register_table('orders');
+INSERT INTO orders DEFAULT VALUES});
+$writer->wait_for_catchup('sub_demo');
+pause_subscription($target);
+my $missing = $writer->safe_psql('postgres', 'INSERT INTO orders DEFAULT VALUES RETURNING id');
+my $reserved = $writer->safe_psql('postgres', q{
+SELECT max(nextval('orders_id_seq')) FROM generate_series(1, 5)});
+$writer->stop('immediate');
+
+# Keep application writes paused. Neither the replicated data nor the table
+# maximum after reconciling missing rows accounts for reserved IDs.
+is($target->safe_psql('postgres', 'SELECT max(id) + 1 FROM orders'), $missing,
+	'REC-08.base the apparent next key was already assigned on the lost publisher');
+$target->safe_psql('postgres', "INSERT INTO orders VALUES ($missing)");
+cmp_ok($target->safe_psql('postgres', 'SELECT max(id) + 1 FROM orders'), '<=', $reserved,
+	'even the reconciled maximum would reuse a reservation');
+$target->safe_psql('postgres', "SELECT setval('orders_id_seq', $reserved)");
+is($target->safe_psql('postgres', q{
+INSERT INTO orders DEFAULT VALUES;
+SELECT id FROM orders ORDER BY id}), "1\n2\n8",
+	'after manual recovery the first new order is above the recorded reservations');
+$target->stop;
 done_testing();

@@ -9,7 +9,7 @@
 | Deploy while applications are reading and writing | [Transactions and concurrency](#transactions-and-concurrency) |
 | Change who receives a table or stop tracking it | [Subscriptions and routing](#subscriptions-and-routing) |
 | Diagnose a problem, restore a backup, or switch writers | [Operations and recovery](#operations-and-recovery) |
-| Generate a test or extend the matrix | [Case examples](#case-examples) · [Adding cases](#adding-cases) |
+| Generate a test or extend the matrix | [Case examples](#case-examples) · [Checking coverage](#checking-routine-coverage) · [Adding cases](#adding-cases) |
 
 ## How to read the matrix
 
@@ -245,6 +245,12 @@ Verify that B also defines `DEFAULT 10` and `NOT NULL`. A row sent with 10 does 
 | Immediately | A rejects the rename. Both original publications remain. | A commits. B reports the missing type. Neither the new column, the new order nor payment 102 is visible there. |
 | Next action | Keep `p_east`, change the `qty` default on A to 42 and insert with the value omitted. | Create only the matching enum on B and enable the subscription. |
 | Pass condition | B and C both define the new default and have exactly one copy of the new row with 42. | B has the column, one correctly graded order and one payment 102. A later write arrives. |
+
+## Checking routine coverage
+
+CI checks routine coverage after the full test suite succeeds. To reproduce it locally after a successful full `make check`, run `perl tools/check_matrix.pl` from the extension directory. For a separate build tree, pass its `tmp_check/log` directory as the argument. The command compares P0 and P1 IDs with passing TAP descriptions. It reports missing IDs and unknown names. P2 load experiments are separate.
+
+An ID can appear on several assertions. It counts once. Review the observations in the test against the row before claiming coverage. A matching label alone cannot establish that the test checks the right result.
 
 ## Adding cases
 

@@ -177,8 +177,8 @@ On the subscriber, keep the default refresh when removing publications so Postgr
 
 ### Adding a subscriber to a registered table
 
-1. Keep DDL paused for that table while the new node joins. For a populated table, pre-create the matching schema on the new node and let native initial sync copy the rows. If the table is empty, pg_ddlsync can create it on a missing target when you use `copy_data = false`. This option applies to the whole subscription, so first verify that no other table needs an initial copy.
-2. Include `p_ddl` and the business publication in one subscription. Wait for streaming and for any existing target tables to reach `READY`.
+1. Pause DDL for the joining table. Pre-create matching tables on the new subscriber for every table already in the publication. Let PostgreSQL copy existing rows. `copy_data = false` skips the initial row copy for the entire subscription. PostgreSQL still looks up the target tables.
+2. Include `p_ddl` and the business publication in one subscription. Wait for streaming and for existing targets to reach `READY`. To let pg_ddlsync create a missing **empty** table, subscribe to `p_ddl` and an empty business publication first. Then add the empty table to that publication on the sender and keep it empty until registration arrives.
 3. On the original publisher run `SELECT ddlsync.refresh_table('app.orders');`. Verify the registration in `ddlsync.managed_tables` on the new node before resuming DDL. Repeating the call is safe. It sends metadata only. It cannot restore missing rows or repair earlier schema drift.
 
 ### Checking a cascade
@@ -335,6 +335,9 @@ Run both the single-node `pg_regress` suite and the multi-node `PostgreSQL::Test
 
 ```sh
 make -C contrib/pg_ddlsync check
+
+# Check routine case IDs against the full run before running a subset
+(cd contrib/pg_ddlsync && perl tools/check_matrix.pl)
 
 # Run an individual TAP suite:
 make -C contrib/pg_ddlsync check PROVE_TESTS=t/001_basic.pl

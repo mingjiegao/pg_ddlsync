@@ -23,13 +23,16 @@ CREATE TABLE orders (id int PRIMARY KEY);
 }
 
 my $connstr = $pub->connstr . ' dbname=postgres';
-$pub->safe_psql('postgres', 'CREATE PUBLICATION p_biz FOR TABLE orders');
+$pub->safe_psql('postgres', 'CREATE PUBLICATION p_biz FOR TABLE orders; INSERT INTO orders VALUES (0)');
 $sub->safe_psql(
 	'postgres', qq{
 CREATE SUBSCRIPTION sub_biz CONNECTION '$connstr'
-    PUBLICATION p_biz WITH (streaming = off, copy_data = false);
+    PUBLICATION p_biz WITH (streaming = off);
 });
 $sub->wait_for_subscription_sync($pub, 'sub_biz');
+
+is($sub->safe_psql('postgres', 'SELECT id FROM orders'), '0',
+	'native initial copy includes the historical order');
 
 my $mapping = q{
 SELECT srrelid::regclass, srsubstate FROM pg_subscription_rel
@@ -42,7 +45,7 @@ for my $action ('ADD', 'SET')
 	my $attach = "ALTER SUBSCRIPTION sub_biz $action PUBLICATION $pubs";
 	my ($ret, $stdout, $stderr) =
 	  $sub->psql('postgres', "$attach WITH (refresh = false)");
-	isnt($ret, 0, "$action rejects attaching p_ddl without a refresh");
+	isnt($ret, 0, "START-06.attach-without-refresh rejects $action without a refresh");
 	like($stderr, qr/refresh.*p_ddl|p_ddl.*refresh/i,
 		"$action explains the refresh requirement");
 	is($sub->safe_psql('postgres',
@@ -83,15 +86,24 @@ SELECT EXISTS (
 	$pub->safe_psql(
 		'postgres', qq{
 SELECT ddlsync.register_table('orders');
+BEGIN;
 ALTER TABLE orders ADD COLUMN $column int;
 INSERT INTO orders (id, $column) VALUES ($id, 42);
+COMMIT;
 });
 	$pub->wait_for_catchup('sub_biz');
 	is($sub->safe_psql('postgres',
 			"SELECT count(*) FROM ddlsync.managed_tables WHERE relid = 'orders'::regclass"),
 		'1', "$action delivers the registration");
-	is($sub->safe_psql('postgres', "SELECT $column FROM orders WHERE id = $id"),
-		'42', "$action delivers the new column and subsequent data");
+	my $case = lc($action) . '-publication';
+	is($sub->safe_psql('postgres',
+			"SELECT count(*), count(*) FILTER (WHERE id = 0),
+			        max($column) FILTER (WHERE id = $id) FROM orders"),
+		($id + 1) . '|1|42', "START-05.$case keeps old rows and delivers the new column");
+
+	is($sub->safe_psql('postgres', "SELECT id, $column FROM orders ORDER BY id"),
+		"0|\n1|\n2|42", 'JOIN-03.initial-copy preserves copied and live rows once')
+	  if $action eq 'ADD';
 
 	$pub->safe_psql('postgres', "SELECT ddlsync.unregister_table('orders')");
 	$pub->wait_for_catchup('sub_biz');

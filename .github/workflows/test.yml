@@ -42,3 +42,7 @@ jobs:
       - name: Run SQL regression and TAP tests
         working-directory: postgres
         run: make -j"$(nproc)" -C contrib/pg_ddlsync check
+
+      - name: Check P0 and P1 case IDs against the test matrix
+        working-directory: postgres/contrib/pg_ddlsync
+        run: perl tools/check_matrix.pl

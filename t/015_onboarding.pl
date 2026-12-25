@@ -18,11 +18,11 @@ my $b = node('b', "$table; CREATE PUBLICATION p_down FOR ALL TABLES");
 my $c = node('c', $table);
 subscribe($a, $b, 'ab');
 my $check = q{SELECT ddlsync.check_downstream('orders')};
-is($b->safe_psql('postgres', $check), 'f', 'no downstream stream on a terminal node');
+is($b->safe_psql('postgres', $check), 'f', 'ROUTE-09.terminal no outgoing stream on a terminal node');
 subscribe($b, $c, 'bc', 'p_down', 'WITH (streaming = off)');
 is($a->safe_psql('postgres', $check), 't', 'first hop is covered');
 my ($ret, $out, $err) = $b->psql('postgres', $check);
-isnt($ret, 0, 'second hop reports missing channel');
+isnt($ret, 0, 'ROUTE-09.missing-ddl second hop reports missing channel');
 like($err, qr/"bc".*"p_down".*"p_ddl"/, 'error identifies slot and publication');
 
 $a->safe_psql('postgres', q{
@@ -30,7 +30,7 @@ SELECT ddlsync.register_table('orders');
 INSERT INTO orders VALUES (1);
 });
 $a->wait_for_catchup('ab');
-$b->wait_for_catchup('bc');
+$b->wait_for_catchup('bc', 'replay', $b->lsn('insert'));
 my $registered = q{SELECT count(*) FROM ddlsync.managed_tables
     WHERE relid = 'orders'::regclass};
 is($c->safe_psql('postgres', $registered), '0', 'a missed registration needs a refresh');
@@ -40,7 +40,7 @@ $b->poll_query_until('postgres', q{
 SELECT query LIKE '%p_ddl%' FROM pg_stat_activity
 WHERE backend_type = 'walsender' AND application_name = 'bc'})
   or die 'second hop did not restart';
-is($b->safe_psql('postgres', $check), 't', 'corrected second hop is covered');
+is($b->safe_psql('postgres', $check), 't', 'ROUTE-09.covered-relay corrected second hop is covered');
 my $refresh = q{SELECT ddlsync.refresh_table('orders')};
 $a->safe_psql('postgres', $refresh);
 $a->safe_psql('postgres', q{
@@ -48,7 +48,7 @@ CREATE INDEX orders_idx ON orders (id);
 INSERT INTO orders VALUES (2);
 });
 $a->wait_for_catchup('ab');
-$b->wait_for_catchup('bc');
+$b->wait_for_catchup('bc', 'replay', $b->lsn('insert'));
 is($c->safe_psql('postgres', $registered), '1', 'refresh is forwarded by a registered relay');
 is($c->safe_psql('postgres', q{SELECT to_regclass('orders_idx'), count(*) FROM orders}),
 	'orders_idx|2', 'index and data reached the last node');
@@ -77,14 +77,17 @@ $d->safe_psql('postgres', 'ALTER SUBSCRIPTION ad ENABLE');
 $a->wait_for_catchup('ad');
 $a->safe_psql('postgres', $refresh);
 $a->safe_psql('postgres', q{
+CREATE INDEX after_refresh ON orders (id);
 ALTER TABLE orders ADD COLUMN amount int DEFAULT 10;
 INSERT INTO orders VALUES (4, 40);
 });
 $a->wait_for_catchup('ad');
 $a->wait_for_catchup('ab');
-$b->wait_for_catchup('bc');
+$b->wait_for_catchup('bc', 'replay', $b->lsn('insert'));
 for my $n ($b, $c, $d)
 {
+	is($n->safe_psql('postgres', "SELECT to_regclass('after_refresh')"), 'after_refresh',
+		'ROUTE-03.populated-ready the next index reaches each node');
 	is($n->safe_psql('postgres', $registered), '1', 'exactly one registration after refresh');
 	is($n->safe_psql('postgres', 'SELECT id, amount FROM orders ORDER BY id'),
 		"1|10\n2|10\n3|10\n4|40", 'initial copy and new rows applied exactly once');
@@ -96,9 +99,39 @@ my $empty = 'CREATE TABLE empty_orders (id int PRIMARY KEY)';
 $b->safe_psql('postgres', $empty);
 $a->safe_psql('postgres', "$empty; SELECT ddlsync.register_table('empty_orders')");
 $a->wait_for_catchup('ab');
-$b->wait_for_catchup('bc');
+$b->wait_for_catchup('bc', 'replay', $b->lsn('insert'));
 is($c->safe_psql('postgres', "SELECT to_regclass('empty_orders')"), 'empty_orders',
 	'empty table can still be created on the last hop');
+# A new terminal joins the cascade after an earlier migration.
+$a->safe_psql('postgres', 'ALTER TABLE empty_orders ADD COLUMN qty int DEFAULT 7');
+$a->wait_for_catchup('ab');
+$a->wait_for_catchup('ad');
+$b->wait_for_catchup('bc', 'replay', $b->lsn('insert'));
+my $empty_stamp = q{SELECT registered_at FROM ddlsync.managed_tables
+WHERE relid = 'empty_orders'::regclass};
+my @existing = ($a, $b, $c, $d);
+my @before = map { $_->safe_psql('postgres', $empty_stamp) } @existing;
+# Even with copy_data off, CREATE SUBSCRIPTION checks that relations already
+# in the publication exist. Add the table after connecting the new node.
+$b->safe_psql('postgres', 'CREATE PUBLICATION p_late');
+my $late = node('late');
+subscribe($b, $late, 'be', 'p_ddl, p_late', 'WITH (copy_data = false)');
+$b->safe_psql('postgres', 'ALTER PUBLICATION p_late ADD TABLE empty_orders');
+$a->safe_psql('postgres', q{
+SELECT ddlsync.refresh_table('empty_orders');
+SELECT ddlsync.refresh_table('empty_orders');
+CREATE INDEX later ON empty_orders (qty);
+INSERT INTO empty_orders (id) VALUES (1);
+});
+$a->wait_for_catchup('ab');
+$a->wait_for_catchup('ad');
+$b->wait_for_catchup($_, 'replay', $b->lsn('insert')) for qw(bc be);
+is_deeply([map { $_->safe_psql('postgres', $empty_stamp) } @existing], \@before,
+	'ROUTE-03.empty-missing repeated refresh preserves existing registrations');
+is($late->safe_psql('postgres', q{
+SELECT to_regclass('later'), id, qty FROM empty_orders}),
+	'later|1|7', 'ROUTE-03.new-last-hop empty target receives prior definition, new index and row');
+$late->stop;
 $d->stop;
 $c->stop;
 $b->stop;

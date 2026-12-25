@@ -85,8 +85,16 @@ CREATE SUBSCRIPTION sub_native CONNECTION '$connstr'
     PUBLICATION "Sales, p_ddl" WITH (copy_data = false);
 });
 $sub->wait_for_subscription_sync($pub, 'sub_native');
-check_rejected('native_only', 'reject a business-only stream',
+check_rejected('native_only', 'JOIN-06.business-only rejects a business-only stream',
 	qr/slot "sub_native" streams publication "Sales, p_ddl" without "p_ddl"/);
+
+# A separate channel subscription cannot order DDL with the native rows.
+$sub->safe_psql('postgres',
+	"CREATE SUBSCRIPTION sub_ddl CONNECTION '$connstr' PUBLICATION p_ddl");
+$sub->wait_for_subscription_sync($pub, 'sub_ddl');
+check_rejected('native_only', 'JOIN-06.split-subscriptions cannot deliver DDL separately',
+	qr/slot "sub_native" .* without "p_ddl"/);
+$sub->safe_psql('postgres', 'DROP SUBSCRIPTION sub_ddl');
 
 $sub->safe_psql(
 	'postgres', qq{
@@ -97,7 +105,7 @@ $sub->wait_for_subscription_sync($pub, 'sub_covered');
 check_rejected('mixed', 'a covered stream cannot compensate for an uncovered one',
 	qr/slot "sub_native" .* without "p_ddl"/);
 is($pub->safe_psql('postgres', q{SELECT ddlsync.check_downstream('unmatched')}),
-	'f', 'unrelated native streams do not imply a downstream route');
+	'f', 'ROUTE-09.unrelated-stream unrelated streams do not imply coverage');
 check_rejected('unmatched', 'reject a table with no matching business stream');
 
 # Only sub_covered carries orders. Its DDL must still reach the subscriber.
@@ -110,6 +118,16 @@ INSERT INTO orders VALUES (1, 42);
 $pub->wait_for_catchup('sub_covered');
 is($sub->safe_psql('postgres', 'SELECT amount FROM orders WHERE id = 1'),
 	'42', 'an unrelated native stream does not block DDL and DML replication');
+
+# Once only the combined subscription remains, enrollment can be retried.
+$sub->safe_psql('postgres', 'DROP SUBSCRIPTION sub_native');
+$pub->safe_psql('postgres', q{
+SELECT ddlsync.register_table('native_only');
+ALTER TABLE native_only ADD COLUMN n int;
+INSERT INTO native_only VALUES (1, 8)});
+$pub->wait_for_catchup('sub_covered');
+is($sub->safe_psql('postgres', 'SELECT * FROM native_only'), '1|8',
+	'combining both publications restores enrollment and ordered writes');
 
 $sub->stop;
 $pub->stop;

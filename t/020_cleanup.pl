@@ -21,12 +21,16 @@ SELECT ddlsync.register_table('orders');
 });
 $source->wait_for_catchup('upstream');
 $relay->wait_for_catchup('downstream');
+my $count = 'SELECT count(*) FROM ddlsync.ddl_channel';
 for my $bad ('0', '-1 day', 'infinity', 'invalid')
 {
+	my %cases = ('0' => 'zero', '-1 day' => 'negative', infinity => 'infinite');
 	my ($ret, $stdout, $stderr) =
 	  $source->psql('postgres', "\\set retention '$bad'\n$apply");
 	isnt($ret, 0, "reject invalid retention $bad");
 	like($stderr, qr/retention|interval/, 'explain invalid policy');
+	is($source->safe_psql('postgres', $count), '1',
+		"OPS-04.$cases{$bad} preserves history") if exists $cases{$bad};
 }
 
 # Pause both links before altering the table. Each link must replay the
@@ -47,7 +51,7 @@ INSERT INTO orders VALUES (7, 3);
 for my $link (@links)
 {
 	my ($pub, $sub, $name) = @$link;
-	my $count = 'SELECT count(*) FROM ddlsync.ddl_channel';
+	my $role = $name eq 'upstream' ? 'publisher' : 'relay';
 	like($pub->safe_psql('postgres', $preview), qr/\|0$/,
 		"$name keeps recent rows by default");
 	like($pub->safe_psql('postgres', q{
@@ -67,7 +71,7 @@ ROLLBACK;
 	$sub->safe_psql('postgres', "ALTER SUBSCRIPTION $name ENABLE");
 	$pub->wait_for_catchup($name);
 	is($sub->safe_psql('postgres', 'SELECT id, qty FROM orders'), '7|3',
-		"$name replayed the pending DDL and row");
+		"OPS-03.$role replayed the pending DDL and row");
 }
 
 $source->safe_psql('postgres', q{
