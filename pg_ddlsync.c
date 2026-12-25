@@ -30,6 +30,7 @@
 #include "catalog/pg_extension.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_namespace_d.h"
+#include "catalog/pg_proc.h"
 #include "catalog/pg_publication.h"
 #include "catalog/pg_publication_rel.h"
 #include "catalog/pg_sequence.h"
@@ -54,7 +55,6 @@
 #include "optimizer/optimizer.h"
 #include "parser/parse_coerce.h"
 #include "parser/parse_collate.h"
-#include "parser/parse_func.h"
 #include "parser/parser.h"
 #include "replication/slot.h"
 #include "replication/walsender.h"
@@ -225,9 +225,16 @@ ddlsync_ext_nspoid(void)
 static char *
 local_origin_node(void)
 {
-	Oid			salt = LookupFuncName(list_make2(makeString(DDLSYNC_SCHEMA),
-												 makeString("_node_salt")),
-								  0, NULL, false);
+	oidvector  *noargs = buildoidvector(NULL, 0);
+	Oid			salt;
+
+	/* As for the registry, ordinary table owners need no schema grants. */
+	salt = GetSysCacheOid3(PROCNAMEARGSNSP, Anum_pg_proc_oid,
+						   CStringGetDatum("_node_salt"), PointerGetDatum(noargs),
+						   ObjectIdGetDatum(ddlsync_ext_nspoid()));
+	pfree(noargs);
+	if (!OidIsValid(salt))
+		elog(ERROR, "pg_ddlsync installation salt is missing");
 
 	return psprintf(UINT64_FORMAT ":%u:%s", GetSystemIdentifier(), MyDatabaseId,
 					TextDatumGetCString(OidFunctionCall0(salt)));
