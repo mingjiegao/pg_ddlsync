@@ -371,9 +371,9 @@ PG_DDLSYNC_LOAD=1 PG_DDLSYNC_SOAK_SECONDS=86400 \
   make -C contrib/pg_ddlsync check PROVE_TESTS=t/091_soak.pl
 ```
 
-Four pgbench clients update 1,024 keys. The table owner changes the default and rebuilds an index about every 30 seconds on long runs. One subscriber pauses for half the run or approximately 60 seconds, whichever comes first. Watch disk space and the per-round samples in `contrib/pg_ddlsync/tmp_check/log/regress_log_091_soak`. They report WAL generated since startup of the writers, maximum slot backlog and retention, database size and cumulative PostgreSQL read and write bytes on the publisher.
+Four pgbench clients update 1,024 keys. The table owner changes the default and rebuilds an index about every 30 seconds on long runs. One subscriber pauses for half the run or approximately 60 seconds, whichever comes first. Watch disk space and the per-round samples in `contrib/pg_ddlsync/tmp_check/log/regress_log_091_soak`. They report WAL generated since startup of the writers, maximum slot backlog and retention, database size, cumulative PostgreSQL read and write bytes on the publisher, and memory allocated to the persistent DDL session.
 
-Compare the writer and migration p50, p95 and p99 latencies, time to replay the queued marker and time to reach the final marker everywhere. Writer latency includes scheduling delay at the requested rate. Long runs sample about 50,000 transactions. Migration latency includes opening the connection. Set `PG_TEST_TIMEOUT_DEFAULT` in seconds if a single catch-up operation needs more than the TAP timeout. A short run checks the workflow only.
+Compare the writer, table lock acquisition and migration p50, p95 and p99 latencies, time to replay the queued marker and time to reach the final marker everywhere. Writer latency includes scheduling delay at the requested rate. Long runs sample about 50,000 transactions. The migration measurement includes acquiring the table lock and collecting the memory sample. Set `PG_TEST_TIMEOUT_DEFAULT` in seconds if a single catch-up operation needs more than the TAP timeout. A short run checks the workflow only.
 
 ## Adding cases
 

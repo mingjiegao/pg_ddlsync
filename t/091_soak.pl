@@ -85,19 +85,26 @@ $pub->poll_query_until('postgres', 'SELECT bool_or(qty > 0) FROM orders')
   or die "no writer activity: $err";
 
 my ($round, $resumed) = (0, 0);
-my @ddl;
+my $owner = $pub->background_psql('postgres');
+my (@ddl, @locks);
 while (time - $start < $seconds)
 {
 	++$round;
 	my $before = time;
-	$pub->safe_psql('postgres', qq{
-SET ROLE owner;
+	# Time the same table lock that ALTER COLUMN SET DEFAULT requires.
+	my ($lock, $memory) = split /\|/, $owner->query_safe(qq{
 BEGIN;
+SET LOCAL ROLE owner;
+SELECT clock_timestamp() AS started \\gset
+LOCK TABLE orders IN ACCESS EXCLUSIVE MODE;
+SELECT (1e6 * extract(epoch FROM clock_timestamp() - :'started'::timestamptz))::bigint AS lock_us \\gset
 ALTER TABLE orders ALTER COLUMN fee SET DEFAULT $round;
 DROP INDEX by_qty;
 CREATE INDEX by_qty ON orders(qty);
-COMMIT});
+COMMIT;
+SELECT :lock_us, sum(total_bytes) FROM pg_backend_memory_contexts}, verbose => 0);
 	push @ddl, int(1e6 * (time - $before));
+	push @locks, $lock;
 	my $pause = min(30, $seconds / 4, $seconds - (time - $start));
 	sleep($pause) if $pause > 0;
 	$writers->pump_nb;
@@ -110,7 +117,7 @@ SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), '$lsn'),
        (SELECT sum(read_bytes) FROM pg_stat_io),
        (SELECT sum(write_bytes) FROM pg_stat_io)
 FROM pg_replication_slots WHERE slot_type='logical'});
-	diag("round $round bytes (WAL|max backlog|max retained|database|read|written) $stats");
+	diag("round $round bytes (WAL|max backlog|max retained|database|read|written|DDL backend) $stats|$memory");
 	if (!$resumed && time - $start >= min(60, $seconds / 2))
 	{
 		$pub->safe_psql('postgres', 'INSERT INTO payments VALUES (1)');
@@ -125,6 +132,7 @@ FROM pg_replication_slots WHERE slot_type='logical'});
 	}
 	last unless $writers->pumpable;
 }
+$owner->quit;
 $writers->finish or die "pgbench failed: $err";
 ok($resumed && $round >= 2, 'repeated migrations and resumed the slow destination');
 like($out, qr/number of failed transactions: 0 /, 'no writer failures');
@@ -143,7 +151,8 @@ my ($file) = glob("$dir/latency.*");
 open my $log, '<', $file or die "pgbench latency log: $!";
 latency('writers', map { (split)[2] } <$log>);
 close $log;
-latency('migration including connection', @ddl);
+latency('table lock acquisition', @locks);
+latency('migration', @ddl);
 
 my $drain = time;
 $pub->safe_psql('postgres', 'INSERT INTO orders(id,qty) VALUES (1025,0); INSERT INTO payments VALUES (2)');
