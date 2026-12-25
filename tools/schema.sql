@@ -29,6 +29,10 @@ FROM targets t
 LEFT JOIN pg_class c ON c.oid = t.relid
 LEFT JOIN ddlsync.managed_tables m ON m.relid = t.relid
 CROSS JOIN LATERAL (
+    WITH attrs AS (
+        SELECT * FROM pg_attribute
+        WHERE attrelid = c.oid AND attnum > 0 AND NOT attisdropped
+    )
     SELECT 'table' AS object, 'registration' AS property,
            CASE WHEN c.oid IS NULL THEN 'missing table'
                 WHEN m.relid IS NULL THEN 'not registered'
@@ -39,10 +43,10 @@ CROSS JOIN LATERAL (
                 WHEN 'f' THEN 'full' WHEN 'i' THEN 'index' END
     UNION ALL
     SELECT 'table', 'column order', string_agg(quote_ident(attname), ', ' ORDER BY attnum)
-    FROM pg_attribute WHERE attrelid = c.oid AND attnum > 0 AND NOT attisdropped
+    FROM attrs
     UNION ALL
     SELECT 'column ' || quote_ident(a.attname), p.key, p.val
-    FROM pg_attribute a
+    FROM attrs a
     JOIN pg_type t ON t.oid = a.atttypid
     LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
     -- A converted serial column can still own its old sequence.
@@ -67,7 +71,48 @@ CROSS JOIN LATERAL (
         (CASE a.attgenerated WHEN 's' THEN 'generated stored' WHEN 'v' THEN 'generated virtual'
               ELSE 'default' END, pg_get_expr(ad.adbin, ad.adrelid))
     ) p(key, val)
-    WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+    UNION ALL
+    SELECT 'type ' || ty.oid::regtype::text, p.key, p.val
+    FROM pg_type ty
+    CROSS JOIN LATERAL (VALUES
+        ('domain base', CASE WHEN ty.typtype = 'd'
+             THEN format_type(ty.typbasetype, ty.typtypmod) END),
+        ('domain default', pg_get_expr(ty.typdefaultbin, 0)),
+        ('domain constraints', (SELECT jsonb_agg(pg_get_constraintdef(oid)
+             ORDER BY conname)::text FROM pg_constraint WHERE contypid = ty.oid)),
+        ('labels', (SELECT jsonb_agg(enumlabel ORDER BY enumsortorder)::text
+             FROM pg_enum WHERE enumtypid = ty.oid)),
+        ('fields', (SELECT jsonb_agg(jsonb_build_array(attname, format_type(atttypid, atttypmod),
+             nullif(attcollation, 0)::regcollation::text) ORDER BY attnum)::text
+             FROM pg_attribute WHERE attrelid = ty.typrelid AND attnum > 0 AND NOT attisdropped))
+    ) p(key, val)
+    WHERE ty.oid IN (SELECT atttypid FROM attrs) AND ty.typtype IN ('d', 'e', 'c')
+    UNION ALL
+    SELECT 'collation ' || co.oid::regcollation::text, 'definition',
+           jsonb_build_object('provider', coalesce(db.datlocprovider, co.collprovider),
+               'locale', coalesce(db.datlocale, co.colllocale, db.datcollate, co.collcollate),
+               'ctype', coalesce(db.datctype, co.collctype),
+               'deterministic', co.collisdeterministic, 'rules', co.collicurules,
+               'recorded', coalesce(db.datcollversion, co.collversion),
+               'actual', pg_collation_actual_version(co.oid))::text
+    FROM pg_collation co
+    LEFT JOIN pg_database db ON co.collprovider = 'd' AND db.datname = current_database()
+    WHERE co.oid IN (SELECT attcollation FROM attrs)
+    UNION ALL
+    -- Inspect direct function references without walking arbitrary function bodies.
+    SELECT DISTINCT 'function ' || f.oid::regprocedure::text, 'definition', pg_get_functiondef(f.oid)
+    FROM (
+        SELECT 'pg_attrdef'::regclass AS classid, oid FROM pg_attrdef WHERE adrelid = c.oid
+        UNION ALL
+        SELECT 'pg_constraint'::regclass, oid FROM pg_constraint WHERE conrelid = c.oid
+        UNION ALL
+        SELECT 'pg_class'::regclass, indexrelid FROM pg_index WHERE indrelid = c.oid
+        UNION ALL
+        SELECT 'pg_type'::regclass, atttypid FROM attrs
+    ) src
+    JOIN pg_depend dep ON dep.classid = src.classid AND dep.objid = src.oid
+    JOIN pg_proc f ON dep.refclassid = 'pg_proc'::regclass AND dep.refobjid = f.oid
+    WHERE f.prokind = 'f' AND f.pronamespace <> 'pg_catalog'::regnamespace
     UNION ALL
     SELECT 'constraint ' || quote_ident(conname), 'definition', pg_get_constraintdef(oid)
     FROM pg_constraint WHERE conrelid = c.oid

@@ -44,6 +44,8 @@ WHERE schemaname = 'ddlsync' ORDER BY 1, 2;
 
 ## Before registration
 
+For a table that already exists on both sides, [compare definitions](#compare-definitions) with `-v table=public.orders` before the first copy or registration. Reconcile differences that affect writes. For example, an extra subscriber CHECK can accept every initial row and stop a later update. Registration and refresh check the column layout and generated formulas, while existing defaults, constraints and indexes stay in place.
+
 1. On the publisher, wait until all `pgoutput` slots in this database are active and streaming. For the target table, confirm that every subscription carrying its business publication also requests `p_ddl`.
 2. On the subscriber, check for a running apply worker and a ready channel. For an [existing subscription](../README.md#common-topologies), attach the channel with the default refresh and wait for the worker to reconnect. Confirm the new publication list.
 3. If the publisher table already contains data, create the matching table on the subscriber and let native initial sync finish **before** registering it. The status report lists registered tables. To check a table that is still joining, run this on the subscriber with your subscription name.
@@ -62,6 +64,8 @@ For A → B → C, run these checks for A → B and again for B → C, using B's
 ## Defaults and sequences
 
 When registration creates a table, it preserves owned sequences and the current column defaults. You can rename a `serial` sequence or change or drop the default before registration. After registration, both `DROP DEFAULT` and `SET DEFAULT NULL` follow the resulting PostgreSQL definition.
+
+A table created with `LIKE ... INCLUDING DEFAULTS` or `INCLUDING ALL` can still reference the template's `serial` sequence. Create that sequence under the same qualified name on every subscriber before registering the copy.
 
 The [schema report](#compare-definitions) compares the identity mode, start, increment, minimum, maximum, cache and cycle settings. These settings replicate when registration creates a table and when you use `ALTER TABLE ... ALTER COLUMN` to add or change an identity. For tables already present on both nodes, compare the definitions before registration. Registration does not repair earlier differences.
 
@@ -117,7 +121,9 @@ Each line identifies the table, object, property and value. Matching reports pro
 +["public.invoice", "column total", "generated stored", "(qty * 90)"]
 ```
 
-**Manual review required.** Check differing expressions and index or constraint definitions before changing either node. The report compares catalog SQL, including object names. Matching text cannot prove equivalent function bodies, type definitions, collation implementations or sequence state.
+The report includes domain bases, defaults and constraints, enum labels in order, composite fields, collation settings and versions, and definitions of user functions referenced directly by defaults, generated expressions, indexes or constraints. Review function text before sharing a report. Compare nested dependencies, external libraries and sequence positions separately.
+
+Align types, functions and collations before deploying a migration. When a function changes, check stored results and dependent indexes too. Correcting a function alone leaves old generated values in place. After a failed write, reconcile the target definition and enable the subscription to retry the entire transaction.
 
 Check data separately on both nodes. Pick the same keys for a row that existed before the migration and one inserted afterwards. For example, with IDs 1 and 2, compare both dates, the exact `float8` bytes and the calculated totals.
 

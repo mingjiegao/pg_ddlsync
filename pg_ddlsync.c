@@ -37,6 +37,7 @@
 #include "catalog/pg_sequence.h"
 #include "catalog/pg_subscription.h"
 #include "catalog/pg_subscription_rel.h"
+#include "catalog/pg_type.h"
 #include "commands/comment.h"
 #include "commands/defrem.h"
 #include "commands/extension.h"
@@ -3389,6 +3390,7 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 			AttrNumber	attnum;
 			Form_pg_attribute att;
 			StringInfoData sql;
+			bool		inherited;
 
 			if (SPI_fnumber(pre->desc, cname) > 0)
 				continue;
@@ -3403,7 +3405,24 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 							 quote_identifier(schema),
 							 quote_identifier(table));
 			format_column_def(rel, att, &sql);
+
+			/*
+			 * Use the publisher's inherited default (including NULL) for
+			 * old rows. Drop the temporary override in the same transaction
+			 * so later ALTER DOMAIN changes still affect the column.
+			 */
+			inherited = !att->atthasdef && get_typtype(att->atttypid) == TYPTYPE_DOMAIN;
+			if (inherited)
+			{
+				Node	   *expr = get_typdefault(att->atttypid);
+
+				appendStringInfo(&sql, " DEFAULT %s",
+								 expr ? deparse_catalog_expr(expr, NULL) : "NULL");
+			}
 			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql.data);
+			if (inherited)
+				emit_event(channel, DDL_EXEC, schema, table, pubnames,
+						   format_default_change(schema, table, cname, NULL));
 		}
 	}
 
