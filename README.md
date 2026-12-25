@@ -329,6 +329,8 @@ In this example, the first insert uses the old schema and the second uses the ne
 
 ## Testing
 
+Use the [user test matrix](./TEST_MATRIX.md) to choose scenarios, expected results and stable case IDs when adding tests.
+
 Run both the single-node `pg_regress` suite and the multi-node `PostgreSQL::Test::Cluster` Perl TAP suites (configure PostgreSQL with `--enable-tap-tests`):
 
 ```sh
