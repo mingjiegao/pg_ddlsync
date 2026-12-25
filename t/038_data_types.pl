@@ -4,6 +4,7 @@
 use strict;
 use warnings FATAL => 'all';
 use Test::More;
+use PostgreSQL::Test::Utils qw(check_pg_config);
 use t::DDLSync qw(node subscribe check_payment);
 
 my $types = q{
@@ -33,38 +34,60 @@ sub progress
 	check_payment($sub, 'types', $marker);
 }
 
-# Cast expected literals independently on each node. JSON has no equality
-# operator, so compare the original JSON text, including its whitespace.
+sub rejected
+{
+	my ($sql, $state) = @_;
+	my ($rc, undef, $err) = $pub->psql('postgres',
+		"\\set VERBOSITY verbose\nSET ROLE merchant; $sql");
+	isnt($rc, 0, 'migration rejected');
+	like($err, qr/ERROR:\s+$state:/, "expected SQLSTATE $state");
+}
+
+# Cast expected literals independently on each node. Compare canonical text
+# because types such as json, xml and point lack a regular equality operator.
 sub check_values
 {
 	my ($table, $type, @values) = @_;
-	my $cast = $type eq 'json' ? '::text' : '';
 	my $cases = join(' ', map {
-		"WHEN $_ THEN ($values[$_ - 1])::$type$cast"
+		"WHEN $_ THEN (($values[$_ - 1])::$type)::text"
 	} 1 .. @values);
-	my $sql = "SELECT id, v$cast IS NOT DISTINCT FROM CASE id $cases END FROM $table ORDER BY id";
+	my $sql = "SELECT id, v::text IS NOT DISTINCT FROM CASE id $cases END FROM $table ORDER BY id";
 	my $expected = join("\n", map { "$_|t" } 1 .. @values);
 	is($a->query_safe($sql), $expected, "publisher $type values");
 	is($b->query_safe($sql), $expected, "subscriber $type values");
 }
 
-sub exercise
+sub register_table
 {
-	my ($path, $key, $type, $first, $other, $target, $converted, $next) = @_;
+	my ($path, $key, $initial) = @_;
 	my $table = lc "app.${path}_$key";
 	$table =~ tr/-/_/;
-	my $column = "v $type DEFAULT $first";
-	my $initial = $path eq 'TYPE-02' ? '' : ", $column";
 	$a->query_safe(qq{
 CREATE TABLE $table (id int PRIMARY KEY$initial);
 RESET ROLE;
 SELECT ddlsync.register_table('$table');
 SET ROLE merchant;
 INSERT INTO $table (id) VALUES (1)});
+	return $table;
+}
+
+sub exercise
+{
+	my ($path, $key, $type, $first, $other, %cast) = @_;
+	plan skip_all => 'XML requires libxml'
+	  if $type eq 'xml' && !check_pg_config('#define USE_LIBXML 1');
+	my $column = "v $type DEFAULT $first";
+	my $table = register_table($path, $key, $path eq 'TYPE-02' ? '' : ", $column");
+	my @old = ($first);
+	if ($cast{target})
+	{
+		$a->query_safe("INSERT INTO $table VALUES (2, NULL)");
+		push @old, 'NULL';
+	}
 	progress();
 
 	my $definition = qq{
-SELECT format_type(atttypid, atttypmod), pg_get_expr(adbin, adrelid)
+SELECT format_type(atttypid, atttypmod), attcollation::regcollation, pg_get_expr(adbin, adrelid)
 FROM pg_attribute JOIN pg_attrdef ON adrelid = attrelid AND adnum = attnum
 WHERE attrelid = '$table'::regclass AND attname = 'v'};
 	if ($path eq 'TYPE-02')
@@ -73,29 +96,44 @@ WHERE attrelid = '$table'::regclass AND attname = 'v'};
 		$a->query_safe("ALTER TABLE $table ADD COLUMN $column");
 		progress();
 	}
-	elsif ($path eq 'CAST-01')
+	elsif ($cast{target})
 	{
-		check_values($table, $type, $first);
+		check_values($table, $type, @old);
 		my $before = $a->query_safe($definition);
-		my $alter = "ALTER TABLE $table ALTER COLUMN v TYPE $target";
-		$a->query_safe("BEGIN; $alter");
-		isnt($a->query_safe($definition), $before, 'definition changed before rollback');
-		$a->query_safe('ROLLBACK');
+		my $alter = "ALTER TABLE $table ALTER COLUMN v TYPE $cast{target}";
+		my $changed;
+		if ($cast{state})
+		{
+			rejected($alter, $cast{state});
+		}
+		else
+		{
+			$a->query_safe("BEGIN; $alter");
+			$changed = $a->query_safe($definition);
+			isnt($changed, $before, 'definition changed before rollback');
+			$a->query_safe('ROLLBACK');
+		}
 		progress();
 		is($_->query_safe($definition), $before, 'rollback preserved the original declaration')
 		  for ($a, $b);
-		check_values($table, $type, $first);
-		$a->query_safe($alter);
-		progress();
-		($type, $first, $other) = ($target, $converted, $next);
+		if (!$cast{state})
+		{
+			check_values($table, $type, @old);
+			$a->query_safe($alter);
+			progress();
+			is($a->query_safe($definition), $changed, 'commit retained the new declaration');
+			$type = $cast{target};
+			$old[0] = $first = $cast{converted};
+		}
 	}
 	my $decl = $a->query_safe($definition);
 	isnt($decl, '', 'column has a default');
-	is($b->query_safe($definition), $decl, 'type, modifiers and default match');
-	check_values($table, $type, $first);
-	$a->query_safe("INSERT INTO $table VALUES (2, DEFAULT), (3, $other), (4, NULL)");
+	is($b->query_safe($definition), $decl, 'type, modifiers, collation and default match');
+	check_values($table, $type, @old);
+	my $id = 1 + @old;
+	$a->query_safe("INSERT INTO $table VALUES ($id, DEFAULT), ($id+1, $other), ($id+2, NULL)");
 	progress();
-	check_values($table, $type, $first, $first, $other, 'NULL');
+	check_values($table, $type, @old, $first, $other, 'NULL');
 	if ($path eq 'TYPE-02')
 	{
 		$a->query_safe("ALTER TABLE $table ALTER COLUMN v SET DEFAULT $other");
@@ -109,48 +147,160 @@ WHERE attrelid = '$table'::regclass AND attname = 'v'};
 	}
 }
 
-# Source declaration, default and explicit value. Each conversion also
-# specifies the target, independently expected old value and a new input.
-for my $spec (
-	['varchar', 'varchar(10)', "'old'", "''",
-	 'varchar(64)', "'old'", "repeat('Z',64)"],
-	['char', 'char(5)', "'ab'", "'abcde'",
-	 'char(12)', "'ab'", "'abcdefghijkl'"],
-	['smallint', 'smallint', '32767', '-32768', 'integer', '32767', '60000'],
-	['numeric', 'numeric(10,4)', '12.3456', '-123.45',
-	 'numeric(12,2)', '12.35', '9999999999.99'],
-	['timestamp', 'timestamp(6)', "'2025-01-01 23:59:59.999999'", "'2025-03-06 12:34'",
-	 'timestamp(3)', "'2025-01-02 00:00'", "'2025-03-06 12:34:59.231'"],
-	['timestamptz', 'timestamptz(6)', "'2025-01-01 23:59:59.999999+01'", "'2025-03-06 12:34-02'",
-	 'timestamptz(3)', "'2025-01-01 23:00+00'", "'2025-03-06 12:34:59.231-02'"],
-	['time', 'time(6)', "'09:59:59.999999'", "'09:58:00'", 'time(0)', "'10:00'", "'12:34'"],
-	['real', 'real', '4.125', '-1.25', 'double precision', '4.125', '9.123456789012345'],
-	['json', 'json', q|'{"ok": true}'|, q|'[1, null]'|,
-	 'jsonb', q|'{"ok":true}'|, q|'{"qty":[1,null]}'|],
-	['cidr', 'cidr', "'192.0.2.0/24'", "'192.0.2.128/25'",
-	 'inet', "'192.0.2.0/24'", "'192.0.2.1/24'"],
-	['array', 'integer[]', 'ARRAY[1,NULL,3]', "'{}'",
-	 'bigint[]', 'ARRAY[1,NULL,3]', 'ARRAY[3000000000,4]'],
-	['bit', 'bit(4)', "B'1010'", "B'0000'", 'bit varying(8)', "B'1010'", "B'10000010'"],
+# Each ordinary type uses both registration and ADD COLUMN with historical rows.
+my @types = (
+	['bigint', 'bigint', '3000000000', '-4294967297'],
+	['bit', 'bit(4)', "B'1010'", "B'0000'"],
+	['varbit', 'bit varying(9)', "B'010'", "B'101101'"],
+	['boolean', 'boolean', 'false', 'true'],
+	['box', 'box', "'(0,1),(3,4)'", "'(4,5),(6,9)'"],
+	['bytea', 'bytea', q|'\x00ff'|, q|'\x'|],
+	['char', 'char(5)', "'ab'", "'abcde'"],
+	['varchar', 'varchar(10)', "'old'", "''"],
+	['cidr', 'cidr', "'192.0.2.0/24'", "'2001:db8::/64'"],
+	['circle', 'circle', "'<(1,2),3>'", "'<(0,1),5>'"],
+	['date', 'date', "'2024-02-29'", "'2026-10-05'"],
+	['double', 'double precision', '0.123456789012345', '-9.43'],
 	['inet', 'inet', "'2001:db8::1'", "'192.0.2.2'"],
-	['range', 'int4range', "'[1,5)'", "'(2,10]'"],
-	['multirange', 'int4multirange', "'{[1,3),[5,7)}'", "'{}'"],
+	['integer', 'integer', '2147483647', '-1'],
+	['interval', 'interval', "'1 mon 2 days'", "'-3 hours'"],
+	['json', 'json', q|'{"ok": true}'|, q|'[1, null]'|],
+	['jsonb', 'jsonb', q|'{"a": [null, 1]}'|, q|'null'|],
+	['line', 'line', "'{1,-1,0}'", "'{1,1,3}'"],
+	['lseg', 'lseg', "'[(1,2),(3,4)]'", "'[(2,3),(5,7)]'"],
+	['macaddr', 'macaddr', "'08:00:2b:01:02:03'", "'aa:bb:cc:dd:ee:ff'"],
+	['macaddr8', 'macaddr8', "'08:00:2b:01:02:03:04:05'", "'aa:bb:cc:dd:ee:ff:00:11'"],
+	['money', 'money', "'12.34'", "'-8.90'"],
+	['numeric', 'numeric(10,4)', '12.3456', '-123.45'],
+	['path', 'path', "'[(1,2),(3,4)]'", "'((1,1),(2,3),(0,1))'"],
+	['lsn', 'pg_lsn', "'0/16B6C50'", "'1/ABC'"],
+	['snapshot', 'pg_snapshot', "'10:20:10,13'", "'21:23:22'"],
+	['point', 'point', "'(3,4)'", "'(5,6)'"],
+	['polygon', 'polygon', "'((0,0),(1,0),(1,1))'", "'((1,1),(2,2),(5,5))'"],
+	['real', 'real', '4.125', '-1.25'],
+	['smallint', 'smallint', '32767', '-32768'],
+	['text', 'text', "'first'", "'test ''ok'' value'"],
+	['time', 'time(6)', "'09:59:59.999999'", "'09:58:00'"],
+	['timetz', 'timetz(3)', "'23:59:59.999+08'", "'09:50:50.110-03'"],
+	['timestamp', 'timestamp(6)', "'2025-01-01 23:59:59.999999'", "'2025-03-06 12:34'"],
+	['timestamptz', 'timestamptz(6)', "'2025-01-01 23:59:59.999999+01'", "'2025-03-06 12:34-02'"],
+	['tsquery', 'tsquery', "'dog & cat'", "'cat | !rat'"],
+	['tsvector', 'tsvector', "'a:1A cat:2,3B'", "'dog:3B,4'"],
+	['txid-snapshot', 'txid_snapshot', "'10:20:10,13'", "'21:23:22'"],
+	['uuid', 'uuid', "'00000000-0000-4000-8000-000000000001'",
+	 "'00000000-0000-4000-8000-000000000002'"],
+	['xml', 'xml', "'<x>one</x>'", "'<x>two</x>'"],
+	['array', 'integer[]', 'ARRAY[1,NULL,3]', "'{}'"],
 	['composite', 'point_pair', 'ROW(5,7)::point_pair', 'ROW(3,1)::point_pair'],
 	['domain', 'price', '10.92', '1223.43'],
 	['enum', 'stage', "'draft'", "'done'"],
-	['boolean', 'boolean', 'false', 'true'],
-	['uuid', 'uuid', "'00000000-0000-4000-8000-000000000001'",
-	 "'00000000-0000-4000-8000-000000000002'"],
-	['jsonb', 'jsonb', q|'{"a": [null, 1]}'|, q|'null'|],
-	['bytea', 'bytea', q|'\x00ff'|, q|'\x'|],
-	['interval', 'interval', "'1 mon 2 days'", "'-3 hours'"])
+	['jsonpath', 'jsonpath', q|'$.items[*].id'|, q|'$.items[0]'|]);
+
+for my $base (qw(int4 int8 num ts tstz date))
 {
-	for my $path ('TYPE-01', 'TYPE-02', 'CAST-01')
+	my ($one, $two) = $base =~ /^(?:int|num)/
+	  ? ('[1,5)', '[7,11)')
+	  : ('[2024-01-01,2024-01-04)', '[2025-01-03,2025-01-09)');
+	my $key = $base eq 'int4' ? '' : $base;
+	push @types,
+	  [$key . 'range', $base . 'range', "'$one'", "'$two'"],
+	  [$key . 'multirange', $base . 'multirange', "'{$one,$two}'", "'{}'"];
+}
+
+for my $spec (@types)
+{
+	for my $path (qw(TYPE-01 TYPE-02))
 	{
-		next if $path eq 'CAST-01' && !defined $spec->[4];
 		subtest "$path.$spec->[0]" => sub { exercise($path, @$spec) };
 	}
 }
+
+# Serial declarations generate a sequence and NOT NULL rather than a constant.
+for my $spec (['smallserial', 'smallint', 32767], ['serial', 'integer', 50000],
+	['bigserial', 'bigint', 3000000000])
+{
+	my ($key, $type, $explicit) = @$spec;
+	subtest "TYPE-04.$key" => sub {
+		my $table = register_table('TYPE-04', $key, ", v $key");
+		progress();
+		check_values($table, $type, 1);
+		rejected("ALTER TABLE $table ADD COLUMN extra $key", '0A000');
+		$a->query_safe("INSERT INTO $table VALUES (2, DEFAULT), (3, $explicit)");
+		progress();
+		my $extra = $table . '_extra_seq';
+		my $query = qq{
+SELECT format_type(atttypid, atttypmod), attnotnull, pg_get_serial_sequence('$table', 'v'),
+       to_regclass('$extra') IS NULL
+FROM pg_attribute WHERE attrelid='$table'::regclass AND attnum > 1 AND NOT attisdropped};
+		is($_->query_safe($query), "$type|t|" . $table . "_v_seq|t",
+			'sequence belongs to the original column, no extra column or sequence')
+		  for ($a, $b);
+		check_values($table, $type, 1, 2, $explicit);
+	};
+}
+
+# Source declaration and default, target, converted default, new input.
+for my $spec (
+	['varchar', 'varchar(10)', "'old'", 'varchar(64)', "'old'", "repeat('Z',64)"],
+	['char', 'char(5)', "'ab'", 'char(12)', "'ab'", "'abcdefghijkl'"],
+	['smallint', 'smallint', '32767', 'integer', '32767', '60000'],
+	['numeric', 'numeric(10,4)', '12.3456', 'numeric(12,2)', '12.35', '9999999999.99'],
+	['timestamp', 'timestamp(6)', "'2025-01-01 23:59:59.999999'",
+	 'timestamp(3)', "'2025-01-02 00:00'", "'2025-03-06 12:34:59.231'"],
+	['timestamptz', 'timestamptz(6)', "'2025-01-01 23:59:59.999999+01'",
+	 'timestamptz(3)', "'2025-01-01 23:00+00'", "'2025-03-06 12:34:59.231-02'"],
+	['time', 'time(6)', "'09:59:59.999999'", 'time(0)', "'10:00'", "'12:34'"],
+	['real', 'real', '4.125', 'double precision', '4.125', '9.123456789012345'],
+	['json', 'json', q|'{"ok": true}'|, 'jsonb', q|'{"ok":true}'|, q|'{"qty":[1,null]}'|],
+	['cidr', 'cidr', "'192.0.2.0/24'", 'inet', "'192.0.2.0/24'", "'192.0.2.1/24'"],
+	['array', 'integer[]', 'ARRAY[1,NULL,3]', 'bigint[]', 'ARRAY[1,NULL,3]', 'ARRAY[3000000000,4]'],
+	['bit', 'bit(4)', "B'1010'", 'bit varying(8)', "B'1010'", "B'10000010'"],
+	['to-text', 'varchar(8)', "'hello'", 'text', "'hello'", "'longer than eight'"],
+	['from-text', 'text', "'hello'", 'varchar(8)', "'hello'", "'eight888'"],
+	['shorten', 'varchar(20)', "'abcd'", 'varchar(4)', "'abcd'", "'xy'"],
+	['unpad', 'char(4)', "'ok'", 'varchar(10)', "'ok'", "'abc123'"],
+	['integer', 'integer', '2147483647', 'bigint', '2147483647', '3000000000'],
+	['bigint', 'bigint', '900000000000', 'numeric(20,2)', '900000000000.00', '999999.99'],
+	['scale', 'numeric(12,2)', '54.99', 'numeric(14,4)', '54.9900', '0.0001'],
+	['round', 'numeric(10,2)', '-4.50', 'integer', '-5', '3'],
+	['double', 'double precision', '12.3456', 'numeric(10,3)', '12.346', '22.891'],
+	['date', 'date', "'2024-02-29'", 'timestamp', "'2024-02-29 00:00'", "'2024-03-01 12:13'"],
+	['to-date', 'timestamp', "'2024-03-01 23:59:59'", 'date', "'2024-03-01'", "'2024-02-29'"],
+	['jsonb', 'jsonb', q|'{"z":2,"x":[1]}'|, 'json', q|'{"x": [1], "z": 2}'|, q|'{"x":null}'|],
+	['varbit', 'bit varying(6)', "B'101'", 'bit varying(15)', "B'101'", "B'0010110101'"],
+	['inet', 'inet', "'192.0.2.3/24'", 'cidr', "'192.0.2.0/24'", "'198.51.100.0/24'"],
+	['macaddr', 'macaddr', "'08:00:2b:01:02:03'", 'macaddr8',
+	 "'08:00:2b:ff:fe:01:02:03'", "'08:00:2b:01:02:03:04:05'"],
+	['domain', 'numeric(10,2)', '10.02', 'price', '10.02', '5.55'],
+	['collate', 'text', "'AbCd'", 'varchar(8) COLLATE "C"', "'AbCd'", "'z'"],
+	['array-scale', 'integer[]', "'{1,2,NULL}'", 'numeric(10,2)[]', "'{1.00,2.00,NULL}'", "'{1.23,NULL}'"])
+{
+	my ($key, $type, $first, $target, $converted, $next) = @$spec;
+	subtest "CAST-01.$key" => sub {
+		exercise('CAST-01', $key, $type, $first, $next,
+			target => $target, converted => $converted);
+	};
+}
+
+# PostgreSQL rejects overflow and missing assignment casts. pg_ddlsync also
+# rejects conversions that depend on the session time zone for old rows.
+for my $spec (
+	['length', 'varchar(16)', "'long'", 'varchar(3)', '22001'],
+	['overflow', 'bigint', '3000000000', 'integer', '22003'],
+	['precision', 'numeric(12,2)', '123456.78', 'numeric(5,2)', '22003'],
+	['to-zone', 'timestamp', "'2024-03-01 23:59:59'", 'timestamptz', '0A000'],
+	['from-zone', 'timestamptz', "'2024-03-01 23:59:59+05'", 'timestamp', '0A000'],
+	['range', 'int4range', "'[1,4)'", 'int4multirange', '42804'],
+	['uuid', 'text', "'ed74d9e1-658a-4d35-9ad2-c82473f3b05c'", 'uuid', '42804'],
+	['integer', 'text', "'42'", 'integer', '42804'])
+{
+	my ($key, $type, $first, $target, $state) = @$spec;
+	subtest "CAST-02.$key" => sub {
+		exercise('CAST-02', $key, $type, $first, $first,
+			target => $target, state => $state);
+	};
+}
+
 $a->quit;
 $b->quit;
 $sub->stop;

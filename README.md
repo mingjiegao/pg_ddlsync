@@ -36,7 +36,7 @@ In PostgreSQL, a **table access method (Table AM)** is a table's storage engine.
 
 ## Installation
 
-On each server, install the PostgreSQL 19 development files and put that installation's `pg_config` on your `PATH`. From the extension directory, run the following commands with an account that can write to the PostgreSQL installation.
+Distribution 1.0.0 installs SQL extension version `1.0`. On each server, install the PostgreSQL 19 development files and put that installation's `pg_config` on your `PATH`. From the extension directory, run the following commands with an account that can write to the PostgreSQL installation.
 
 ```sh
 pg_config --version  # Expect PostgreSQL 19
@@ -228,6 +228,10 @@ On the subscriber, ordinary index builds can proceed alongside readers. Writes t
 
 You can change or remove a `serial` default before registration and use `SET DEFAULT NULL` on a registered column. [Identity sequence settings](./docs/operations.md#defaults-and-sequences) replicate with the column definition. Each node keeps its own sequence counter. [Synchronize counters before switching writers](./docs/operations.md#switch-writers-on-postgresql-19).
 
+Register a standalone heap table. A table created with `CREATE TABLE ... OF` has a dependency on a composite type that registration cannot reproduce. Use an ordinary table on both nodes. If the binding is no longer needed, detach it with `ALTER TABLE ... NOT OF` before registration. A composite **column** is supported when its type exists on both nodes. Registered tables cannot become partitions or inheritance parents or children.
+
+Registration copies logical definitions. Physical placement and tuning, including table and constraint-index fill factors, can differ on each node. Moving a table or an index to another tablespace stays local.
+
 Use `ADD CONSTRAINT ... UNIQUE USING INDEX` or `PRIMARY KEY USING INDEX` to attach an existing unique index on both nodes. A multi-action `ALTER TABLE` can also reuse the name of a constraint removed by `DROP COLUMN`. Related type changes replay together before new generated columns, in either input order.
 
 Use separate statements in one transaction to drop and recreate the same column name, or to add a column and then alter its default or nullability. Combining these actions on the same column in one `ALTER TABLE` is rejected. For a single backfill, `ADD COLUMN qty integer NOT NULL DEFAULT 4` works directly.
@@ -244,7 +248,7 @@ The extension uses ISO dates and full floating-point precision when it generates
 | :--- | :--- | :--- |
 | **Set B: Synchronized** | Deparsed from `pg_catalog` into canonical SQL and replayed on subscribers | `ALTER TABLE` (`ADD/DROP COLUMN`, `ALTER TYPE [COLLATE]`, `SET/DROP DEFAULT`, `SET/DROP NOT NULL`, `SET/DROP EXPRESSION`, `ADD/SET/DROP IDENTITY`, `ADD/VALIDATE/DROP CONSTRAINT` for `PRIMARY KEY` / `UNIQUE` / `CHECK` / named `NOT NULL`, `REPLICA IDENTITY`, multi-subcommand `ALTER TABLE`), `CREATE/ALTER RENAME/DROP INDEX`, `RENAME TABLE/COLUMN/CONSTRAINT`, `COMMENT ON TABLE/COLUMN/INDEX/CONSTRAINT`, single-table `DROP TABLE`, `unregister_table()` |
 | **Set A: Pass-Through** | Allowed locally on publisher with zero channel overhead | `ALTER TABLE SET/RESET (...)` (`fillfactor`, `autovacuum_*`), `ALTER COLUMN SET STATISTICS/STORAGE/COMPRESSION/OPTIONS`, `OWNER TO`, `GRANT/REVOKE`, publisher triggers/rules/RLS, `CLUSTER`, `REINDEX`, `VACUUM` |
-| **Set C: Guarded** | Rejected during registration or migration | Unpublished tables, unready slots, partitioned/inherited/unlogged/temp/foreign/zero-column tables, arrays with zero or multiple declared dimensions, foreign keys/exclusion/deferrable constraints (including inline keys), publication row/column filters, `SET SCHEMA`, `SET UNLOGGED`, `ALTER COLUMN TYPE ... USING`, `ADD COLUMN` with `serial`/`IDENTITY`, publisher `CREATE/DROP INDEX CONCURRENTLY`, `DROP ... CASCADE`, `DROP OWNED BY`, and unapproved subscriber local DDL |
+| **Set C: Guarded** | Rejected during registration or migration | Unpublished tables, unready slots, typed/partitioned/inherited/unlogged/temp/foreign/zero-column tables, arrays with zero or multiple declared dimensions, foreign keys/exclusion/deferrable constraints (including inline keys), publication row/column filters, `SET SCHEMA`, `SET UNLOGGED`, `ALTER COLUMN TYPE ... USING`, `ADD COLUMN` with `serial`/`IDENTITY`, publisher `CREATE/DROP INDEX CONCURRENTLY`, `DROP ... CASCADE`, `DROP OWNED BY`, and unapproved subscriber local DDL |
 
 ---
 
@@ -337,7 +341,7 @@ In this example, the first insert uses the old schema and the second uses the ne
 
 Use the [user test matrix](./TEST_MATRIX.md) to choose scenarios, expected results and stable case IDs when adding tests.
 
-Run both the single-node `pg_regress` suite and the multi-node `PostgreSQL::Test::Cluster` Perl TAP suites (configure PostgreSQL with `--enable-tap-tests`):
+Run both the single-node `pg_regress` suite and the multi-node `PostgreSQL::Test::Cluster` Perl TAP suites (configure PostgreSQL with `--enable-tap-tests --with-libxml` for full coverage):
 
 ```sh
 make -C contrib/pg_ddlsync check

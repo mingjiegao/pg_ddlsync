@@ -31,12 +31,12 @@ jobs:
       - name: Install build and test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential bison flex m4 zlib1g-dev libipc-run-perl
+          sudo apt-get install -y build-essential bison flex m4 zlib1g-dev libipc-run-perl libxml2-dev
 
       - name: Build PostgreSQL 19
         working-directory: postgres
         run: |
-          ./configure --enable-tap-tests --without-readline --without-icu
+          ./configure --enable-tap-tests --with-libxml --without-readline --without-icu
           make -j"$(nproc)"
 
       - name: Run SQL regression and TAP tests
