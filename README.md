@@ -153,6 +153,7 @@ For day-to-day checks, [inspect replication](./tools/status.sql), [compare schem
 | `ddlsync.refresh_table(target_table regclass)` | Send the current registration to new subscribers. Existing registrations keep their original timestamps. |
 | `ddlsync.check_downstream(target_table regclass)` | Check outgoing replication coverage for a table on this node. |
 | `ddlsync.unregister_table(target_table regclass)` | Stop DDL tracking for `target_table` across publisher and subscribers without altering publications or interrupting native DML replication. |
+| `ddlsync.local_node_id()` | Return the replication origin ID. A database cloned from a template gets its own ID. A physical standby retains the original ID. |
 | `ddlsync.managed_tables` | Local metadata registry `(relid oid PRIMARY KEY, registered_at timestamptz)` of tracked tables. |
 | `ddlsync.ddl_channel` | Channel table (`USING ddlsync_am`) published through the insert-only publication `p_ddl`. Terminal subscribers consume events without storing local channel rows. |
 
@@ -185,6 +186,8 @@ For A → B → C, run `SELECT ddlsync.check_downstream('app.orders');` on A and
 ### Generated columns
 
 Keep `publish_generated_columns = 'none'` (the default) so each node computes stored generated columns locally. pg_ddlsync rejects incompatible publications during registration, managed table changes and publication changes.
+
+Registration supports different database encodings when PostgreSQL can convert all identifiers, expressions and values between the nodes. Use the same build of pg_ddlsync on every node.
 
 When registering a table that already exists on a subscriber, pg_ddlsync compares the SQL expressions for stored and virtual generated columns. If the expressions differ, replay stops before the subscriber registers the table or forwards the event. Correct the column named in the error on the subscriber and retry the original transaction. If the subscription disabled itself on error, enable it again after the correction.
 

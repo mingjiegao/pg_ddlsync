@@ -37,17 +37,21 @@ LANGUAGE C;
 SELECT ddlsync._exclude_internal_tables();
 DROP FUNCTION ddlsync._exclude_internal_tables();
 
--- Persistent per-database random node identity (immune to initdb templates / basebackups)
+-- The install salt distinguishes clusters initialized from the same data directory.
 DO $$
 DECLARE
     nid text := pg_catalog.gen_random_uuid()::text;
 BEGIN
     EXECUTE pg_catalog.format(
-        'CREATE FUNCTION ddlsync.local_node_id() RETURNS text LANGUAGE sql IMMUTABLE STRICT AS %L',
+        'CREATE FUNCTION ddlsync._node_salt() RETURNS text LANGUAGE sql IMMUTABLE PARALLEL SAFE AS %L',
         'SELECT ' || pg_catalog.quote_literal(nid) || '::text'
     );
 END;
 $$;
+
+CREATE FUNCTION ddlsync.local_node_id() RETURNS text
+AS 'MODULE_PATHNAME', 'ddlsync_local_node_id'
+LANGUAGE C STABLE PARALLEL SAFE;
 
 -- Dedicated insert-only publication for the DDL channel (idempotent if
 -- re-installed after DROP EXTENSION, since PostgreSQL publications cannot
