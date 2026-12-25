@@ -4,7 +4,7 @@
 use strict;
 use warnings FATAL => 'all';
 use Test::More;
-use t::DDLSync qw(node subscribe);
+use t::DDLSync qw(node subscribe wait_ready);
 
 my $schema = q{
 CREATE TYPE phase AS ENUM ('open', 'paid');
@@ -40,10 +40,7 @@ is($_->safe_psql('postgres', $registered), '0', 'no premature registration') for
 
 $gate->query_safe('ROLLBACK');
 $gate->quit;
-$b->wait_for_subscription_sync($a, 'ab');
-$b->poll_query_until('postgres', q{
-SELECT srsubstate = 'r' FROM pg_subscription_rel WHERE srrelid = 'orders'::regclass})
-  or die 'orders never reached READY';
+wait_ready($a, $b, 'ab');
 my $rows = 'SELECT * FROM orders ORDER BY id';
 is($b->safe_psql('postgres', $rows), $a->safe_psql('postgres', $rows),
 	'JOIN-12.after-copy initial row, concurrent update and new row match');

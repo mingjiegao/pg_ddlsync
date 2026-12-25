@@ -8,7 +8,7 @@ use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More ();
 
-our @EXPORT_OK = qw(node subscribe check_payment);
+our @EXPORT_OK = qw(node subscribe wait_ready check_payment);
 
 sub node
 {
@@ -31,7 +31,19 @@ sub subscribe
 	my $conn = $pub->connstr . ' dbname=postgres';
 	$sub->safe_psql('postgres',
 		"CREATE SUBSCRIPTION $name CONNECTION '$conn' PUBLICATION $pubs $options");
+	wait_ready($pub, $sub, $name);
+}
+
+# The core helper also accepts SYNCDONE. Registration needs READY.
+sub wait_ready
+{
+	my ($pub, $sub, $name) = @_;
 	$sub->wait_for_subscription_sync($pub, $name);
+	$sub->poll_query_until('postgres', qq{
+SELECT NOT EXISTS (SELECT FROM pg_subscription_rel r
+JOIN pg_subscription s ON s.oid = r.srsubid
+WHERE s.subname = '$name' AND r.srsubstate <> 'r')})
+	  or die "initial sync on $name did not reach READY";
 }
 
 # The caller commits a unique payment after each migration. A disabled

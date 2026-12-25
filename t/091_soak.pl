@@ -86,6 +86,7 @@ $pub->poll_query_until('postgres', 'SELECT bool_or(qty > 0) FROM orders')
 
 my ($round, $resumed) = (0, 0);
 my $owner = $pub->background_psql('postgres');
+$owner->set_query_timer_restart();
 my (@ddl, @locks);
 while (time - $start < $seconds)
 {
