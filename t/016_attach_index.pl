@@ -53,6 +53,16 @@ is($sub->safe_psql('postgres', $index_oids), $before,
 	'all three existing subscriber indexes retain their OIDs');
 is($sub->safe_psql('postgres', q{SELECT obj_description('store."New Key"'::regclass)}),
 	'preserve this index', 'renamed primary index keeps its comment');
+is($sub->safe_psql('postgres', q{
+SELECT conname, conindid::regclass, pg_get_constraintdef(oid)
+FROM pg_constraint WHERE conrelid = 'store.items'::regclass AND contype = 'p'}),
+	'New Key|store."New Key"|PRIMARY KEY (id)',
+	'MIX-04.primary-key preserves the intended column and renames the index');
+is($sub->safe_psql('postgres', q{
+SELECT conname, conindid::regclass, pg_get_constraintdef(oid)
+FROM pg_constraint WHERE conrelid = 'store.items'::regclass AND contype = 'u'
+ORDER BY conname}), "code_uq|store.code_uq|UNIQUE (code)\nlbl|store.lbl|UNIQUE (label)",
+	'MIX-04.unique keeps both attached names and key columns');
 my $schema = '\i tools/schema.sql';
 is($sub->safe_psql('postgres', $schema), $pub->safe_psql('postgres', $schema),
 	'named, unnamed and renamed constraints match including primary key nullability');

@@ -31,6 +31,7 @@ my $type = 'ALTER COLUMN qty TYPE bigint';
 my $id = 1;
 for my $table (qw(add_first type_first))
 {
+	my $case = $table eq 'add_first' ? 'MIX-01.add-first' : 'MIX-01.type-first';
 	my $actions = $table eq 'add_first' ? "$add, $type" : "$type, $add";
 	$pub->safe_psql('postgres', qq{
 CREATE TABLE $table (id int PRIMARY KEY, qty int);
@@ -60,7 +61,7 @@ INSERT INTO receipts VALUES ($id, 20, 20);
 	is($sub->safe_psql('postgres', $columns), $pub->safe_psql('postgres', $columns),
 		"$table preserves column types and generation expression");
 	is($sub->safe_psql('postgres', "SELECT * FROM $table ORDER BY id"),
-		"1|4|8\n2|3000000000|6000000000", "$table computes old and new rows");
+		"1|4|8\n2|3000000000|6000000000", "$case computes old and new rows");
 }
 
 # An intermediate integer = text comparison would prevent rebuilding the CHECK.
@@ -72,6 +73,14 @@ wait_for_receipt(4, 'apply continues after rebuilding a shared constraint');
 is($sub->safe_psql('postgres', 'SELECT * FROM receipts ORDER BY id'),
 	"1|10|10\n2|20|20\n3|20|20\n4|paid|paid",
 	'columns used by the same check constraint change type together');
+
+for my $node ($pub, $sub)
+{
+	my ($ret, $out, $err) =
+	  $node->psql('postgres', "INSERT INTO receipts VALUES (5, 'paid', 'due')");
+	like($err, qr/violates check constraint "receipts_check"/,
+		'MIX-02.base enforces the rebuilt check on ' . $node->name);
+}
 
 $sub->stop;
 $pub->stop;

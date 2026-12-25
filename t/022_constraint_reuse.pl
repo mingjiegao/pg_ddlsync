@@ -49,6 +49,18 @@ INSERT INTO stock VALUES (2, 42, 'second');
 is($sub->safe_psql('postgres', 'SELECT * FROM stock ORDER BY id'),
 	"1|8|first\n2|42|second", 'old and new rows match after replacing the constraints');
 
+for my $node ($pub, $sub)
+{
+	my ($ret, $out, $err) = $node->psql('postgres',
+		"INSERT INTO stock VALUES (3, -1, 'third')");
+	like($err, qr/violates check constraint "positive"/,
+		'MIX-03.check replacement constrains cost on ' . $node->name);
+	($ret, $out, $err) = $node->psql('postgres',
+		"INSERT INTO stock VALUES (3, 42, 'third')");
+	like($err, qr/violates unique constraint "one_per_qty"/,
+		'MIX-03.unique detects a duplicate cost on ' . $node->name);
+}
+
 $sub->stop;
 $pub->stop;
 done_testing();

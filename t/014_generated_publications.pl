@@ -30,7 +30,7 @@ reject(q{SELECT ddlsync.register_table('invoice')}, 'p_biz', 'invoice');
 is($pub->safe_psql('postgres', q{
 SELECT (SELECT count(*) FROM ddlsync.managed_tables),
        (SELECT count(*) FROM ddlsync.ddl_channel)}), '0|0',
-	'incompatible registration leaves no registration or event');
+	'MIX-12.registration leaves no registration or event');
 
 $pub->safe_psql('postgres', q{SELECT ddlsync.register_table('orders')});
 my $alter = "ALTER TABLE orders ADD COLUMN $formula";
@@ -39,7 +39,7 @@ is($pub->safe_psql('postgres', q{
 SELECT (SELECT count(*) FROM pg_attribute
         WHERE attrelid = 'orders'::regclass AND attname = 'total'),
        (SELECT count(*) FROM ddlsync.ddl_channel WHERE op_type = 'ddl')}), '0|0',
-	'rejected ADD COLUMN leaves no column or event');
+	'MIX-12.change-column rejects ADD COLUMN and leaves no column or event');
 
 $pub->safe_psql('postgres', q{
 ALTER PUBLICATION p_biz SET (publish_generated_columns = 'none');
@@ -48,7 +48,7 @@ SELECT ddlsync.register_table('invoice');
 reject("ALTER PUBLICATION p_biz SET $stored", 'p_biz', 'invoice');
 is($pub->safe_psql('postgres', q{
 SELECT pubgencols FROM pg_publication WHERE pubname = 'p_biz'}), 'n',
-	'incompatible option change rolls back');
+	'MIX-12.change-publication rolls back the incompatible option');
 reject("CREATE PUBLICATION p_other FOR TABLE invoice WITH $stored",
 	'p_other', 'invoice');
 $pub->safe_psql('postgres', "CREATE PUBLICATION p_other WITH $stored");

@@ -59,6 +59,10 @@ ORDER BY attnum};
 my $channel_count = 'SELECT count(*) FROM ddlsync.ddl_channel';
 my $before = $pub->safe_psql('postgres', $channel_count);
 my $original_columns = $pub->safe_psql('postgres', $columns);
+my $original_row = $pub->safe_psql('postgres', $row);
+my %risk = (
+	'ADD COLUMN inherited_stamp public.event_time' => 'MIX-09.domain-default-now',
+	'ALTER COLUMN day TYPE timestamptz' => 'MIX-09.date-to-timestamptz');
 for my $change (
 	'ADD COLUMN stamp timestamptz DEFAULT now()',
 	'ADD COLUMN inherited_stamp public.event_time',
@@ -70,6 +74,10 @@ for my $change (
 	  $pub->psql('postgres', "ALTER TABLE events $change");
 	isnt($ret, 0, "reject $change on a populated table");
 	like($stderr, qr/pg_ddlsync.*non-empty/i, 'report the historical row risk');
+	if (my $case = $risk{$change})
+	{
+		is($pub->safe_psql('postgres', $row), $original_row, "$case preserves existing rows");
+	}
 }
 is($pub->safe_psql('postgres', $channel_count), $before,
 	'rejected statements leave no channel events');

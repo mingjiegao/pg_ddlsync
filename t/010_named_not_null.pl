@@ -26,6 +26,25 @@ sub check_change
 	is($sub->safe_psql('postgres', $state), $pub->safe_psql('postgres', $state), $msg);
 }
 
+# Isolate trial writes from the migrations and leave both data sets intact.
+sub try_null
+{
+	my ($column, $allowed, $label) = @_;
+	for my $node ($pub, $sub)
+	{
+		my ($ret, $out, $err) = $node->psql('postgres',
+			"BEGIN; UPDATE orders SET $column = NULL WHERE id = 1 RETURNING id; ROLLBACK;");
+		if ($allowed)
+		{
+			is($out, '1', "$label permits NULL in $column on " . $node->name);
+		}
+		else
+		{
+			like($err, qr/null value in column "$column"/, "$label rejects NULL in $column on " . $node->name);
+		}
+	}
+}
+
 check_change('bootstrap preserves names, comments and NOT VALID', q{
 CREATE TABLE orders (
     id serial CONSTRAINT id_nn NOT NULL PRIMARY KEY,
@@ -41,13 +60,18 @@ COMMENT ON CONSTRAINT "SKU required" ON orders IS 'Required';
 ALTER TABLE orders ADD CONSTRAINT amount_nn NOT NULL amount NOT VALID;
 SELECT ddlsync.register_table('orders');
 });
-check_change('drop a named NOT NULL constraint before inserting a NULL', q{
+check_change('MIX-05.drop-named-not-null drops the named constraint before inserting a NULL', q{
 ALTER TABLE orders DROP CONSTRAINT "SKU required";
 INSERT INTO orders (amount, qty) VALUES (12, NULL);
 });
 check_change('a NOT VALID constraint permits existing NULLs', q{
 ALTER TABLE orders ADD CONSTRAINT "Qty required" NOT NULL qty NOT VALID;
 });
+my $validation = q{SELECT convalidated, qty FROM pg_constraint, orders
+WHERE conrelid = 'orders'::regclass AND conname = 'Qty required' AND id = 1};
+is($sub->safe_psql('postgres', $validation), 'f|',
+	'NOT VALID keeps the existing NULL on the subscriber');
+try_null('qty', 0, 'NOT VALID');
 check_change('rewrite generated values before enforcing a new NOT NULL', q{
 ALTER TABLE orders ALTER COLUMN calc SET EXPRESSION AS (coalesce(qty, 0) * 12),
     ADD CONSTRAINT calc_nn NOT NULL calc;
@@ -57,6 +81,13 @@ UPDATE orders SET qty = 3;
 ALTER TABLE orders VALIDATE CONSTRAINT "Qty required";
 ALTER TABLE orders ALTER COLUMN amount SET NOT NULL;
 });
+is($sub->safe_psql('postgres', $validation), 't|3',
+	'MIX-05.validate-named-not-null repairs the old row before validation');
+try_null('qty', 0, 'validated constraint');
+check_change('drop nullability by column', 'ALTER TABLE orders ALTER COLUMN qty DROP NOT NULL');
+try_null('qty', 1, 'MIX-05.drop-not-null');
+check_change('restore nullability by column', 'ALTER TABLE orders ALTER COLUMN qty SET NOT NULL');
+try_null('qty', 0, 'MIX-05.set-not-null');
 check_change('automatic constraint rebuilds do not duplicate NOT NULL', q{
 ALTER TABLE orders ALTER COLUMN calc SET EXPRESSION AS (coalesce(qty, 0) * 13);
 ALTER TABLE orders ALTER COLUMN amount TYPE bigint;

@@ -15,6 +15,7 @@ for my $node ($pub, $sub)
 	$node->append_conf('postgresql.conf', q{
 shared_preload_libraries = 'pg_ddlsync'
 datestyle = 'ISO, MDY'
+timezone = 'UTC'
 });
 	$node->start;
 	$node->safe_psql('postgres', 'CREATE EXTENSION pg_ddlsync');
@@ -28,6 +29,7 @@ $sub->wait_for_subscription_sync($pub, 'sub_constants');
 my $settings = q{
 SET DateStyle = 'SQL, DMY';
 SET extra_float_digits = -8;
+SET TIME ZONE 'Asia/Shanghai';
 };
 my $show = q{SELECT current_setting('DateStyle'), current_setting('extra_float_digits')};
 my $expected = 'SQL, DMY|-8';
@@ -55,7 +57,8 @@ $pub->safe_psql('postgres', 'INSERT INTO shipment (id) VALUES (1)');
 my $alter = q{
 ALTER TABLE shipment
     ADD COLUMN due date DEFAULT DATE '2025-01-02',
-    ADD COLUMN fee float8 DEFAULT '0.12345678912345'::float8;
+    ADD COLUMN fee float8 DEFAULT '0.12345678912345'::float8,
+    ADD COLUMN departure timestamptz DEFAULT TIMESTAMPTZ '2025-01-02 01:30:00+09';
 };
 is($pub->safe_psql('postgres', $settings . 'BEGIN;' . $alter . 'ROLLBACK;' . $show),
 	$expected, 'rollback restores publisher session settings');
@@ -66,9 +69,18 @@ is($sub->safe_psql('postgres', $defaults), $pub->safe_psql('postgres', $defaults
 	'incremental DDL preserves the catalog defaults');
 
 my $rows = $normalize . q{
-SELECT id, due, float8send(fee) FROM shipment ORDER BY id};
-is($sub->safe_psql('postgres', $rows), $pub->safe_psql('postgres', $rows),
-	'historical rows have identical dates and exact float8 values');
+SELECT id, due, float8send(fee), extract(epoch FROM departure) FROM shipment ORDER BY id};
+for my $probe (
+	['MIX-08.date-style', "due = DATE '2025-01-02'"],
+	['MIX-08.float-precision', "float8send(fee) = float8send('0.12345678912345'::float8)"],
+	['MIX-08.time-zone', "departure = TIMESTAMPTZ '2025-01-01 16:30:00+00'"])
+{
+	for my $node ($pub, $sub)
+	{
+		is($node->safe_psql('postgres', "SELECT $probe->[1] FROM shipment WHERE id = 1"),
+			't', "$probe->[0] exact historical value on " . $node->name);
+	}
+}
 
 # New inserts carry the publisher's values and can mask a bad backfill.
 $pub->safe_psql('postgres', 'INSERT INTO shipment (id) VALUES (2)');

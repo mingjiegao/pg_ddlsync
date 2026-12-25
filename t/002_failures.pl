@@ -386,7 +386,7 @@ expect_psql_error(
 	$node_pub,
 	"ALTER TABLE app.items SET SCHEMA other",
 	qr/unsupported DDL modification|SET SCHEMA is not supported/,
-	'reject ALTER TABLE SET SCHEMA');
+	'MIX-14.set-schema rejects ALTER TABLE SET SCHEMA');
 
 expect_psql_error(
 	$node_pub,
@@ -398,7 +398,7 @@ expect_psql_error(
 	$node_pub,
 	"CREATE INDEX CONCURRENTLY idx_items_conc ON app.items (name)",
 	qr/CREATE INDEX CONCURRENTLY is not supported on pg_ddlsync tables/,
-	'reject CREATE INDEX CONCURRENTLY on registered table');
+	'MIX-14.concurrent-index-create rejects CREATE INDEX CONCURRENTLY on registered table');
 
 $node_pub->safe_psql('postgres',
 	"CREATE INDEX idx_items_name ON app.items (name)");
@@ -408,7 +408,7 @@ expect_psql_error(
 	$node_pub,
 	"DROP INDEX CONCURRENTLY app.idx_items_name",
 	qr/DROP INDEX CONCURRENTLY is not supported on pg_ddlsync tables/,
-	'reject DROP INDEX CONCURRENTLY on registered table');
+	'MIX-14.concurrent-index-drop rejects DROP INDEX CONCURRENTLY on registered table');
 
 expect_psql_error(
 	$node_pub,
@@ -420,7 +420,7 @@ expect_psql_error(
 	$node_pub,
 	"ALTER TABLE app.items ADD COLUMN bad_ser serial",
 	qr/adding serial or IDENTITY column .* via ALTER TABLE is not supported/,
-	'reject adding serial column via ALTER TABLE');
+	'MIX-14.add-serial rejects adding serial column via ALTER TABLE');
 
 expect_psql_error(
 	$node_pub,
@@ -438,13 +438,25 @@ expect_psql_error(
 	$node_pub,
 	"ALTER TABLE app.items ADD COLUMN ref_id int REFERENCES app.bad_parent(id)",
 	qr/unsupported DDL modification/,
-	'reject inline ADD COLUMN ... REFERENCES foreign key');
+	'MIX-14.foreign-key rejects inline ADD COLUMN ... REFERENCES foreign key');
 
 expect_psql_error(
 	$node_pub,
 	"ALTER TABLE app.items SET UNLOGGED",
 	qr/unsupported DDL modification/,
-	'reject ALTER TABLE SET UNLOGGED on registered table');
+	'MIX-14.set-unlogged rejects ALTER TABLE SET UNLOGGED on registered table');
+
+expect_psql_error(
+	$node_pub,
+	"ALTER TABLE app.items ADD CONSTRAINT distinct_qty EXCLUDE USING btree (qty WITH =)",
+	qr/unsupported DDL modification/,
+	'MIX-14.exclusion rejects an exclusion constraint');
+
+expect_psql_error(
+	$node_pub,
+	"ALTER TABLE app.items ADD CONSTRAINT unique_qty UNIQUE (qty) DEFERRABLE",
+	qr/unsupported DDL modification/,
+	'MIX-14.deferrable rejects a deferred unique constraint');
 
 # Verify Set A operational commands (trigger, RLS, OWNER TO) succeed on publisher,
 # while Set C DROP OWNED BY on a role owning a registered table is blocked!
@@ -474,13 +486,24 @@ expect_psql_error(
 	$node_pub,
 	"DROP TABLE app.items CASCADE",
 	qr/unsupported DDL modification/,
-	'reject DROP TABLE CASCADE on registered table');
+	'MIX-14.cascade-drop rejects DROP TABLE CASCADE on registered table');
 
 expect_psql_error(
 	$node_pub,
 	"DROP SCHEMA app CASCADE",
 	qr/unsupported DDL modification/,
 	'reject DROP SCHEMA CASCADE affecting registered table');
+
+$node_pub->safe_psql('postgres', "COMMENT ON INDEX app.idx_items_name IS 'intact'");
+$node_pub->wait_for_catchup('sub_fail');
+for my $node ($node_pub, $node_sub)
+{
+	is($node->safe_psql('postgres', q{
+SELECT obj_description('app.idx_items_name'::regclass, 'pg_class'),
+       relpersistence, (SELECT count(*) FROM app.items)
+FROM pg_class WHERE oid = 'app.items'::regclass}), 'intact|p|3',
+		'after rejected changes the published table, index and rows are intact');
+}
 
 expect_psql_error(
 	$node_pub,
