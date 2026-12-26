@@ -53,6 +53,7 @@
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
+#include "nodes/nodeFuncs.h"
 #include "nodes/parsenodes.h"
 #include "nodes/primnodes.h"
 #include "optimizer/optimizer.h"
@@ -902,14 +903,63 @@ build_replica_identity_sql(Relation rel, const char *schema, const char *table)
 	return NULL;
 }
 
+/*
+ * Logical apply does not supply tableoid while computing stored columns.
+ * OID aliases such as regclass resolve by name on each node. Materializing
+ * their numeric value in a rewrite can silently produce different rows.
+ */
+static bool
+contains_local_oid(Node *node, void *context)
+{
+	Node	   *arg = NULL;
+
+	if (node == NULL)
+		return false;
+	if (IsA(node, Var))
+		return castNode(Var, node)->varattno == TableOidAttributeNumber;
+	if (IsA(node, RelabelType))
+	{
+		RelabelType *cast = castNode(RelabelType, node);
+
+		if (cast->resulttype == INT4OID || cast->resulttype == OIDOID)
+			arg = (Node *) cast->arg;
+	}
+	else if (IsA(node, FuncExpr) && castNode(FuncExpr, node)->funcid == F_INT8_OID)
+		arg = linitial(castNode(FuncExpr, node)->args);
+
+	if (arg)
+	{
+		Oid			type = getBaseType(exprType(arg));
+
+		if (type != INT4OID && type != OIDOID && IsBinaryCoercible(type, OIDOID))
+			return true;
+	}
+	return expression_tree_walker(node, contains_local_oid, context);
+}
+
+static void
+check_local_oid(Relation rel, Form_pg_attribute att, Node *expr)
+{
+	if (contains_local_oid(expr, NULL) &&
+		(att->attgenerated == ATTRIBUTE_GENERATED_STORED || !relation_is_empty(rel)))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("pg_ddlsync cannot compute column \"%s\" from a node-local OID",
+						NameStr(att->attname)),
+				 errhint("Use a stable key instead of tableoid or the numeric value of an object reference.")));
+}
+
 /* Resolve local OIDs to SQL names before comparing expressions across nodes. */
 static char *
 generation_expression(Relation rel, AttrNumber attnum)
 {
+	Form_pg_attribute att = TupleDescAttr(RelationGetDescr(rel), attnum - 1);
 	Node	   *expr = TupleDescGetDefault(RelationGetDescr(rel), attnum);
 
 	if (expr == NULL)
 		elog(ERROR, "missing generation expression for attribute %d", attnum);
+	if (att->attgenerated == ATTRIBUTE_GENERATED_STORED)
+		check_local_oid(rel, att, expr);
 	return deparse_catalog_expr(expr, rel);
 }
 
@@ -3469,6 +3519,8 @@ check_column_rewrite(Relation rel, TupleDesc old_desc, Form_pg_attribute att)
 		assign_expr_collations(NULL, expr);
 	}
 
+	if (!att->attgenerated)
+		check_local_oid(rel, att, expr);
 	if (expr != NULL && contain_mutable_functions_after_planning((Expr *) expr) &&
 		!relation_is_empty(rel))
 		ereport(ERROR,

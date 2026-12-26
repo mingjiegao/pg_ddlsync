@@ -280,6 +280,8 @@ Use one pair of brackets for array columns, such as `integer[]`. PostgreSQL stil
 
 On a registered table with existing rows, `ADD COLUMN` backfills and implicit `ALTER COLUMN ... TYPE` conversions must be immutable. Both nodes evaluate these expressions independently. For example, `DEFAULT now()` can produce different timestamps, and converting `date` to `timestamptz` depends on the session time zone. The check includes defaults inherited from domains.
 
+Stored generated columns cannot depend on `tableoid`. Logical apply can compute the value before it knows the row's table OID. Stored expressions and backfills on populated tables also reject numeric casts of object references such as `'orders'::regclass::bigint`. Each node resolves the name to its own OID. Use a business key or keep the reference as `regclass` with [compatible text replication](./docs/operations.md). Check existing rows separately after changing a formula.
+
 To use a time-dependent default for future inserts only, add a nullable column first and then use `ALTER COLUMN ... SET DEFAULT now()`. On an empty table you can specify the default directly.
 
 The extension uses ISO dates and full floating-point precision when it generates and replays DDL. This preserves constant defaults during table creation and backfill even if the migration session uses a different `DateStyle` or a low `extra_float_digits` setting. If an earlier migration used those settings, compare rows that existed before the migration on both nodes. New inserts can match even when older values differ.
