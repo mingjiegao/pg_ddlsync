@@ -127,6 +127,8 @@ for my $case (
 	['backfill', q{ALTER TABLE refs ADD COLUMN qty int, ADD COLUMN n bigint DEFAULT 'refs'::regclass::bigint}],
 	['numeric', q{ALTER TABLE refs ADD COLUMN n oid DEFAULT 'refs'::regclass}],
 	['nested', q{ALTER TABLE refs ADD COLUMN n int DEFAULT 1 + 'refs'::regclass::int}],
+	['distinct-oid', q{ALTER TABLE refs ADD COLUMN is_local bool GENERATED ALWAYS AS
+	    (src::oid IS DISTINCT FROM 42::oid) STORED}],
 	['domain', q{ALTER TABLE refs ADD COLUMN n local_number DEFAULT 'refs'::regclass}],
 	['stored', 'ALTER TABLE refs ALTER mirror TYPE bigint'],
 	['convert', 'ALTER TABLE refs ALTER ref TYPE bigint'])
@@ -150,6 +152,18 @@ for my $node ($pub, $sub)
 	is($node->safe_psql('postgres', 'SELECT * FROM refs ORDER BY id'),
 		"1|refs|refs|f|refs|3|t\n2|pg_class|pg_class|t|refs|3|f",
 		'VALUE-01.portable object names and generated values on ' . $node->name);
+}
+
+$pub->safe_psql('postgres', q{
+ALTER TABLE refs
+    ADD COLUMN differs bool GENERATED ALWAYS AS (src IS DISTINCT FROM ref) STORED,
+    ADD COLUMN matches bool GENERATED ALWAYS AS (src IS NOT DISTINCT FROM 'refs'::regclass) STORED;
+INSERT INTO refs(id,src) VALUES (3,NULL)});
+$pub->wait_for_catchup('sub_rows');
+for my $node ($pub, $sub)
+{
+	is($node->safe_psql('postgres', 'SELECT id,differs,matches FROM refs ORDER BY id'),
+		"1|f|t\n2|t|f\n3|t|f", 'VALUE-01.null-safe reference comparisons on ' . $node->name);
 }
 
 $sub->stop;

@@ -925,9 +925,10 @@ contains_local_oid(Node *node, void *context)
 		return false;
 	if (IsA(node, Var))
 		return castNode(Var, node)->varattno == TableOidAttributeNumber;
-	if (IsA(node, OpExpr))
+	if (IsA(node, OpExpr) || IsA(node, DistinctExpr))
 	{
-		OpExpr    *op = castNode(OpExpr, node);
+		/* DistinctExpr uses the OpExpr layout with a different node tag. */
+		OpExpr    *op = (OpExpr *) node;
 
 		/* Reference equality uses implicit oid casts on both sides. */
 		if (op->opfuncid == F_OIDEQ || op->opfuncid == F_OIDNE)
