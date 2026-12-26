@@ -50,6 +50,29 @@ A nonempty list enables the guard independently. Every listed slot must stream t
 
 The publisher checks the destinations again before commit. Resetting a setting does not remove checks already scheduled in the transaction. Rolling back a savepoint removes its checks. A stream can still stop after the final check. These checks do not establish WAL continuity for a recreated slot or guarantee delivery. Ordinary DML, incoming replay and intentional publication filters are unaffected.
 
+### Check a physical standby before promotion
+
+For planned publisher switches, configure native failover slots in advance. Quiesce writes, let pending commits flush and pause the target subscriptions. Wait for the original slots to be inactive. Collect these values on the old publisher for each expected slot.
+
+```sql
+SELECT ddlsync.local_node_id() AS node_id,
+       pg_current_wal_flush_lsn() AS target_lsn,
+       slot_name, confirmed_flush_lsn AS slot_lsn
+FROM pg_replication_slots
+WHERE database = current_database() AND plugin = 'pgoutput' AND failover AND NOT active;
+```
+
+Check the same database on the physical standby, substituting the recorded values.
+
+```sh
+psql -X -d "$STANDBY" -v node_id="$NODE_ID" -v target_lsn="$TARGET_LSN" \
+  -v slot="$SLOT" -v slot_lsn="$SLOT_LSN" -f tools/promotion.sql
+```
+
+The script is read-only. Inspect the result for **every** expected slot. A successful psql exit only means the query ran. Wait for `positions match` and verify the standby follows the intended timeline. A missing, invalid or unsynchronized slot, a mismatched slot position, or physical replay behind the write cutoff requires investigation. If the original writer failed before a reliable cutoff was recorded, these checks cannot establish zero data loss.
+
+Fence the old writer before promotion. Reconnect existing subscriptions to the promoted server and verify delivery and schema parity at each hop. For subscriber promotion, stop the original subscriber before resuming the same subscription on its standby. A relay needs both its incoming subscription progress and its outgoing failover slots.
+
 If a required slot is missing, pause writes and migrations. A new slot starts at a new position. Channel history cannot recover the intervening data changes. Reconcile schema and rows or provision the subscriber again before resuming.
 
 ## Existing databases
