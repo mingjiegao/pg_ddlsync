@@ -1016,39 +1016,30 @@ queue_column_types(List *types, TupleDesc desc)
 	return types;
 }
 
-/* Defaults and generated expressions can name types absent from the columns. */
+/* Follow direct type references and function results, not function bodies. */
 static List *
-queue_expression_types(List *types, Relation rel)
+queue_expression_types(List *types, Oid classid, Oid objid)
 {
-	TupleConstr *constr = RelationGetDescr(rel)->constr;
-	Relation	deps;
+	Relation	deps = table_open(DependRelationId, AccessShareLock);
 	ScanKeyData key[2];
+	SysScanDesc scan;
+	HeapTuple	tup;
 
-	if (!constr || !constr->num_defval)
-		return types;
-
-	deps = table_open(DependRelationId, AccessShareLock);
 	ScanKeyInit(&key[0], Anum_pg_depend_classid, BTEqualStrategyNumber,
-				F_OIDEQ, ObjectIdGetDatum(AttrDefaultRelationId));
-	for (int i = 0; i < constr->num_defval; i++)
+				F_OIDEQ, ObjectIdGetDatum(classid));
+	ScanKeyInit(&key[1], Anum_pg_depend_objid, BTEqualStrategyNumber,
+				F_OIDEQ, ObjectIdGetDatum(objid));
+	scan = systable_beginscan(deps, DependDependerIndexId, true, NULL, 2, key);
+	while (HeapTupleIsValid(tup = systable_getnext(scan)))
 	{
-		Oid			def = GetAttrDefaultOid(RelationGetRelid(rel), constr->defval[i].adnum);
-		SysScanDesc scan;
-		HeapTuple	tup;
+		Form_pg_depend dep = (Form_pg_depend) GETSTRUCT(tup);
 
-		ScanKeyInit(&key[1], Anum_pg_depend_objid, BTEqualStrategyNumber,
-					F_OIDEQ, ObjectIdGetDatum(def));
-		scan = systable_beginscan(deps, DependDependerIndexId, true, NULL, 2, key);
-		while (HeapTupleIsValid(tup = systable_getnext(scan)))
-		{
-			Form_pg_depend dep = (Form_pg_depend) GETSTRUCT(tup);
-
-			if (dep->refclassid == TypeRelationId)
-				types = list_append_unique_oid(types, dep->refobjid);
-		}
-		systable_endscan(scan);
+		if (dep->refclassid == TypeRelationId)
+			types = list_append_unique_oid(types, dep->refobjid);
+		else if (dep->refclassid == ProcedureRelationId)
+			types = list_append_unique_oid(types, get_func_rettype(dep->refobjid));
 	}
-	table_close(deps, AccessShareLock);
+	end_catalog_scan(scan);
 	return types;
 }
 
@@ -1070,10 +1061,21 @@ compare_enum_types(const ListCell *a, const ListCell *b)
 static List *
 column_enums(Relation rel)
 {
-	List	   *types = queue_column_types(NIL, RelationGetDescr(rel));
+	TupleDesc	desc = RelationGetDescr(rel);
+	List	   *types = queue_column_types(NIL, desc);
 	List	   *enums = NIL;
 
-	types = queue_expression_types(types, rel);
+	/* A boolean result can depend on enums absent from the column layout. */
+	if (desc->constr)
+	{
+		for (int i = 0; i < desc->constr->num_defval; i++)
+		{
+			AttrNumber	attnum = desc->constr->defval[i].adnum;
+			Oid			def = GetAttrDefaultOid(RelationGetRelid(rel), attnum);
+
+			types = queue_expression_types(types, AttrDefaultRelationId, def);
+		}
+	}
 	for (int i = 0; i < list_length(types); i++)
 	{
 		Oid			oid = list_nth_oid(types, i);
@@ -1084,7 +1086,12 @@ column_enums(Relation rel)
 			elog(ERROR, "cache lookup failed for type %u", oid);
 		type = (Form_pg_type) GETSTRUCT(tup);
 		if (type->typtype == TYPTYPE_DOMAIN)
+		{
 			types = list_append_unique_oid(types, type->typbasetype);
+			/* A domain owns the dependencies of its inherited default. */
+			if (!heap_attisnull(tup, Anum_pg_type_typdefaultbin, NULL))
+				types = queue_expression_types(types, TypeRelationId, oid);
+		}
 		else if (IsTrueArrayType(type))
 			types = list_append_unique_oid(types, type->typelem);
 		else if (type->typtype == TYPTYPE_RANGE)
@@ -1159,7 +1166,7 @@ append_enum_signature(StringInfo sig, Relation rel, const char *expected)
 				 errmsg("subscriber table \"%s.%s\" enum definitions do not match publisher",
 						get_namespace_name(RelationGetNamespace(rel)),
 						RelationGetRelationName(rel)),
-				 errhint("Compare enum labels and their order, including nested types. Use matching pg_ddlsync builds.")));
+				 errhint("Compare enum dependencies, labels and their order, including defaults and generated expressions. Use matching pg_ddlsync builds.")));
 }
 
 /*

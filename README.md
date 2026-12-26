@@ -200,7 +200,7 @@ Keep `publish_generated_columns = 'none'` (the default) so each node computes st
 
 Registration supports different database encodings when PostgreSQL can convert all identifiers, expressions and values between the nodes. Use the same build of pg_ddlsync on every node. Before replacing an earlier build, pause migrations and drain registration, refresh and DDL events on every hop. Older builds cannot process the new `check_enums` event.
 
-Registration and refresh compare column collation overrides and enum label order, including types named directly in defaults and generated expressions or reached through arrays, domains, composite fields, ranges and multiranges. An incompatible enum stops the entire registration transaction even if the subscriber creates the table automatically.
+Registration and refresh compare column collation overrides and enum label order. The check follows arrays, domains, composite fields, ranges and multiranges. It includes direct type references and function return types in column and domain defaults and generated expressions. Existing tables need the same enum dependencies even when their local defaults differ. An incompatible enum stops the entire registration transaction even if the subscriber creates the table automatically.
 
 When registering a table that already exists on a subscriber, pg_ddlsync compares the SQL expressions for stored and virtual generated columns. If the expressions differ, replay stops before the subscriber registers the table or forwards the event. Correct the column named in the error on the subscriber and retry the original transaction. If the subscription disabled itself on error, enable it again after the correction.
 

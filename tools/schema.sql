@@ -32,15 +32,21 @@ CROSS JOIN LATERAL (
     WITH RECURSIVE attrs AS (
         SELECT * FROM pg_attribute
         WHERE attrelid = c.oid AND attnum > 0 AND NOT attisdropped
+    ), expression_types AS NOT MATERIALIZED (
+        -- Follow direct references of column expressions and domain defaults.
+        SELECT d.classid, d.objid, coalesce(f.prorettype, d.refobjid) AS typid
+        FROM pg_depend d
+        LEFT JOIN pg_proc f ON d.refclassid = 'pg_proc'::regclass AND d.refobjid = f.oid
+        WHERE d.refclassid = 'pg_type'::regclass OR f.oid IS NOT NULL
     ), types(oid) AS (
         -- Visit shared subtypes once per table, independently of local OIDs.
         SELECT atttypid FROM attrs
         UNION
         -- A generated boolean can compare enum constants without an enum column.
-        SELECT dep.refobjid
-        FROM pg_attrdef ad JOIN pg_depend dep
-          ON dep.classid = 'pg_attrdef'::regclass AND dep.objid = ad.oid
-        WHERE ad.adrelid = c.oid AND dep.refclassid = 'pg_type'::regclass
+        SELECT e.typid
+        FROM pg_attrdef ad JOIN expression_types e
+          ON e.classid = 'pg_attrdef'::regclass AND e.objid = ad.oid
+        WHERE ad.adrelid = c.oid
         UNION
         SELECT child.oid
         FROM types t JOIN pg_type ty ON ty.oid = t.oid
@@ -48,6 +54,10 @@ CROSS JOIN LATERAL (
             SELECT ty.typelem WHERE ty.typsubscript = 'array_subscript_handler'::regproc
             UNION ALL
             SELECT ty.typbasetype WHERE ty.typtype = 'd'
+            UNION ALL
+            SELECT e.typid FROM expression_types e
+            WHERE ty.typtype = 'd' AND ty.typdefaultbin IS NOT NULL
+                AND e.classid = 'pg_type'::regclass AND e.objid = ty.oid
             UNION ALL
             SELECT rngtypid FROM pg_range WHERE rngmultitypid = ty.oid
             UNION ALL

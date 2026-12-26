@@ -164,6 +164,39 @@ target(q{DROP TYPE phase; CREATE TYPE phase AS ENUM ('draft','done')});
 resume();
 is(target('TABLE tickets'), '1|f', 'corrected expression rewrites the historical row');
 
+# The enum is visible only through an inherited default or a function result.
+for my $case (qw(domain-default function-result))
+{
+	my $domain = $case eq 'domain-default';
+	my $table = $domain ? 'bills' : 'tasks';
+	my $stage = "${table}_stage";
+	my $labels = "CREATE TYPE $stage AS ENUM ('draft','done')";
+	my $deps = $domain
+	  ? "CREATE DOMAIN selected AS boolean DEFAULT ('done'::$stage > 'draft'::$stage)"
+	  : qq{CREATE FUNCTION first_stage() RETURNS $stage LANGUAGE sql IMMUTABLE RETURN 'draft'::$stage;
+CREATE FUNCTION last_stage() RETURNS $stage LANGUAGE sql IMMUTABLE RETURN 'done'::$stage};
+	my $column = $domain ? 'flag selected'
+	  : 'flag boolean GENERATED ALWAYS AS (last_stage() > first_stage()) STORED';
+	source(qq{
+$labels; $deps;
+CREATE TABLE $table (id int PRIMARY KEY);
+SELECT ddlsync.register_table('$table');
+INSERT INTO $table VALUES (1)});
+	$a->wait_for_catchup('sales');
+	target("CREATE TYPE $stage AS ENUM ('done','draft'); $deps; CREATE TABLE preview ($column)");
+	my $report = "\\set table public.preview\n\\i tools/schema.sql";
+	like(target($report), qr/"type public\.$stage", "labels", .*done.*draft/,
+		"$case report identifies reversed labels before migration");
+	target('DROP TABLE preview');
+	blocked($case, "ALTER TABLE $table ADD COLUMN $column; INSERT INTO $table (id) VALUES (2)");
+	is(target("TABLE $table"), '1', "$case backfill and insert rolled back");
+	target('DROP DOMAIN selected') if $domain;
+	target("DROP TYPE $stage CASCADE; $labels; $deps");
+	resume();
+	is(target("SELECT id, flag FROM $table ORDER BY id"), "1|t\n2|t",
+		"$case repaired backfill and insert agree");
+}
+
 $b->stop;
 $a->stop;
 done_testing();
