@@ -221,7 +221,7 @@ Keep `publish_generated_columns = 'none'` (the default) so each node computes st
 
 Registration supports different database encodings when PostgreSQL can convert all identifiers, expressions and values between the nodes. Use the [same build of pg_ddlsync](#installation) on every node.
 
-Registration and refresh compare column collation overrides and enum label order. The check follows arrays, domains, composite fields, ranges and multiranges. It includes direct type references and the result types of functions and operators in column and domain defaults, generated expressions, table checks and indexes. Existing tables need the same column dependencies even when their local defaults differ. Subscriber-only checks and indexes may use additional enums. An incompatible enum stops the entire registration transaction even if the subscriber creates the table automatically.
+Registration and refresh compare column collation overrides and enum label order. The check follows arrays, domains, composite fields, ranges and multiranges. It includes direct type references and the result types of functions and operators in column and domain defaults, generated expressions, table and domain checks, and indexes. Existing tables need the same column dependencies even when their local defaults differ. Subscriber-only table checks and indexes may use additional enums. An incompatible enum stops the entire registration transaction even if the subscriber creates the table automatically.
 
 When registering a table that already exists on a subscriber, pg_ddlsync compares the SQL expressions for stored and virtual generated columns. If the expressions differ, replay stops before the subscriber registers the table or forwards the event. Correct the column named in the error on the subscriber and retry the original transaction. If the subscription disabled itself on error, enable it again after the correction.
 
@@ -229,7 +229,7 @@ When registering a table that already exists on a subscriber, pg_ddlsync compare
 
 [Compare existing tables](docs/operations.md#compare-definitions) before registration. Registration compares generated expressions, including the names of the functions they call. Use the schema report to compare the function definitions. Check shared types before incremental DDL too. When an ALTER adds a column, changes a column type, sets a default or generation expression, or adds or validates a CHECK, pg_ddlsync checks the final table's enum dependencies once in the same transaction. Creating an expression or partial index performs the same check. These checks include the result types of functions and operators used directly in the expressions. A mismatch rolls back replay of the entire transaction. Ordinary writes do not repeat these checks. Keep locale settings consistent across nodes, especially `lc_monetary` for text replication of `money`.
 
-For an added domain column, replay uses the publisher's default for historical rows and then restores domain inheritance. Keep the domain definitions aligned. An explicit `COLLATE "default"` overrides the domain's own collation. After upgrading an earlier build, check column definitions and existing generated values on both nodes. Installing a new build does not recalculate old rows.
+For an added domain column, replay uses the publisher's default for historical rows and then restores domain inheritance. Keep the domain definitions aligned. Before replaying `ADD COLUMN` or `ALTER COLUMN ... TYPE`, the subscriber checks the new type for domain constraints that order objects by local OID. If a constraint fails this check, align the domain on the subscriber and retry the whole transaction. An explicit `COLLATE "default"` overrides the domain's own collation. After upgrading an earlier build, check column definitions and existing generated values on both nodes. Installing a new build does not recalculate old rows.
 
 ### Local TRUNCATE on a subscriber
 
@@ -262,7 +262,7 @@ On the subscriber, ordinary index builds can proceed alongside readers. Writes t
 
 ## Supported DDL Matrix
 
-You can change or remove a `serial` default before registration and use `SET DEFAULT NULL` on a registered column. [Identity sequence settings](./docs/operations.md#defaults-and-sequences) replicate with the column definition. Each node keeps its own sequence counter. [Synchronize counters before switching writers](./docs/operations.md#switch-writers-on-postgresql-19).
+You can change or remove a `serial` default before registration and use `SET DEFAULT NULL` on a registered column. When converting an existing column to an identity, clear the old default before ADD IDENTITY. Index attachments run before identity sequences are created, so a rename can release a sequence name. [Identity sequence settings](./docs/operations.md#defaults-and-sequences) replicate with the column definition. Each node keeps its own sequence counter. [Synchronize counters before switching writers](./docs/operations.md#switch-writers-on-postgresql-19).
 
 Register a standalone heap table. A table created with `CREATE TABLE ... OF` has a dependency on a composite type that registration cannot reproduce. Use an ordinary table on both nodes. If the binding is no longer needed, detach it with `ALTER TABLE ... NOT OF` before registration. A composite **column** is supported when its type exists on both nodes. Registered tables cannot become partitions or inheritance parents or children, even inside `CREATE SCHEMA`.
 
@@ -270,7 +270,7 @@ Register a standalone heap table. A table created with `CREATE TABLE ... OF` has
 
 Registration and refresh reject invalid publisher indexes. A failed concurrent build can leave one behind. Rebuild it or remove it before retrying. Replaying its definition would create a valid index on the subscriber and could enforce uniqueness there alone.
 
-Object references can have opposite OID order on different nodes. Stored generated columns, backfills on populated tables, enforced `CHECK` constraints, index expressions and partial index predicates reject ordering by those IDs, including `LEAST`, `GREATEST`, `array_sort` and comparisons such as `ARRAY[a] < ARRAY[b]`. Use stable keys for ordering.
+Object references can have opposite OID order on different nodes. Stored generated columns, backfills on populated tables, enforced table and domain `CHECK` constraints, index expressions and partial index predicates reject ordering by those IDs, including `LEAST`, `GREATEST`, `array_sort` and comparisons such as `ARRAY[a] < ARRAY[b]`. Use stable keys for ordering.
 
 References of the same type support equality, inequality, `IN`, `= ANY` and `NULLIF(a, b) IS NOT NULL`. PostgreSQL may print `::oid` on both references in an equality test. Comparing against numeric IDs or storing the numeric result of `NULLIF(a, b)` is rejected. For a `CHECK` or index that compares against an array literal, the schema report may show `::oid[]` on one node and `::oid` on each element on another. PostgreSQL can print the same reference comparison both ways.
 

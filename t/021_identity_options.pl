@@ -167,16 +167,16 @@ SELECT last_value, is_called FROM limits_id_seq;
 SELECT last_value, is_called FROM limits_falling_seq;
 SELECT last_value, is_called FROM limits_spare_seq};
 is($sub->safe_psql('postgres', $counters), "5000000000|f\n-40000|f\n32767|t",
-	'ID-04.live publisher restarts leave subscriber counters independent');
+	'ID-04.live@independent publisher restarts leave subscriber counters independent');
 migrate('ID-04.live narrow identity types and a plain column', q{
 ALTER TABLE limits ALTER id TYPE pg_catalog.int4, ALTER falling TYPE int2,
     ALTER spare TYPE smallint, ALTER qty TYPE small_count;
 INSERT INTO limits DEFAULT VALUES;
 }, 'limits');
 is($sub->safe_psql('postgres', $counters), "10|f\n-10|f\n32767|t",
-	'ID-04.live only out-of-range counters restart at the local START');
+	'ID-04.live@restart only out-of-range counters restart at the local START');
 is($sub->safe_psql('postgres', 'SELECT * FROM limits ORDER BY id'),
-	"25|-25|125|7\n26|-27|126|7", 'ID-04.live writes retain publisher values');
+	"25|-25|125|7\n26|-27|126|7", 'ID-04.live@rows writes retain publisher values');
 
 $sub->stop;
 $pub->stop;

@@ -93,13 +93,13 @@ SELECT EXISTS (
 # subscription should fail the test promptly instead of timing out.
 sub check_payment
 {
-	my ($sub, $name, $marker) = @_;
+	my ($sub, $name, $marker, $label) = @_;
 	my $payment = "SELECT count(*) FROM public.payments WHERE id = $marker";
 	$sub->poll_query_until('postgres', qq{
 SELECT NOT subenabled OR ($payment) = 1
 FROM pg_subscription WHERE subname = '$name'})
 	  or die "timed out waiting for payment $marker on $name";
-	Test::More::is($sub->safe_psql('postgres', $payment), '1', "payment $marker arrived once")
+	Test::More::is($sub->safe_psql('postgres', $payment), '1', $label // "payment $marker arrived once")
 	  or Test::More::BAIL_OUT("apply stopped on $name");
 }
 

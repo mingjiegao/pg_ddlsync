@@ -2,6 +2,16 @@
 
 Run the following commands from a PostgreSQL 19 source tree built with TAP support, with the extension in `contrib/pg_ddlsync`. Each test builds its own local databases. Keep the standard [test matrix](../TEST_MATRIX.md) run separate, because a focused `make check` replaces the TAP logs.
 
+## Reproducible migration sequences
+
+`t/078_migration_sequences.pl` runs 16 steps each for seeds 19 and 97. Each step uses the columns of a native PostgreSQL temporary table to choose legal DDL, including reuse of dropped column names. The test runs the same transaction on the publisher. After a marker reaches the subscriber it compares both schemas and all rows with the temporary table, including after rollback and rollback to a savepoint.
+
+The TAP log records the seed, step and SQL in execution order. Append a failing seed or try additional sequences with the following command.
+
+```sh
+PG_DDLSYNC_SEEDS=1,7,42 make -C contrib/pg_ddlsync check PROVE_TESTS=t/078_migration_sequences.pl
+```
+
 ## Cross-table retry and concurrent cleanup
 
 ```sh
@@ -18,7 +28,7 @@ PG_DDLSYNC_SCALE=full PG_TEST_TIMEOUT_DEFAULT=1800 \
   make -C contrib/pg_ddlsync check PROVE_TESTS=t/092_scale.pl
 ```
 
-The smoke run uses 20 tables. The full run creates 10,000 tables on each node, each with a primary key, two secondary indexes and 64 integer data columns. Every table receives one historical row, a new column with its own constant default, and a second row with an explicit override. Check all fields, registrations, valid index counts, defaults and apply errors. The test reports writer time, additional catch-up time and database sizes. Record the PostgreSQL build, hardware and available disk space when comparing runs. Allow room for WAL, logs and temporary files beyond the database sizes.
+The smoke run uses 20 tables and runs by default with `PG_DDLSYNC_LOAD=1`. The full run creates 10,000 tables on each node, each with a primary key, two secondary indexes and 64 integer data columns. Every table receives one historical row, a new column with its own constant default, and a second row with an explicit override. Check all fields, registrations, valid index counts, defaults and apply errors. The test reports writer time, additional catch-up time and database sizes. Record the PostgreSQL build, hardware and available disk space when comparing runs. Allow room for WAL, logs and temporary files beyond the database sizes.
 
 Both modes require an explicit `PG_DDLSYNC_SCALE` setting. Routine CI and `PG_DDLSYNC_LOAD=1` alone skip this workload.
 
@@ -34,7 +44,7 @@ Use a dedicated host with enough headroom for a slow subscriber's retained WAL. 
 
 ## Upgrade rehearsal
 
-For an automated same-major binary replacement test, set `PG_DDLSYNC_PREVIOUS_INSTALL` to an absolute installation prefix containing a compatible previous PostgreSQL 19 build, its pg_ddlsync binary and the same 1.0 SQL catalog layout. Use matching build options and block sizes.
+CI installs pg_ddlsync 1.1.0 on the same PostgreSQL build in a separate prefix. To run the same-major binary replacement test locally, set `PG_DDLSYNC_PREVIOUS_INSTALL` to an absolute installation prefix containing a compatible previous PostgreSQL 19 build, its pg_ddlsync binary and the same 1.0 SQL catalog layout. Use matching build options and block sizes.
 
 ```sh
 PG_DDLSYNC_PREVIOUS_INSTALL=/path/to/previous/install \
@@ -64,8 +74,8 @@ python3 .github/regress/check.py
 
 The check uses the PostgreSQL build, its temporary installation and the node logs left by `make check`. It compiles test helpers in a temporary directory, splits the scheduled core SQL and logged client batches with the psql lexer and parses table and index DDL in a disposable instance. It substitutes an empty string for quoted psql literal variables. It never executes the extracted statements. CI reports any missing syntax and an upstream source file.
 
-CI compares table and index subcommands, selected creation features, index methods, constraint kinds in ALTER commands, and targets of rename, comment, schema moves and drops. It checks explicit built-in column types and groups arrays by element type.
+CI compares table and index subcommands, selected creation features, index methods, constraint kinds in ALTER commands, and targets of rename, comment, schema moves and drops. It checks explicit built-in column types and groups arrays by element type. Declared array dimensions are checked separately from the element type.
 
-For each multi-action `ALTER TABLE`, CI checks both the set of actions and their exact order including repetitions. Dropping two columns and dropping three share the same one-element set but count as different sequences. The check does not distinguish expressions with the same sequence of actions.
+For each multi-action `ALTER TABLE`, CI checks both the set of actions and their exact order including repetitions. Dropping two columns and dropping three share the same one-element set but count as different sequences. It distinguishes DROP DEFAULT, SET DEFAULT, literal SET DEFAULT NULL and ALTER TYPE with or without USING, including their positions in combined commands. Other expression details require behavioral tests.
 
 The comparison includes setup, local actions and expected rejections. It skips unparseable input, SQL inside procedural code, inferred types, and statements absent from the logs. Use the [test matrix](../TEST_MATRIX.md) to verify behavior, including historical rows, transaction rollback and the next write. A full syntax match alone cannot demonstrate replay correctness.

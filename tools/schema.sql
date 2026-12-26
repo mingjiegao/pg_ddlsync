@@ -41,7 +41,7 @@ CROSS JOIN LATERAL (
         UNION ALL
         SELECT 'pg_class'::regclass, indexrelid FROM pg_index WHERE indrelid = c.oid
     ), expression_types AS NOT MATERIALIZED (
-        -- Follow direct references of table expressions and domain defaults.
+        -- Follow direct references of table expressions, domain defaults and domain checks.
         SELECT d.classid, d.objid, coalesce(f.prorettype, o.oprresult, d.refobjid) AS typid
         FROM pg_depend d
         LEFT JOIN pg_proc f ON d.refclassid = 'pg_proc'::regclass AND d.refobjid = f.oid
@@ -66,6 +66,10 @@ CROSS JOIN LATERAL (
             SELECT e.typid FROM expression_types e
             WHERE ty.typtype = 'd' AND ty.typdefaultbin IS NOT NULL
                 AND e.classid = 'pg_type'::regclass AND e.objid = ty.oid
+            UNION ALL
+            SELECT e.typid FROM pg_constraint con JOIN expression_types e
+              ON e.classid = 'pg_constraint'::regclass AND e.objid = con.oid
+            WHERE ty.typtype = 'd' AND con.contypid = ty.oid AND con.contype = 'c'
             UNION ALL
             SELECT rngtypid FROM pg_range WHERE rngmultitypid = ty.oid
             UNION ALL

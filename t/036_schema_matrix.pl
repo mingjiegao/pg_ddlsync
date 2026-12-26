@@ -48,15 +48,28 @@ sub progress
 {
 	++$marker;
 	$a->query_safe("INSERT INTO public.payments VALUES ($marker)");
-	check_payment($sub, 'grid', $marker);
+	check_payment($sub, 'grid', $marker, shift);
 }
 
 sub check_table
 {
-	my ($dropped) = @_;
-	progress();
-	is(definition($b), definition($a), "definition of $table");
-	is(rows($b), rows($a), 'existing rows match') unless $dropped;
+	my ($case, $dropped) = @_;
+	progress($case ? "$case\@progress" : undef);
+	my $expected = definition($a);
+	if ($case)
+	{
+		my $status = $dropped ? 'missing table' : 'registered';
+		like($expected, qr/"registration", "$status"/, "$case\@registration");
+	}
+	is(definition($b), $expected, $case ? "$case\@definition" : "definition of $table");
+	if ($dropped)
+	{
+		is($b->query_safe(q{SELECT to_regclass('orders') IS NULL}), 't', "$case\@data table is gone");
+	}
+	else
+	{
+		is(rows($b), rows($a), $case ? "$case\@data" : 'existing rows match');
+	}
 }
 
 sub write_rows
@@ -79,6 +92,7 @@ sub rejected
 sub exercise
 {
 	my ($name, $stage, $spec) = @_;
+	my $case = "$name.$stage";
 	$schema = lc $name . "_$stage";
 	$schema =~ tr/-/_/;
 	$table = 'orders';
@@ -135,7 +149,7 @@ SET ROLE migration});
 		is(definition($a), $before, 'original definition preserved');
 		is(rows($a), $old, 'original rows preserved');
 		is($a->query_safe($properties), $original, 'comment and storage unchanged');
-		check_table();
+		check_table($case);
 		is($b->query_safe($properties), $original, 'no remote side effects');
 		write_rows("INSERT INTO orders (id, qty, note) VALUES (90,9,'next')");
 	}
@@ -146,7 +160,7 @@ SET ROLE migration});
 			my ($ddl, $probe) = @$step;
 			$a->query_safe($ddl) unless $stage eq 'new';
 			$table = $spec->{rename} if $spec->{rename};
-			check_table($spec->{drop});
+			check_table($step == $steps->[-1] ? $case : undef, $spec->{drop});
 			$probe->($live);
 		}
 	}
@@ -406,7 +420,6 @@ migration('OBJ-01', rename => 'vip_orders', ddl => 'ALTER TABLE orders RENAME TO
 migration('OBJ-02', drop => 1, ddl => 'DROP TABLE orders',
 	visible => q{SELECT to_regclass('orders') IS NULL},
 	probe => sub {
-		is($b->query_safe(q{SELECT to_regclass('orders') IS NULL}), 't', 'table is gone');
 		for my $session ($a,$b)
 		{
 			$session->query_safe('RESET ROLE');
