@@ -1,0 +1,292 @@
+# Copyright (c) 2026, PostgreSQL Global Development Group
+
+# PostgreSQL 19 cases where a rewrite or rename affects dependent objects.
+use strict;
+use warnings FATAL => 'all';
+use Test::More;
+use t::DDLSync qw(node subscribe check_payment);
+
+my $pub = node('pub', 'CREATE PUBLICATION p_biz FOR ALL TABLES');
+my $sub = node('sub');
+subscribe($pub, $sub, 'sales', undef, 'WITH (disable_on_error = true)');
+my $a = $pub->background_psql('postgres');
+my $b = $sub->background_psql('postgres');
+my $marker = 0;
+
+sub migrate
+{
+	my ($sql) = @_;
+	++$marker;
+	$a->query_safe("$sql;\nINSERT INTO payments VALUES ($marker)", verbose => 0);
+	check_payment($sub, 'sales', $marker);
+}
+
+sub both
+{
+	my ($sql, $expected, $label) = @_;
+	is($a->query_safe($sql, verbose => 0), $expected, "$label on publisher");
+	is($b->query_safe($sql, verbose => 0), $expected, "$label on subscriber");
+}
+
+sub rejected
+{
+	my ($sql, $state, $label) = @_;
+	my $events = 'SELECT count(*) FROM ddlsync.ddl_channel';
+	my $before = $a->query_safe($events);
+	my ($rc, undef, $err) = $pub->psql('postgres', "\\set VERBOSITY verbose\n$sql");
+	ok($rc && $err =~ /ERROR:\s+$state:/, "$label rejected with $state") or diag($err);
+	is($a->query_safe($events), $before, "$label emits no event");
+}
+
+# identity.sql: change the identity property and widen the same existing column.
+migrate(q{
+CREATE TABLE payments (id int PRIMARY KEY);
+SELECT ddlsync.register_table('payments');
+CREATE TABLE jobs (id int PRIMARY KEY, code int, old int GENERATED ALWAYS AS IDENTITY);
+SELECT ddlsync.register_table('jobs');
+INSERT INTO jobs(id,code) VALUES (1,42);
+ALTER TABLE jobs ALTER code SET NOT NULL, ALTER code ADD GENERATED ALWAYS AS IDENTITY,
+    ALTER code TYPE bigint;
+ALTER TABLE jobs ALTER old DROP IDENTITY, ALTER old DROP NOT NULL, ALTER old TYPE bigint;
+INSERT INTO jobs(id,old) VALUES (2,NULL), (3,3000000000)});
+both(q{
+SELECT a.atttypid::regtype, a.attnotnull, a.attidentity, s.seqtypid::regtype, s.seqmax
+FROM pg_attribute a JOIN pg_sequence s ON s.seqrelid=pg_get_serial_sequence('jobs','code')::regclass
+WHERE a.attrelid='jobs'::regclass AND a.attname='code'},
+	'bigint|t|a|bigint|9223372036854775807', 'MIX-16.add both column and sequence widen');
+both(q{
+SELECT atttypid::regtype, attnotnull, attidentity='', to_regclass('jobs_old_seq') IS NULL
+FROM pg_attribute WHERE attrelid='jobs'::regclass AND attname='old'},
+	'bigint|f|t|t', 'MIX-16.drop removes identity and its sequence');
+both('SELECT * FROM jobs ORDER BY id', "1|42|1\n2|1|\n3|2|3000000000",
+	'MIX-16.add preserves old values and supplies new keys');
+is($b->query_safe('SELECT is_called FROM jobs_code_seq'), 'f', 'no local sequence advance');
+
+# alter_table.sql: ADD PRIMARY KEY must use the replacement NOT NULL name
+# even if the explicit constraint comes after the key in the same statement.
+my $drop = 'ALTER id DROP NOT NULL';
+my $pk = 'ADD PRIMARY KEY (id)';
+my $nn = 'ADD CONSTRAINT named_nn NOT NULL id';
+for my $case (
+	['column', "$drop, $pk", 'orders_id_not_null'],
+	['constraint', "DROP CONSTRAINT original_nn, $pk", 'orders_id_not_null'],
+	['key-first', "$drop, $pk, $nn", 'named_nn'],
+	['named-first', "$drop, $nn, $pk", 'named_nn'])
+{
+	my ($key, $actions, $name) = @$case;
+	my $id = "MIX-17.$key";
+	migrate(qq{
+CREATE TABLE orders (id int CONSTRAINT original_nn NOT NULL);
+SELECT ddlsync.register_table('orders');
+INSERT INTO orders VALUES (1),(2);
+ALTER TABLE orders $actions;
+UPDATE orders SET id=3 WHERE id=1;
+DELETE FROM orders WHERE id=2});
+	my $names = q{SELECT conname, contype, convalidated FROM pg_constraint
+WHERE conrelid='orders'::regclass ORDER BY contype};
+	both($names, "$name|n|t\norders_pkey|p|t", "$id one replacement and one key");
+	both('TABLE orders', '3', "$id new key identifies the intended rows");
+	migrate('ALTER TABLE orders DROP CONSTRAINT orders_pkey');
+	both($names, "$name|n|t", "$id dropping the key preserves NOT NULL");
+	migrate('DROP TABLE orders');
+}
+
+for my $case (qw(valid retry))
+{
+	my $id = "MIX-18.$case";
+	my $table = "items_$case";
+	my $qty = $case eq 'valid' ? 1 : 0;
+	migrate(qq{
+CREATE TABLE $table (id int PRIMARY KEY, cost bigint, qty int);
+SELECT ddlsync.register_table('$table');
+INSERT INTO $table VALUES (1,10,$qty);
+ALTER TABLE $table ADD CONSTRAINT positive CHECK(qty>0) NOT VALID});
+	my $state = qq{SELECT pg_typeof(cost), convalidated, cost, qty FROM $table, pg_constraint
+WHERE conrelid='$table'::regclass AND conname='positive' ORDER BY id};
+	my $alter = "ALTER TABLE $table VALIDATE CONSTRAINT positive, ALTER cost TYPE int";
+	if (!$qty)
+	{
+		rejected($alter, '23514', $id);
+		both($state, 'bigint|f|10|0', "$id failed validation leaves the old type and row");
+		$a->query_safe("UPDATE $table SET qty=1");
+	}
+	migrate("$alter; INSERT INTO $table VALUES(2,20,2)");
+	both($state, "integer|t|10|1\ninteger|t|20|2", "$id validated and rewrote old rows");
+}
+
+# Test both copying indexes at registration and adding them to a managed table.
+sub register_indexes
+{
+	my ($case, $table, $definition, $indexes) = @_;
+	$a->query_safe("CREATE TABLE $table ($definition)");
+	$a->query_safe($indexes) if $case eq 'bootstrap';
+	$a->query_safe("SELECT ddlsync.register_table('$table')");
+	$a->query_safe($indexes) if $case eq 'live';
+}
+
+# replica_identity.sql: no primary key can mask the loss of the UNIQUE index.
+for my $case (qw(bootstrap live))
+{
+	my $id = "INDEX-07.$case";
+	my $table = "products_$case";
+	my $index = "sku_$case";
+	register_indexes($case, $table, 'sku int NOT NULL, label text', qq{
+ALTER TABLE $table ADD CONSTRAINT $index UNIQUE (sku);
+ALTER TABLE $table REPLICA IDENTITY USING INDEX $index;
+COMMENT ON CONSTRAINT $index ON $table IS 'key';
+COMMENT ON INDEX $index IS 'lookup'});
+	my $identity = qq{
+SELECT c.conname, i.indisreplident, i.indisvalid, obj_description(c.oid,'pg_constraint'),
+       obj_description(i.indexrelid,'pg_class')
+FROM pg_constraint c JOIN pg_index i ON i.indexrelid=c.conindid
+WHERE c.conrelid='$table'::regclass AND c.contype='u'};
+	migrate("INSERT INTO $table VALUES (1,'tea'), (2,'coffee')");
+	both($identity, "$index|t|t|key|lookup", "$id initial identity and both comments");
+	migrate(qq{
+BEGIN;
+ALTER TABLE $table ALTER sku TYPE bigint;
+UPDATE $table SET sku=3333333333, label='mint' WHERE sku=1;
+COMMIT});
+	both($identity, "$index|t|t|key|lookup", "$id identity and comments survive rewrite");
+	my $rows = "SELECT * FROM $table ORDER BY sku";
+	both($rows, "2|coffee\n3333333333|mint", "$id update finds the old key");
+	migrate("DELETE FROM $table WHERE sku=3333333333");
+	both($rows, '2|coffee', "$id delete finds the new key");
+}
+
+migrate(q{
+CREATE TABLE codes (id int, label text);
+SELECT ddlsync.register_table('codes');
+ALTER TABLE codes REPLICA IDENTITY FULL;
+INSERT INTO codes VALUES (1,'tea'), (2,'coffee'), (NULL,'bad');
+ALTER TABLE codes ADD CONSTRAINT id_nn NOT NULL id NOT VALID;
+CREATE UNIQUE INDEX by_id ON codes(id)});
+my $switch = 'ALTER TABLE codes REPLICA IDENTITY USING INDEX by_id';
+rejected($switch, '55000', 'INDEX-07.pending existing NULL');
+my $status = q{
+SELECT relreplident, indisreplident, attnotnull, convalidated
+FROM pg_class c JOIN pg_index i ON i.indrelid=c.oid
+JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum=i.indkey[0]
+LEFT JOIN pg_constraint k ON k.conrelid=c.oid AND k.conname='id_nn'
+WHERE c.oid='codes'::regclass};
+both($status, 'f|f|t|f', 'INDEX-07.pending unvalidated NOT NULL retains FULL');
+both('SELECT label FROM codes WHERE id IS NULL', 'bad', 'INDEX-07.pending old NULL preserved');
+migrate('DELETE FROM codes WHERE id IS NULL');
+rejected($switch, '55000', 'INDEX-07.pending validation still required');
+migrate("ALTER TABLE codes VALIDATE CONSTRAINT id_nn; $switch");
+both($status, 'i|t|t|t', 'INDEX-07.pending validated column eligible');
+rejected('ALTER TABLE codes ALTER id DROP NOT NULL', '42P16', 'INDEX-07.pending active key');
+migrate(q{UPDATE codes SET id=3 WHERE id=1; DELETE FROM codes WHERE id=2});
+both('TABLE codes', '3|tea', 'INDEX-07.pending writes use the validated identity');
+migrate(q{
+ALTER TABLE codes REPLICA IDENTITY FULL;
+ALTER TABLE codes ALTER id DROP NOT NULL;
+UPDATE codes SET id=NULL WHERE id=3});
+both($status, 'f|f|f|', 'INDEX-07.pending NOT NULL removed after switch to FULL');
+both('TABLE codes', '|tea', 'INDEX-07.pending FULL permits a nullable column again');
+
+# generated_stored.sql: choose matches that move when the expression changes.
+# Do not prefer the primary key ordering for array_agg over the tested index.
+sub indexed_rows
+{
+	my ($table, $label, $totals, $plain, $expr, $partial) = @_;
+	both("SELECT array_agg(total ORDER BY id) FROM $table", $totals, "$label totals");
+	for my $spec (['plain', 'total=4', $plain], ['expr', 'total*3=24', $expr],
+		['partial', "bucket='x' AND total%5=1", $partial])
+	{
+		my ($suffix, $where, $expected) = @$spec;
+		my $index = "${table}_$suffix";
+		my $lookup = "SELECT array_agg(id ORDER BY id) FROM $table WHERE $where";
+		for my $node ($pub, $sub)
+		{
+			my $result = $node->safe_psql('postgres', qq{
+SET enable_seqscan=off; SET enable_bitmapscan=off; SET enable_presorted_aggregate=off;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) $lookup;
+$lookup});
+			like($result, qr/Index Scan using $index on $table.*\n\Q$expected\E\z/s,
+				"$label $index finds $expected on " . $node->name);
+		}
+	}
+}
+
+for my $case (qw(bootstrap live))
+{
+	my $id = "INDEX-08.$case";
+	my $table = "totals_$case";
+	register_indexes($case, $table, q{id int PRIMARY KEY, qty int, bucket text,
+    total int GENERATED ALWAYS AS (qty * 2) STORED CHECK(total<50)}, qq{
+CREATE INDEX ${table}_plain ON $table(total);
+CREATE INDEX ${table}_expr ON $table((total * 3));
+CREATE INDEX ${table}_partial ON $table(bucket) WHERE total%5=1});
+	migrate("INSERT INTO $table(id,qty,bucket) SELECT i,i,'x' FROM generate_series(1,5) i");
+	my $alter = "ALTER TABLE $table ALTER total SET EXPRESSION AS";
+	rejected("$alter (qty * 100)", '23514', $id);
+	indexed_rows($table, "$id rejected", '{2,4,6,8,10}', '{2}', '{4}', '{3}');
+	migrate("$alter (qty * 4)");
+	indexed_rows($table, "$id rewritten", '{4,8,12,16,20}', '{1}', '{2}', '{4}');
+	migrate(qq{UPDATE $table SET qty=4 WHERE id=3;
+DELETE FROM $table WHERE id=4;
+INSERT INTO $table(id,qty,bucket) VALUES (6,1,'x')});
+	indexed_rows($table, "$id later writes", '{4,8,16,20,4}', '{1,6}', '{2}', '{3}');
+}
+
+# index_including.sql: attach a covering index, then rename it from the index side.
+migrate(q{
+CREATE TABLE stock (id int PRIMARY KEY, a int, b int, extra text);
+SELECT ddlsync.register_table('stock');
+INSERT INTO stock VALUES(1,10,20,NULL);
+CREATE UNIQUE INDEX pair ON stock(a,b) INCLUDE(extra)});
+my $oid = $b->query_safe("SELECT 'pair'::regclass::oid");
+migrate(q{ALTER TABLE stock ADD UNIQUE USING INDEX pair;
+ALTER INDEX pair RENAME TO renamed});
+is($b->query_safe("SELECT 'renamed'::regclass::oid"), $oid, 'INDEX-09.cover reuses index');
+both(q{
+SELECT conname, indexrelid::regclass, indnkeyatts, indnatts FROM pg_constraint c
+JOIN pg_index i ON i.indexrelid=c.conindid WHERE c.conrelid='stock'::regclass AND c.contype='u'},
+	'renamed|renamed|2|3', 'INDEX-09.cover constraint follows index rename');
+my $duplicate = "INSERT INTO stock VALUES(2,10,20,'other')";
+rejected($duplicate, '23505', 'INDEX-09.cover included column outside uniqueness');
+migrate("ALTER TABLE stock DROP CONSTRAINT renamed; $duplicate");
+both(q{SELECT *, to_regclass('renamed') IS NULL FROM stock ORDER BY id},
+	"1|10|20||t\n2|10|20|other|t", 'INDEX-09.cover drop removes both objects and permits duplicate');
+
+# create_table_like.sql: the generated column precedes its input column.
+migrate(q{
+CREATE TABLE template (id int PRIMARY KEY, total int GENERATED ALWAYS AS (qty*2) STORED,
+    qty int DEFAULT 12);
+CREATE TABLE cart (LIKE template INCLUDING DEFAULTS INCLUDING GENERATED INCLUDING INDEXES);
+SELECT ddlsync.register_table('cart');
+INSERT INTO cart(id) VALUES (1),(2);
+UPDATE cart SET qty=20 WHERE id=2});
+both('SELECT * FROM cart ORDER BY id', "1|24|12\n2|40|20", 'FORM-10.forward defaults and updates');
+is($b->query_safe("SELECT to_regclass('template') IS NULL"), 't', 'FORM-10.forward no template');
+
+# without_overlaps.sql: test each bad historical value in its own transaction.
+migrate(q{
+CREATE TABLE stays (room int4range, stay datemultirange);
+SELECT ddlsync.register_table('stays');
+INSERT INTO stays VALUES ('[1,2)','{[2026-01-01,2026-01-09)}'),
+                         ('[1,2)','{[2026-01-09,2026-01-13)}')});
+my $add = 'ALTER TABLE stays ADD CONSTRAINT stay_pk PRIMARY KEY(room,stay WITHOUT OVERLAPS)';
+rejected(qq{BEGIN; INSERT INTO stays VALUES ('[1,2)','{[2026-01-01,2026-01-05)}'); $add; COMMIT},
+	'23P01', 'FORM-11.overlap conflicting stays');
+rejected(qq{BEGIN; INSERT INTO stays VALUES ('[3,4)','{}'); $add; COMMIT},
+	'23514', 'FORM-11.empty empty multirange');
+migrate(qq{$add; INSERT INTO stays VALUES ('[1,2)','{[2026-01-13,2026-01-21)}')});
+both(q{SELECT conperiod, pg_get_constraintdef(oid) FROM pg_constraint
+WHERE conrelid='stays'::regclass AND conname='stay_pk'},
+	't|PRIMARY KEY (room, stay WITHOUT OVERLAPS)', 'FORM-11.valid multirange primary key');
+both('SELECT * FROM stays ORDER BY stay',
+	"[1,2)|{[2026-01-01,2026-01-09)}\n[1,2)|{[2026-01-09,2026-01-13)}\n"
+	  . "[1,2)|{[2026-01-13,2026-01-21)}", 'FORM-11.valid adjacent stays');
+
+my $report = '\i tools/schema.sql';
+is($sub->safe_psql('postgres', $report), $pub->safe_psql('postgres', $report),
+	'registered tables, columns, keys and indexes agree');
+is($b->query_safe('SELECT apply_error_count, sync_table_error_count FROM pg_stat_subscription_stats'),
+	'0|0', 'no subscription errors');
+$b->quit;
+$a->quit;
+$sub->stop;
+$pub->stop;
+done_testing();
