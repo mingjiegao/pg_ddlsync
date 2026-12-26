@@ -117,6 +117,7 @@ typedef enum DDLOperation
 	DDL_REGISTER_TABLE,
 	DDL_UNREGISTER_TABLE,
 	DDL_DROP_TABLE,
+	DDL_CHECK_ENUMS,
 	DDL_EXEC
 } DDLOperation;
 
@@ -124,6 +125,7 @@ static const char *const ddl_operation_names[] = {
 	[DDL_REGISTER_TABLE] = "register_table",
 	[DDL_UNREGISTER_TABLE] = "unregister_table",
 	[DDL_DROP_TABLE] = "drop_table",
+	[DDL_CHECK_ENUMS] = "check_enums",
 	[DDL_EXEC] = "ddl"
 };
 
@@ -201,6 +203,8 @@ typedef struct DDLCommand
 	const char *schema;
 	const char *table;
 	List	   *pubnames;
+	List	   *slots;			/* checked targets, pending the first event */
+	bool		explicit_slots;
 	const char *subname;		/* index before rename/drop, or comment target */
 	AlterTablePreInfo *alter;
 	List	   *indexes;
@@ -1014,12 +1018,66 @@ queue_column_types(List *types, TupleDesc desc)
 	return types;
 }
 
-/* Lengths, names and label order must survive pgoutput transcoding. */
-static void
-append_enum_signature(StringInfo sig, TupleDesc desc)
+/* Follow direct type references and function results, not function bodies. */
+static List *
+queue_expression_types(List *types, Oid classid, Oid objid)
 {
-	List	   *types = queue_column_types(NIL, desc);
+	Relation	deps = table_open(DependRelationId, AccessShareLock);
+	ScanKeyData key[2];
+	SysScanDesc scan;
+	HeapTuple	tup;
 
+	ScanKeyInit(&key[0], Anum_pg_depend_classid, BTEqualStrategyNumber,
+				F_OIDEQ, ObjectIdGetDatum(classid));
+	ScanKeyInit(&key[1], Anum_pg_depend_objid, BTEqualStrategyNumber,
+				F_OIDEQ, ObjectIdGetDatum(objid));
+	scan = systable_beginscan(deps, DependDependerIndexId, true, NULL, 2, key);
+	while (HeapTupleIsValid(tup = systable_getnext(scan)))
+	{
+		Form_pg_depend dep = (Form_pg_depend) GETSTRUCT(tup);
+
+		if (dep->refclassid == TypeRelationId)
+			types = list_append_unique_oid(types, dep->refobjid);
+		else if (dep->refclassid == ProcedureRelationId)
+			types = list_append_unique_oid(types, get_func_rettype(dep->refobjid));
+	}
+	end_catalog_scan(scan);
+	return types;
+}
+
+typedef struct EnumType
+{
+	Oid			oid;
+	char	   *name;
+	char	   *sortkey;
+} EnumType;
+
+static int
+compare_enum_types(const ListCell *a, const ListCell *b)
+{
+	return strcmp(((EnumType *) lfirst(a))->sortkey,
+				  ((EnumType *) lfirst(b))->sortkey);
+}
+
+/* Keep the type traversal in sync with tools/schema.sql. */
+static List *
+column_enums(Relation rel)
+{
+	TupleDesc	desc = RelationGetDescr(rel);
+	List	   *types = queue_column_types(NIL, desc);
+	List	   *enums = NIL;
+
+	/* A boolean result can depend on enums absent from the column layout. */
+	if (desc->constr)
+	{
+		for (int i = 0; i < desc->constr->num_defval; i++)
+		{
+			AttrNumber	attnum = desc->constr->defval[i].adnum;
+			Oid			def = GetAttrDefaultOid(RelationGetRelid(rel), attnum);
+
+			types = queue_expression_types(types, AttrDefaultRelationId, def);
+		}
+	}
 	for (int i = 0; i < list_length(types); i++)
 	{
 		Oid			oid = list_nth_oid(types, i);
@@ -1030,9 +1088,18 @@ append_enum_signature(StringInfo sig, TupleDesc desc)
 			elog(ERROR, "cache lookup failed for type %u", oid);
 		type = (Form_pg_type) GETSTRUCT(tup);
 		if (type->typtype == TYPTYPE_DOMAIN)
+		{
 			types = list_append_unique_oid(types, type->typbasetype);
+			/* A domain owns the dependencies of its inherited default. */
+			if (!heap_attisnull(tup, Anum_pg_type_typdefaultbin, NULL))
+				types = queue_expression_types(types, TypeRelationId, oid);
+		}
 		else if (IsTrueArrayType(type))
 			types = list_append_unique_oid(types, type->typelem);
+		else if (type->typtype == TYPTYPE_RANGE)
+			types = list_append_unique_oid(types, get_range_subtype(oid));
+		else if (type->typtype == TYPTYPE_MULTIRANGE)
+			types = list_append_unique_oid(types, get_multirange_range(oid));
 		else if (type->typtype == TYPTYPE_COMPOSITE)
 		{
 			TupleDesc	fields = lookup_rowtype_tupdesc(oid, -1);
@@ -1044,17 +1111,44 @@ append_enum_signature(StringInfo sig, TupleDesc desc)
 		{
 			const char *schema = get_namespace_name(type->typnamespace);
 			const char *name = NameStr(type->typname);
-			Relation	catalog = table_open(EnumRelationId, AccessShareLock);
-			Relation	idx = index_open(EnumTypIdSortOrderIndexId, AccessShareLock);
+			EnumType   *item = palloc_object(EnumType);
+
+			item->oid = oid;
+			item->name = psprintf("E%d:%s%d:%s", pg_mbstrlen(schema), schema,
+								  pg_mbstrlen(name), name);
+			item->sortkey = pg_server_to_any(item->name, strlen(item->name), PG_UTF8);
+			enums = lappend(enums, item);
+		}
+		ReleaseSysCache(tup);
+	}
+	list_free(types);
+
+	/* pg_depend scan order, local OIDs and server encodings can all differ. */
+	list_sort(enums, compare_enum_types);
+	return enums;
+}
+
+/* Compare the same signature at registration and after a column change. */
+static void
+append_enum_signature(StringInfo sig, Relation rel, const char *expected)
+{
+	int			start = sig->len;
+	List	   *enums = column_enums(rel);
+
+	if (enums)
+	{
+		Relation	catalog = table_open(EnumRelationId, AccessShareLock);
+		Relation	idx = index_open(EnumTypIdSortOrderIndexId, AccessShareLock);
+
+		foreach_ptr(EnumType, item, enums)
+		{
 			ScanKeyData key;
 			SysScanDesc scan;
 			HeapTuple	row;
 
-			appendStringInfo(sig, "E%d:%s%d:%s", pg_mbstrlen(schema), schema,
-							 pg_mbstrlen(name), name);
-			/* As in enum_range(), use a single ordered catalog scan. */
+			appendStringInfoString(sig, item->name);
 			ScanKeyInit(&key, Anum_pg_enum_enumtypid, BTEqualStrategyNumber,
-						F_OIDEQ, ObjectIdGetDatum(oid));
+						F_OIDEQ, ObjectIdGetDatum(item->oid));
 			scan = systable_beginscan_ordered(catalog, idx, NULL, 1, &key);
 			while (HeapTupleIsValid(row = systable_getnext_ordered(scan, ForwardScanDirection)))
 			{
@@ -1063,12 +1157,18 @@ append_enum_signature(StringInfo sig, TupleDesc desc)
 				appendStringInfo(sig, "%d:%s", pg_mbstrlen(label), label);
 			}
 			systable_endscan_ordered(scan);
-			index_close(idx, AccessShareLock);
-			table_close(catalog, AccessShareLock);
 		}
-		ReleaseSysCache(tup);
+		index_close(idx, AccessShareLock);
+		table_close(catalog, AccessShareLock);
 	}
-	list_free(types);
+
+	if (expected && strcmp(expected, sig->data + start) != 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("subscriber table \"%s.%s\" enum definitions do not match publisher",
+						get_namespace_name(RelationGetNamespace(rel)),
+						RelationGetRelationName(rel)),
+				 errhint("Compare enum dependencies, labels and their order, including defaults and generated expressions. Use matching pg_ddlsync builds.")));
 }
 
 /*
@@ -1130,15 +1230,7 @@ build_column_signature(Relation rel, const char *expected, bool byte_lengths)
 	}
 
 	/* Identical generated SQL can depend on different enum sort orders. */
-	i = sig.len;
-	append_enum_signature(&sig, desc);
-	if (expected && strcmp(expected + i, sig.data + i) != 0)
-		ereport(ERROR,
-				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-				 errmsg("subscriber table \"%s.%s\" enum definitions do not match publisher",
-						get_namespace_name(RelationGetNamespace(rel)),
-						RelationGetRelationName(rel)),
-				 errhint("Compare enum labels and their order, including nested types. Use matching pg_ddlsync builds.")));
+	append_enum_signature(&sig, rel, expected ? expected + sig.len : NULL);
 	return sig.data;
 
 layout_mismatch:
@@ -1858,6 +1950,36 @@ replay_heap_lockmode(Node *stmt)
 	return AccessExclusiveLock;
 }
 
+static Oid
+lock_replay_target(Oid registry, const DDLEvent *event, LOCKMODE lockmode)
+{
+	RangeVar   *target;
+	Oid			relid;
+	XLogRecPtr	lsn;
+
+	target = makeRangeVar(pstrdup(event->schema), pstrdup(event->table), -1);
+	relid = RangeVarGetRelid(target, lockmode, true);
+	if (!OidIsValid(relid))
+		ereport(ERROR,
+				(errcode(ERRCODE_UNDEFINED_TABLE),
+				 errmsg("table \"%s.%s\" does not exist on subscriber",
+						event->schema, event->table)));
+
+	if (!is_managed_relid(registry, relid))
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("table \"%s.%s\" is not registered in pg_ddlsync on subscriber",
+						event->schema, event->table)));
+
+	if (GetSubscriptionRelState(MySubscription->oid, relid, &lsn) != SUBREL_STATE_READY)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("table \"%s.%s\" is not in READY state on subscriber",
+						event->schema, event->table)));
+
+	return relid;
+}
+
 static void
 apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 			const char *op_name)
@@ -1972,13 +2094,22 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 			registry_remove_relid(relid);
 		}
 	}
+	else if (event->op == DDL_CHECK_ENUMS)
+	{
+		Oid			relid = lock_replay_target(registry, event, AccessShareLock);
+		Relation	subrel = table_open(relid, NoLock);
+		StringInfoData sig;
+
+		initStringInfo(&sig);
+		append_enum_signature(&sig, subrel, event->sql);
+		table_close(subrel, NoLock);
+		forward_pubs = relation_pubnames(relid, false);
+	}
 	else						/* DDL_DROP_TABLE or DDL_EXEC */
 	{
 		List	   *stmts = raw_parser(event->sql, RAW_PARSE_DEFAULT);
 		RawStmt    *raw;
-		RangeVar   *target;
 		Oid			relid;
-		XLogRecPtr	lsn;
 
 		if (list_length(stmts) != 1)
 			ereport(ERROR,
@@ -1986,26 +2117,7 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 					 errmsg("pg_ddlsync event must contain exactly one DDL command")));
 
 		raw = linitial_node(RawStmt, stmts);
-		target = makeRangeVar(pstrdup(event->schema), pstrdup(event->table), -1);
-		relid = RangeVarGetRelid(target, replay_heap_lockmode(raw->stmt), true);
-		if (!OidIsValid(relid))
-			ereport(ERROR,
-					(errcode(ERRCODE_UNDEFINED_TABLE),
-					 errmsg("table \"%s.%s\" does not exist on subscriber",
-							event->schema, event->table)));
-
-		if (!is_managed_relid(registry, relid))
-			ereport(ERROR,
-					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-					 errmsg("table \"%s.%s\" is not registered in pg_ddlsync on subscriber",
-							event->schema, event->table)));
-
-		if (GetSubscriptionRelState(MySubscription->oid, relid, &lsn) != SUBREL_STATE_READY)
-			ereport(ERROR,
-					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-					 errmsg("table \"%s.%s\" is not in READY state on subscriber",
-							event->schema, event->table)));
-
+		relid = lock_replay_target(registry, event, replay_heap_lockmode(raw->stmt));
 		forward_pubs = relation_pubnames(relid, false);
 		if (IsA(raw->stmt, AlterTableStmt))
 		{
@@ -2457,11 +2569,9 @@ stream_is_unfiltered(const ReadyStream *stream, List *table_pubs)
 
 /* A diagnostic may have no downstream route. Registration requires a match. */
 static bool
-check_replication_streams(List *table_pubs, bool require_match,
-						  List *required, List **observed)
+check_stream_routes(ReadyStream *streams, int count, List *table_pubs,
+					bool require_match, List *required, List **observed)
 {
-	int			count;
-	ReadyStream *streams = ready_replication_streams(&count, required);
 	List	   *matched = NIL;
 	bool		covered = false;
 	bool		complete = true;
@@ -2488,7 +2598,9 @@ check_replication_streams(List *table_pubs, bool require_match,
 							NameStr(streams[i].slot), pub, DDLSYNC_PUBLICATION),
 					 errhint("Set streaming = off and add p_ddl to the same subscription. Wait for replication to resume and retry.")));
 		covered = true;
-		if (required || observed)
+		if (required)
+			matched = lappend(matched, NameStr(streams[i].slot));
+		else if (observed)
 			matched = lappend(matched, pstrdup(NameStr(streams[i].slot)));
 
 		/* Intentional filters are allowed at registration. */
@@ -2496,7 +2608,6 @@ check_replication_streams(List *table_pubs, bool require_match,
 			complete = false;
 	}
 
-	pfree(streams);
 	foreach_ptr(char, name, required)
 	{
 		if (!str_list_member(matched, name))
@@ -2507,12 +2618,27 @@ check_replication_streams(List *table_pubs, bool require_match,
 	}
 	if (observed)
 		*observed = required ? required : matched;
+	if (required)
+		list_free(matched);
 	if (require_match && !covered)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("no active pgoutput stream subscribes to a publication for this table"),
 				 errhint("Subscribe to p_ddl and a publication containing this table in the same subscription, then retry registration.")));
 	return covered && complete;
+}
+
+static bool
+check_replication_streams(List *table_pubs, bool require_match,
+						  List *required, List **observed)
+{
+	int			count;
+	ReadyStream *streams = ready_replication_streams(&count, required);
+	bool		covered = check_stream_routes(streams, count, table_pubs,
+											 require_match, required, observed);
+
+	pfree(streams);
+	return covered;
 }
 
 /* Run on any hop, including a subscriber, without changing its registry. */
@@ -3327,18 +3453,24 @@ check_column_rewrite(Relation rel, TupleDesc old_desc, Form_pg_attribute att)
 				 errdetail("The publisher and subscriber could compute different values for existing rows.")));
 }
 
+static void emit_command(DDLCommand *cmd, DDLOperation op, const char *sql);
+
 static void
-emit_alter_table_events(Oid channel, AlterTableStmt *alter,
-						AlterTablePreInfo *pre, Relation rel,
-						const char *schema, const char *table, List *pubnames)
+finish_alter_table(DDLCommand *command)
 {
-	Oid			relid = RelationGetRelid(rel);
+	AlterTableStmt *alter = castNode(AlterTableStmt, command->stmt);
+	AlterTablePreInfo *pre = command->alter;
+	const char *schema = command->schema;
+	const char *table = command->table;
+	Oid			relid = command->relid;
+	Relation	rel = table_open(relid, AccessShareLock);
 	TupleDesc	desc = RelationGetDescr(rel);
 	List	   *dropped_cons = pre->implicit_drops;
 	List	   *dropped_defaults = NIL;
 	List	   *attached_cons = NIL;
 	List	   *other_constraints = NIL;
 	StringInfo	type_sql = NULL;
+	bool		check_enums = false;
 	bool		has_ri = false;
 	ListCell   *lc;
 	SysScanDesc scan;
@@ -3378,7 +3510,7 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 										   quote_identifier(table),
 										   quote_identifier(cmd->name));
 
-				emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+				emit_command(command, DDL_EXEC, sql);
 			}
 		}
 		else if (cmd->subtype == AT_AddConstraint)
@@ -3421,7 +3553,7 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 									   quote_identifier(table),
 									   quote_identifier(cmd->name));
 
-			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+			emit_command(command, DDL_EXEC, sql);
 		}
 		else if (cmd->subtype == AT_DropExpression &&
 				 str_list_member(pre->gen_colnames, cmd->name))
@@ -3431,7 +3563,7 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 									   quote_identifier(table),
 									   quote_identifier(cmd->name));
 
-			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+			emit_command(command, DDL_EXEC, sql);
 		}
 		else if (cmd->subtype == AT_DropIdentity &&
 				 str_list_member(pre->ident_colnames, cmd->name))
@@ -3441,14 +3573,14 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 									   quote_identifier(table),
 									   quote_identifier(cmd->name));
 
-			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+			emit_command(command, DDL_EXEC, sql);
 		}
 		else if (cmd->subtype == AT_ColumnDefault && cmd->def == NULL)
 		{
 			char	   *sql = format_default_change(schema, table, cmd->name, NULL);
 
 			dropped_defaults = lappend(dropped_defaults, cmd->name);
-			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+			emit_command(command, DDL_EXEC, sql);
 		}
 		else if (cmd->subtype == AT_DropNotNull)
 		{
@@ -3457,7 +3589,7 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 									   quote_identifier(table),
 									   quote_identifier(cmd->name));
 
-			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+			emit_command(command, DDL_EXEC, sql);
 		}
 		else if (cmd->subtype == AT_AlterColumnType)
 		{
@@ -3487,7 +3619,7 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 	 * and resolves new generated columns against the resulting types.
 	 */
 	if (type_sql)
-		emit_event(channel, DDL_EXEC, schema, table, pubnames, type_sql->data);
+		emit_command(command, DDL_EXEC, type_sql->data);
 
 	foreach(lc, alter->cmds)
 	{
@@ -3528,9 +3660,10 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 				appendStringInfo(&sql, " DEFAULT %s",
 								 expr ? deparse_catalog_expr(expr, NULL) : "NULL");
 			}
-			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql.data);
+			check_enums = true;
+			emit_command(command, DDL_EXEC, sql.data);
 			if (inherited)
-				emit_event(channel, DDL_EXEC, schema, table, pubnames,
+				emit_command(command, DDL_EXEC,
 						   format_default_change(schema, table, cname, NULL));
 		}
 	}
@@ -3546,12 +3679,13 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 			char	   *exprstr = generation_expression(rel, attnum);
 			char	   *sql;
 
+			check_enums = true;
 			sql = psprintf("ALTER TABLE ONLY %s.%s ALTER COLUMN %s SET EXPRESSION AS (%s)",
 						   quote_identifier(schema),
 						   quote_identifier(table),
 						   quote_identifier(cmd->name),
 						   exprstr);
-			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+			emit_command(command, DDL_EXEC, sql);
 		}
 	}
 
@@ -3581,7 +3715,7 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 			continue;
 
 		if (con->contype == CONSTRAINT_NOTNULL)
-			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+			emit_command(command, DDL_EXEC, sql);
 		else
 			other_constraints = lappend(other_constraints, sql);
 	}
@@ -3601,8 +3735,9 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 			/* SET DEFAULT NULL can leave no pg_attrdef row. */
 			if (!expr && str_list_member(dropped_defaults, cmd->name))
 				continue;
+			check_enums = true;
 			sql = format_default_change(schema, table, cmd->name, expr);
-			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+			emit_command(command, DDL_EXEC, sql);
 		}
 		else if ((cmd->subtype == AT_AddIdentity &&
 				  !str_list_member(pre->ident_colnames, cmd->name)) ||
@@ -3620,21 +3755,34 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 				appendStringInfoString(&sql, " ADD");
 			append_identity_clause(&sql, rel, att, cmd->subtype == AT_AddIdentity
 								   ? NIL : castNode(List, cmd->def));
-			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql.data);
+			emit_command(command, DDL_EXEC, sql.data);
 		}
 	}
 
 	/* Phase 5: Add or validate the remaining constraints. */
 	foreach(lc, other_constraints)
-		emit_event(channel, DDL_EXEC, schema, table, pubnames, lfirst(lc));
+		emit_command(command, DDL_EXEC, lfirst(lc));
 
 	/* Phase 6: REPLICA IDENTITY */
 	if (has_ri)
 	{
 		char	   *sql = build_replica_identity_sql(rel, schema, table);
 
-		emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+		emit_command(command, DDL_EXEC, sql);
 	}
+
+	/* One check against the final layout, in the same transaction as all
+	 * subcommands. An incompatible target rolls back the entire rewrite. */
+	if (command->pubnames && (check_enums || type_sql))
+	{
+		StringInfoData sig;
+
+		initStringInfo(&sig);
+		append_enum_signature(&sig, rel, NULL);
+		if (sig.len)
+			emit_command(command, DDL_CHECK_ENUMS, sig.data);
+	}
+	table_close(rel, AccessShareLock);
 }
 
 /*
@@ -3806,6 +3954,7 @@ typedef struct MigrationRoute
 	SubTransactionId subid;
 	List	   *pubs;
 	List	   *slots;
+	bool		explicit_slots;
 	struct MigrationRoute *next;
 } MigrationRoute;
 
@@ -3829,7 +3978,7 @@ same_names(List *left, List *right)
 
 /* The statement context and SET LOCAL values can disappear before COMMIT. */
 static void
-remember_route(List *pubs, List *slots)
+remember_route(List *pubs, List *slots, bool explicit_slots)
 {
 	SubTransactionId subid = GetCurrentSubTransactionId();
 	MemoryContext old;
@@ -3837,12 +3986,14 @@ remember_route(List *pubs, List *slots)
 
 	/* Consecutive changes to one route need only one commit-time check. */
 	if (pending_routes && pending_routes->subid == subid &&
+		explicit_slots == pending_routes->explicit_slots &&
 		same_names(pubs, pending_routes->pubs) &&
 		same_names(slots, pending_routes->slots))
 		return;
 	old = MemoryContextSwitchTo(TopTransactionContext);
 	route = palloc0_object(MigrationRoute);
 	route->subid = subid;
+	route->explicit_slots = explicit_slots;
 	foreach_ptr(char, pub, pubs)
 		route->pubs = lappend(route->pubs, pstrdup(pub));
 	foreach_ptr(char, slot, slots)
@@ -3874,59 +4025,81 @@ migration_subxact(SubXactEvent event, SubTransactionId subid,
 static void
 migration_xact(XactEvent event, void *arg)
 {
-	if (event == XACT_EVENT_PRE_COMMIT || event == XACT_EVENT_PRE_PREPARE)
+	if (!pending_routes)
+		return;
+
+	/* COMMIT PREPARED may run in another backend without our route list. */
+	if (event == XACT_EVENT_PRE_PREPARE)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot prepare a transaction containing guarded pg_ddlsync DDL"),
+				 errhint("Commit the migration directly so its replication routes can be checked.")));
+
+	if (event == XACT_EVENT_PRE_COMMIT)
 	{
+		List	   *required = NIL;
+		int			count;
+		ReadyStream *streams;
+
+		/*
+		 * Check all routes against one snapshot. Any unscoped migration
+		 * requires every current slot to be ready. Its previously matched
+		 * slots must also still exist and cover the original publications.
+		 */
 		for (MigrationRoute *r = pending_routes; r; r = r->next)
-			check_replication_streams(r->pubs, true, r->slots, NULL);
+		{
+			if (!r->explicit_slots)
+			{
+				required = NIL;
+				break;
+			}
+			foreach_ptr(char, slot, r->slots)
+			{
+				if (!str_list_member(required, slot))
+					required = lappend(required, slot);
+			}
+		}
+		streams = ready_replication_streams(&count, required);
+		for (MigrationRoute *r = pending_routes; r; r = r->next)
+			check_stream_routes(streams, count, r->pubs, true, r->slots, NULL);
+		pfree(streams);
 	}
 	else if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_ABORT ||
 			 event == XACT_EVENT_PREPARE)
 		pending_routes = NULL;	/* freed with TopTransactionContext */
 }
 
-/* Check once per local command, even for multi-action ALTER TABLE. */
-static List *
-migration_publications(Oid relid)
-{
-	List	   *pubs = relation_pubnames(relid, false);
-
-	if (ddlsync_require_ready_ddl || ddlsync_required_ddl_slots[0])
-	{
-		List	   *required;
-		List	   *observed;
-
-		if (!SplitGUCList(pstrdup(ddlsync_required_ddl_slots), ',', &required))
-			elog(ERROR, "invalid pg_ddlsync.required_ddl_slots");
-		check_replication_streams(pubs, true, required, &observed);
-		remember_route(pubs, observed);
-	}
-	return pubs;
-}
-
+/* Resolve the route before executing the statement, even for a multi-action ALTER. */
 static void
 save_target(DDLCommand *cmd, Oid relid)
 {
 	cmd->relid = relid;
 	cmd->schema = get_namespace_name(get_rel_namespace(relid));
 	cmd->table = get_rel_name(relid);
-	cmd->pubnames = migration_publications(relid);
+	cmd->pubnames = relation_pubnames(relid, false);
+
+	if (ddlsync_require_ready_ddl || ddlsync_required_ddl_slots[0])
+	{
+		List	   *required;
+
+		if (!SplitGUCList(pstrdup(ddlsync_required_ddl_slots), ',', &required))
+			elog(ERROR, "invalid pg_ddlsync.required_ddl_slots");
+		check_replication_streams(cmd->pubnames, true, required, &cmd->slots);
+		cmd->explicit_slots = required != NIL;
+	}
 }
 
 static void
 emit_command(DDLCommand *cmd, DDLOperation op, const char *sql)
 {
 	emit_event(cmd->channel, op, cmd->schema, cmd->table, cmd->pubnames, sql);
-}
 
-static void
-finish_alter_table(DDLCommand *cmd)
-{
-	Relation	rel = table_open(cmd->relid, AccessShareLock);
-
-	emit_alter_table_events(cmd->channel, castNode(AlterTableStmt, cmd->stmt),
-							cmd->alter, rel, get_namespace_name(RelationGetNamespace(rel)),
-							RelationGetRelationName(rel), cmd->pubnames);
-	table_close(rel, AccessShareLock);
+	/* IF [NOT] EXISTS may have produced no event at all. */
+	if (cmd->slots)
+	{
+		remember_route(cmd->pubnames, cmd->slots, cmd->explicit_slots);
+		cmd->slots = NIL;
+	}
 }
 
 /*
@@ -3976,9 +4149,8 @@ prepare_alter_table(DDLCommand *cmd, AlterTableStmt *alter)
 	}
 	if (!validate_alter_table_cmds_pre(alter, relid))
 		return;
-	cmd->relid = relid;
 	cmd->alter = capture_alter_pre_info(relid, alter->cmds);
-	cmd->pubnames = migration_publications(relid);
+	save_target(cmd, relid);
 	cmd->after = finish_alter_table;
 }
 
@@ -4100,6 +4272,7 @@ check_publication_routes(DDLCommand *cmd)
 		PublicationRoute *route = lfirst(lc);
 		List	   *names = relation_pubnames(route->relid, false);
 		List	   *retained = NIL;
+		List	   *slots = NIL;
 		const char *removed = NULL;
 		ListCell   *pc;
 		int			i;
@@ -4123,7 +4296,10 @@ check_publication_routes(DDLCommand *cmd)
 		{
 			const char *previous = common_publication(streams[i].pubs, route->names);
 
-			if (previous && !common_publication(streams[i].pubs, retained))
+			if (!previous)
+				continue;
+			slots = lappend(slots, NameStr(streams[i].slot));
+			if (!common_publication(streams[i].pubs, retained))
 			{
 				removed = previous;
 				break;
@@ -4137,6 +4313,10 @@ check_publication_routes(DDLCommand *cmd)
 							get_rel_name(route->relid)),
 					 i < count ? errdetail("Logical replication slot \"%s\" would lose coverage.", NameStr(streams[i].slot)) : 0,
 					 errhint("Keep a publication covering this table in each subscription, or call ddlsync.unregister_table() and wait for replay first.")));
+
+		/* A subscriber can drop the surviving publication before we commit. */
+		if (slots)
+			remember_route(retained, slots, false);
 	}
 }
 

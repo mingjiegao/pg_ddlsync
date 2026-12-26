@@ -32,9 +32,21 @@ CROSS JOIN LATERAL (
     WITH RECURSIVE attrs AS (
         SELECT * FROM pg_attribute
         WHERE attrelid = c.oid AND attnum > 0 AND NOT attisdropped
+    ), expression_types AS NOT MATERIALIZED (
+        -- Follow direct references of column expressions and domain defaults.
+        SELECT d.classid, d.objid, coalesce(f.prorettype, d.refobjid) AS typid
+        FROM pg_depend d
+        LEFT JOIN pg_proc f ON d.refclassid = 'pg_proc'::regclass AND d.refobjid = f.oid
+        WHERE d.refclassid = 'pg_type'::regclass OR f.oid IS NOT NULL
     ), types(oid) AS (
         -- Visit shared subtypes once per table, independently of local OIDs.
         SELECT atttypid FROM attrs
+        UNION
+        -- A generated boolean can compare enum constants without an enum column.
+        SELECT e.typid
+        FROM pg_attrdef ad JOIN expression_types e
+          ON e.classid = 'pg_attrdef'::regclass AND e.objid = ad.oid
+        WHERE ad.adrelid = c.oid
         UNION
         SELECT child.oid
         FROM types t JOIN pg_type ty ON ty.oid = t.oid
@@ -42,6 +54,14 @@ CROSS JOIN LATERAL (
             SELECT ty.typelem WHERE ty.typsubscript = 'array_subscript_handler'::regproc
             UNION ALL
             SELECT ty.typbasetype WHERE ty.typtype = 'd'
+            UNION ALL
+            SELECT e.typid FROM expression_types e
+            WHERE ty.typtype = 'd' AND ty.typdefaultbin IS NOT NULL
+                AND e.classid = 'pg_type'::regclass AND e.objid = ty.oid
+            UNION ALL
+            SELECT rngtypid FROM pg_range WHERE rngmultitypid = ty.oid
+            UNION ALL
+            SELECT rngsubtype FROM pg_range WHERE rngtypid = ty.oid
             UNION ALL
             SELECT atttypid FROM pg_attribute
             WHERE attrelid = ty.typrelid AND ty.typtype = 'c'
@@ -91,6 +111,10 @@ CROSS JOIN LATERAL (
     SELECT 'type ' || ty.oid::regtype::text, p.key, p.val
     FROM pg_type ty
     CROSS JOIN LATERAL (VALUES
+        ('range subtype', (SELECT rngsubtype::regtype::text FROM pg_range
+             WHERE rngtypid = ty.oid)),
+        ('multirange element', (SELECT rngtypid::regtype::text FROM pg_range
+             WHERE rngmultitypid = ty.oid)),
         ('domain base', CASE WHEN ty.typtype = 'd'
              THEN format_type(ty.typbasetype, ty.typtypmod) END),
         ('domain not null', CASE WHEN ty.typtype = 'd' THEN ty.typnotnull::text END),
@@ -105,7 +129,7 @@ CROSS JOIN LATERAL (
              nullif(attcollation, 0)::regcollation::text) ORDER BY attnum)::text
              FROM pg_attribute WHERE attrelid = ty.typrelid AND attnum > 0 AND NOT attisdropped))
     ) p(key, val)
-    WHERE ty.oid IN (SELECT oid FROM types) AND ty.typtype IN ('d', 'e', 'c')
+    WHERE ty.oid IN (SELECT oid FROM types) AND ty.typtype IN ('d', 'e', 'c', 'r', 'm')
     UNION ALL
     SELECT 'collation ' || co.oid::regcollation::text, 'definition',
            jsonb_build_object('provider', coalesce(db.datlocprovider, co.collprovider),

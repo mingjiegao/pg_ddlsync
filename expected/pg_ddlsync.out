@@ -222,12 +222,15 @@ protocol_version|op_type|schema_name|table_name|pub_names|ddl_sql
 1|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders ADD CONSTRAINT orders_qty_not_null NOT NULL qty
 1|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders ADD CONSTRAINT orders_status_not_null NOT NULL status
 1|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders ADD CONSTRAINT chk_qty_pos CHECK ((qty > 0))
+1|check_enums|app|orders|{p_biz}|E3:app12:order_status3:new4:paid6:closed
 1|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders ALTER COLUMN balance TYPE bigint
 1|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders ADD CONSTRAINT orders_note_not_null NOT NULL note
 1|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders ALTER COLUMN balance SET DEFAULT 20
+1|check_enums|app|orders|{p_biz}|E3:app12:order_status3:new4:paid6:closed
 1|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders ALTER COLUMN note DROP NOT NULL
 1|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders ALTER COLUMN balance DROP DEFAULT
 1|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders ALTER COLUMN line_total SET EXPRESSION AS (((amount * qty) * 2))
+1|check_enums|app|orders|{p_biz}|E3:app12:order_status3:new4:paid6:closed
 1|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders ALTER COLUMN line_total DROP EXPRESSION
 1|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders RENAME CONSTRAINT chk_qty_pos TO chk_qty_valid
 1|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders DROP CONSTRAINT chk_qty_valid RESTRICT
@@ -245,7 +248,7 @@ protocol_version|op_type|schema_name|table_name|pub_names|ddl_sql
 1|register_table|app|extra|{p_biz}|EMPTY=1;SIGLEN=15;id:integer:1:-;CREATE SCHEMA IF NOT EXISTS app; CREATE TABLE app.extra (id integer, CONSTRAINT extra_id_not_null NOT NULL id); ALTER TABLE ONLY app.extra ADD CONSTRAINT extra_pkey PRIMARY KEY (id)
 1|unregister_table|app|extra|{p_biz}|
 1|drop_table|app|sales|{p_biz}|DROP TABLE app.sales RESTRICT
-(31 rows)
+(34 rows)
 \pset format aligned
 DELETE FROM ddlsync.ddl_channel;
 SELECT count(*) FROM ddlsync.ddl_channel;

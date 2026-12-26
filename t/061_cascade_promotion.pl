@@ -3,38 +3,18 @@
 # Promote the middle node of a cascade with work queued on the downstream hop.
 use strict;
 use warnings FATAL => 'all';
-use PostgreSQL::Test::Cluster;
 use Test::More;
-use t::DDLSync qw(node subscribe check_payment);
+use t::DDLSync qw(node subscribe check_payment failover_standby);
 
 my $pub = node('pub', 'CREATE PUBLICATION p_biz FOR ALL TABLES');
 my $relay = node('relay', 'CREATE PUBLICATION p_biz FOR ALL TABLES');
-my $standby = PostgreSQL::Test::Cluster->new('standby');
 my $sub = node('sub');
+my $standby = failover_standby($relay, 'on');
 sub publish { return $pub->safe_psql('postgres', shift); }
 sub target { return $sub->safe_psql('postgres', shift); }
 sub replica { return $standby->safe_psql('postgres', shift); }
 
 # Synchronize the downstream failover slot before starting upstream writes.
-$relay->backup('base');
-$standby->init_from_backup($relay, 'base', has_streaming => 1);
-my $conn = $relay->connstr . ' dbname=postgres';
-$standby->append_conf('postgresql.conf', qq{
-hot_standby_feedback = on
-sync_replication_slots = on
-primary_slot_name = 'physical'
-primary_conninfo = '$conn'
-});
-$relay->safe_psql('postgres', "SELECT pg_create_physical_replication_slot('physical')");
-$standby->start;
-$relay->append_conf('postgresql.conf', q{
-synchronized_standby_slots = 'physical'
-autovacuum = off
-});
-$relay->reload;
-$relay->poll_query_until('postgres',
-	"SELECT current_setting('synchronized_standby_slots') = 'physical'")
-  or die 'physical slot not configured';
 subscribe($relay, $sub, 'bc', undef, 'WITH (failover = true, disable_on_error = true)');
 my $slot = q{SELECT confirmed_flush_lsn FROM pg_replication_slots
 WHERE slot_name = 'bc' AND failover AND synced AND NOT temporary AND invalidation_reason IS NULL};

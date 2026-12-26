@@ -3,38 +3,16 @@
 # Promote a physical standby with a real, synchronized logical slot.
 use strict;
 use warnings FATAL => 'all';
-use PostgreSQL::Test::Cluster;
 use Test::More;
-use t::DDLSync qw(node subscribe check_payment);
+use t::DDLSync qw(node subscribe check_payment failover_standby);
 
 my $pub = node('pub', 'CREATE PUBLICATION p_biz FOR ALL TABLES');
 my $sub = node('sub');
-my $standby = PostgreSQL::Test::Cluster->new('standby');
+my $standby = failover_standby($pub, 'off');
 sub publish { return $pub->safe_psql('postgres', shift); }
 sub target { return $sub->safe_psql('postgres', shift); }
 sub replica { return $standby->safe_psql('postgres', shift); }
 
-$pub->backup('base');
-$standby->init_from_backup($pub, 'base', has_streaming => 1);
-my $conn = $pub->connstr . ' dbname=postgres';
-$standby->append_conf('postgresql.conf', qq{
-hot_standby_feedback = on
-sync_replication_slots = off
-primary_slot_name = 'physical'
-primary_conninfo = '$conn'
-});
-publish("SELECT pg_create_physical_replication_slot('physical')");
-$standby->start;
-# Keep the standby ahead of the logical subscriber. Suppress unrelated
-# transaction IDs while synchronizing the first slot snapshot.
-$pub->append_conf('postgresql.conf', q{
-synchronized_standby_slots = 'physical'
-autovacuum = off
-});
-$pub->reload;
-$pub->poll_query_until('postgres',
-	"SELECT current_setting('synchronized_standby_slots') = 'physical'")
-  or die 'physical slot not configured';
 subscribe($pub, $sub, 'sales', undef, 'WITH (failover = true, disable_on_error = true)');
 my $identity = publish('SELECT ddlsync.local_node_id()');
 my $confirmed = q{SELECT confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name = 'sales'};

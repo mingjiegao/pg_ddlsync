@@ -48,11 +48,19 @@ COMMIT;
 
 A nonempty list enables the guard independently. Every listed slot must stream the channel and a business publication covering each changed table. Choose a separate list for a table with different destinations. Unlisted inactive slots may remain offline. Active streams still undergo publication checks. This setting does not change the registration or diagnostic functions.
 
-The publisher checks the destinations again before commit. Resetting a setting does not remove checks already scheduled in the transaction. Rolling back a savepoint removes its checks. A stream can still stop after the final check. These checks do not establish WAL continuity for a recreated slot or guarantee delivery. Ordinary DML, incoming replay and intentional publication filters are unaffected.
+The publisher rechecks each statement's original scope before commit. Unscoped checks still require all current slots to be ready and every previously matched stream to remain present. A later explicit list or RESET cannot narrow an earlier check. Rolling back to a savepoint removes only the checks for reverted changes. Releasing the savepoint keeps them.
+
+The initial check also runs for IF EXISTS and IF NOT EXISTS. When PostgreSQL skips the change and no event is sent, no commit check is added. Removing publication coverage for a registered table always requires a surviving route. Affected streams must still carry a retained publication at commit, even if the subscriber changed its publication list concurrently.
+
+Use ordinary COMMIT for guarded migrations and publication changes that need a route recheck. PREPARE TRANSACTION fails with SQLSTATE `0A000` while such changes remain, because COMMIT PREPARED may run in a different session. This restriction leaves transactions with only DML, unguarded migrations or rolled-back migration checks unaffected.
+
+A stream can still stop after the final check. These checks do not establish WAL continuity for a recreated slot or guarantee delivery. Ordinary DML, incoming replay and intentional publication filters are unaffected.
 
 ### Check a physical standby before promotion
 
-For planned publisher switches, configure native failover slots in advance. Quiesce writes, let pending commits flush and pause the target subscriptions. Wait for the original slots to be inactive. Collect these values on the old publisher for each expected slot.
+For planned publisher switches, configure native failover slots in advance. Check each subscriber's `pg_subscription.subslotname` and `subfailover` against the deployment inventory. Wait for all table mappings in `pg_subscription_rel` to reach READY (`srsubstate = 'r'`) before using this procedure. Initial copies can require additional table synchronization slots.
+
+Quiesce writes, let pending commits flush and pause the target subscriptions. Wait for the original slots to be inactive. Collect these values on the old publisher for each expected slot. Stop if any expected slot is absent from the result.
 
 ```sql
 SELECT ddlsync.local_node_id() AS node_id,
@@ -71,9 +79,40 @@ psql -X -d "$STANDBY" -v node_id="$NODE_ID" -v target_lsn="$TARGET_LSN" \
 
 The script is read-only. Inspect the result for **every** expected slot. A successful psql exit only means the query ran. Wait for `positions match` and verify the standby follows the intended timeline. A missing, invalid or unsynchronized slot, a mismatched slot position, or physical replay behind the write cutoff requires investigation. If the original writer failed before a reliable cutoff was recorded, these checks cannot establish zero data loss.
 
-Fence the old writer before promotion. Reconnect existing subscriptions to the promoted server and verify delivery and schema parity at each hop. For subscriber promotion, stop the original subscriber before resuming the same subscription on its standby. A relay needs both its incoming subscription progress and its outgoing failover slots.
+Fence the old writer before promotion. Reconnect existing subscriptions to the promoted server and verify delivery and schema parity at each hop. For a relay, also check its incoming subscription as described below.
 
 If a required slot is missing, pause writes and migrations. A new slot starts at a new position. Channel history cannot recover the intervening data changes. Reconcile schema and rows or provision the subscriber again before resuming.
+
+## Subscriber promotion
+
+A promoted subscriber can receive new rows while missing earlier transactions. The publisher may already have advanced its slot beyond the last change on the standby. A fresh marker and a zero apply error count cannot establish continuity.
+
+For a planned switch, pause local writes and schema changes on both subscriber nodes until resumption. Before disabling the subscription, wait for all its mappings in `pg_subscription_rel` to reach READY (`srsubstate = 'r'`).
+
+Disable the subscription on the old subscriber. Wait for its workers to exit and its slot on the publisher to become inactive. Save the registered table names and subscription mappings. Collect both positions together after this **final disable**, replacing `sales` with the subscription name. If the subscription resumes or reconnects, discard both positions and repeat the procedure. An earlier pair can match a stale standby.
+
+```sql
+SELECT ddlsync.local_node_id() AS node_id, s.oid AS subid, s.subslotname AS slot,
+       pg_current_wal_insert_lsn() AS target_lsn, o.remote_lsn AS origin_lsn
+FROM pg_subscription s
+JOIN pg_replication_origin_status o ON o.external_id = 'pg_' || s.oid
+WHERE s.subdbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+  AND s.subname = 'sales' AND NOT s.subenabled
+  AND NOT EXISTS (SELECT FROM pg_stat_subscription WHERE subid = s.oid AND pid IS NOT NULL);
+```
+
+Stop if the row or a position is missing. Keep the original slot. Verify the physical standby follows the intended timeline, has replayed the disable, and has reached `pg_last_wal_replay_lsn() >= target_lsn`. Fence the old subscriber and promote its standby. Before restarting the server or enabling the subscription, run this read-only check on the promoted node with the recorded values.
+
+```sh
+psql -X -d "$PROMOTED" -v node_id="$NODE_ID" -v subid="$SUBID" -v slot="$SLOT" \
+  -v target_lsn="$TARGET_LSN" -v origin_lsn="$ORIGIN_LSN" -f tools/subscriber_resume.sql
+```
+
+The script requires physical replay through the old subscriber's local WAL cutoff and an exact match with its recorded upstream origin. The publisher's `confirmed_flush_lsn` can advance past the last applied transaction and is unsuitable as a substitute for either value. A nonzero exit means keep the subscription disabled.
+
+The script checks only the current registrations and mappings. Compare both lists with the saved inventory and confirm the original publisher and slot are still in use before enabling the subscription.
+
+This check does not intercept PostgreSQL promotion or automatically pause workers. A standby with an enabled subscription can start applying immediately on promotion. If the old subscriber failed before recording a reliable cutoff, or if the check fails, reconcile the schema and rows against the source or rebuild from a consistent snapshot before resuming.
 
 ## Existing databases
 
@@ -169,9 +208,11 @@ Each line identifies the table, object, property and value. Matching reports pro
 +["public.invoice", "column total", "generated stored", "(qty * 90)"]
 ```
 
-The report includes domain bases, defaults and constraints, enum labels in order, composite fields, collation settings and versions, and definitions of user functions referenced directly by defaults, generated expressions, indexes or constraints. Review function text before sharing a report. The report follows array elements, domain bases and composite fields recursively. It lists directly referenced functions, including those used by nested domain constraints. Compare indirect function calls, external libraries and sequence positions separately.
+The report includes domain bases, defaults and constraints, enum labels in order, composite fields, collation settings and versions, and definitions of user functions referenced directly by defaults, generated expressions, indexes or constraints. Review function text before sharing a report. The report includes column types, types named directly in column or domain defaults and generated expressions, and the return types of functions they call directly. It follows array elements, domain bases, composite fields, ranges and multiranges recursively. It lists directly referenced functions, including those used by nested domain constraints. Compare indirect function calls, external libraries and sequence positions separately.
 
-For example, compare the enum order before relying on a stored column computed from `history[2] > history[1]`. If the enum order previously differed, compare the stored result by primary key on both nodes. Align types and reconcile affected rows before resuming writes. Registration and refresh can detect an enum mismatch but do not rewrite old rows.
+For example, compare the enum order before relying on a stored column computed from `history[2] > history[1]`. If the enum order previously differed, compare the stored result by primary key on both nodes. Align types and reconcile affected rows before resuming writes. Registration and refresh do not rewrite old rows. Before adding a type dependency, compare enum labels and order on every node, including types used by the proposed expressions. A report of the existing table cannot show a dependency that the migration has yet to introduce.
+
+For a column addition, type change, SET DEFAULT or SET EXPRESSION, a table with enum dependencies emits one `check_enums` event after the ALTER subcommands. Each subscriber verifies the final definition before forwarding this event. On a mismatch, correct the definitions and retry the original transaction. Skipping it would also lose any data changes in that transaction.
 
 Align types, functions and collations before deploying a migration. When a function changes, check stored results and dependent indexes too. Correcting a function alone leaves old generated values in place. After a failed write, reconcile the target definition and enable the subscription to retry the entire transaction.
 

@@ -162,7 +162,7 @@ For day-to-day checks, [inspect replication](./tools/status.sql), [compare schem
 | Parameter | Default | Description |
 | :--- | :---: | :--- |
 | `pg_ddlsync.enabled` | `on` | Controls local DDL capture and guards. Matching incoming events still replay. To pause both data and DDL, use `ALTER SUBSCRIPTION sub_demo DISABLE` and resume with `ALTER SUBSCRIPTION sub_demo ENABLE`. |
-| `pg_ddlsync.require_ready_ddl` | `off` | Check the live routes before managed DDL and again before commit. See [publisher promotion](./docs/operations.md#publisher-promotion). |
+| `pg_ddlsync.require_ready_ddl` | `off` | Check the live routes before managed DDL and again before commit. Guarded migrations must commit directly. See [publisher promotion](./docs/operations.md#publisher-promotion). |
 | `pg_ddlsync.required_ddl_slots` | empty | Comma-separated names of expected logical slots. A nonempty list enables migration checks even if `require_ready_ddl` is off. Each named stream must carry the table and `p_ddl`. |
 | `pg_ddlsync.require_ready_slot` | `on` | Check slot readiness and publication coverage at registration. Set `off` for single-node offline testing. |
 | `pg_ddlsync.allow_subscriber_ddl` | `off` | Emergency override allowing superusers to force local DDL on a subscriber's managed table without emitting downstream events. |
@@ -198,13 +198,15 @@ Changing a filter affects future delivery. [Reconcile missed changes](docs/opera
 
 Keep `publish_generated_columns = 'none'` (the default) so each node computes stored generated columns locally. pg_ddlsync rejects incompatible publications during registration, managed table changes and publication changes.
 
-Registration supports different database encodings when PostgreSQL can convert all identifiers, expressions and values between the nodes. Use the same build of pg_ddlsync on every node. Before replacing an earlier build, pause migrations and drain registration and refresh events on every hop. Registration and refresh check column collation overrides and enum label order, including enums reached through arrays, domains and composite fields. An incompatible enum stops the entire registration transaction even if the subscriber creates the table automatically.
+Registration supports different database encodings when PostgreSQL can convert all identifiers, expressions and values between the nodes. Use the same build of pg_ddlsync on every node. Before replacing an earlier build, pause migrations and drain registration, refresh and DDL events on every hop. Older builds cannot process the new `check_enums` event.
+
+Registration and refresh compare column collation overrides and enum label order. The check follows arrays, domains, composite fields, ranges and multiranges. It includes direct type references and function return types in column and domain defaults and generated expressions. Existing tables need the same enum dependencies even when their local defaults differ. An incompatible enum stops the entire registration transaction even if the subscriber creates the table automatically.
 
 When registering a table that already exists on a subscriber, pg_ddlsync compares the SQL expressions for stored and virtual generated columns. If the expressions differ, replay stops before the subscriber registers the table or forwards the event. Correct the column named in the error on the subscriber and retry the original transaction. If the subscription disabled itself on error, enable it again after the correction.
 
 ### Shared types, functions and locales
 
-[Compare existing tables](docs/operations.md#compare-definitions) before registration. Registration compares generated expressions, including the names of the functions they call. Use the schema report to compare the function definitions. Check shared types before incremental DDL too. Registration checks are not repeated on every write or ALTER TABLE. Keep locale settings consistent across nodes, especially `lc_monetary` for text replication of `money`.
+[Compare existing tables](docs/operations.md#compare-definitions) before registration. Registration compares generated expressions, including the names of the functions they call. Use the schema report to compare the function definitions. Check shared types before incremental DDL too. When an ALTER adds a column, changes a column type or sets a default or generation expression, pg_ddlsync checks the final table's enum dependencies once in the same transaction if any are present. A mismatch rolls back replay of the entire transaction. Ordinary writes do not repeat these checks. Keep locale settings consistent across nodes, especially `lc_monetary` for text replication of `money`.
 
 For an added domain column, replay uses the publisher's default for historical rows and then restores domain inheritance. Keep the domain definitions aligned. An explicit `COLLATE "default"` overrides the domain's own collation. After upgrading an earlier build, check column definitions and existing generated values on both nodes. Installing a new build does not recalculate old rows.
 
