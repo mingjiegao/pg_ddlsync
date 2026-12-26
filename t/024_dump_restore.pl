@@ -45,27 +45,28 @@ my $restored = restore_publisher($pub, 'restored');
 my @inventory = ('orders', '"Order Details"."Line Items"');
 for my $table (@inventory)
 {
+	my $case = $table eq 'orders' ? 'REC-04.ordinary-names' : 'REC-04.same-name-different-schemas';
 	my $id = "SELECT '$table'::regclass::oid";
 	isnt($restored->safe_psql('postgres', $id), $pub->safe_psql('postgres', $id),
-		"$table has a different OID after restore");
+		"$case\@oid $table has a different OID after restore");
 }
 my $registry = q{SELECT relid, registered_at FROM ddlsync.managed_tables ORDER BY relid::text};
 is($restored->safe_psql('postgres', $registry), $pub->safe_psql('postgres', $registry),
-	'registration refers to the right schema and preserves the original timestamps');
+	'REC-04.same-name-different-schemas@inventory registration refers to the right schema and preserves the original timestamps');
 is($restored->safe_psql('postgres', 'SELECT count(*) FROM ddlsync.ddl_channel'), '0',
-	'no historical events are restored or recaptured');
+	'REC-04.ordinary-names@history no historical events are restored or recaptured');
 is($restored->safe_psql('postgres', q{
 SELECT pubname, tablename, pubinsert, pubupdate, pubdelete, pubtruncate
 FROM pg_publication_tables JOIN pg_publication USING (pubname)
 WHERE schemaname = 'ddlsync' OR pubname = 'p_ddl'}),
-	'p_ddl|ddl_channel|t|f|f|f', 'only the insert-only channel is published, exactly once');
+	'p_ddl|ddl_channel|t|f|f|f', 'REC-04.ordinary-names@channel only the insert-only channel is published, exactly once');
 my $rows = q{SELECT 'orders', * FROM orders ORDER BY id;
 SELECT 'items', * FROM "Order Details"."Line Items" ORDER BY id;
 SELECT 'other', * FROM public."Line Items" ORDER BY id};
 is($restored->safe_psql('postgres', $rows), "orders|1|8\nitems|1|9",
-	'business data was restored');
+	'REC-04.ordinary-names@restored business data was restored');
 is($restored->safe_psql('postgres', $rows), $sub->safe_psql('postgres', $rows),
-	'restored rows match the quiescent target');
+	'REC-04.ordinary-names@baseline restored rows match the quiescent target');
 
 # Declarations that would change the channel must still fail.
 for my $sql (
@@ -90,22 +91,22 @@ CREATE INDEX after_restore ON "Order Details"."Line Items" (id, qty);
 INSERT INTO "Order Details"."Line Items" VALUES (2, 42)});
 $restored->wait_for_catchup('resumed');
 is($sub->safe_psql('postgres', q{SELECT to_regclass('"Order Details".after_restore') IS NOT NULL}),
-	't', 'REC-04.same-name-different-schemas the index reaches the intended schema');
+	't', 'REC-04.same-name-different-schemas@index the index reaches the intended schema');
 is($sub->safe_psql('postgres', q{SELECT * FROM "Order Details"."Line Items" ORDER BY id}),
-	"1|9\n2|42", 'new rows arrive without duplicating old data');
+	"1|9\n2|42", 'REC-04.same-name-different-schemas@rows new rows arrive without duplicating old data');
 is($sub->safe_psql('postgres', q{
 SELECT to_regclass('orders_qty') IS NOT NULL;
 SELECT * FROM orders ORDER BY id}), "t\n1|8\n2|41",
-	'REC-04.ordinary-names the new index and row follow the restored registration');
+	'REC-04.ordinary-names@rows the new index and row follow the restored registration');
 
 # Simulate an older dump with business data but no registration rows.
 $sub->safe_psql('postgres', 'DROP SUBSCRIPTION resumed');
 my $legacy = restore_publisher($restored, 'legacy',
 	'--exclude-table-data=ddlsync.managed_tables');
 is($legacy->safe_psql('postgres', $registry), '',
-	'REC-05.base a legacy archive cannot supply the missing registrations');
+	'REC-05.base@missing a legacy archive cannot supply the missing registrations');
 is($legacy->safe_psql('postgres', $rows), $sub->safe_psql('postgres', $rows),
-	'match all target data before reconnecting without an initial copy');
+	'REC-05.base@baseline match all target data before reconnecting without an initial copy');
 subscribe($legacy, $sub, 'recovered', undef, 'WITH (copy_data = false)');
 for my $table (@inventory)
 {
@@ -113,7 +114,7 @@ for my $table (@inventory)
 }
 my $listed = q{SELECT relid FROM ddlsync.managed_tables ORDER BY relid::text COLLATE "C"};
 is($legacy->safe_psql('postgres', $listed), join("\n", sort @inventory),
-	'rebuild exactly the independent inventory, leaving the namesake unmanaged');
+	'REC-05.base@inventory rebuild exactly the independent inventory, leaving the namesake unmanaged');
 $legacy->safe_psql('postgres', q{
 ALTER TABLE orders ADD COLUMN note text;
 INSERT INTO orders VALUES (3, 10, 'resumed');
@@ -122,5 +123,5 @@ $legacy->wait_for_catchup('recovered');
 is($sub->safe_psql('postgres', q{
 SELECT note FROM orders WHERE id = 3;
 SELECT to_regclass('"Order Details".recovered_qty') IS NOT NULL}), "resumed\nt",
-	're-enrolled tables receive fresh DDL and data');
+	'REC-05.base@rows re-enrolled tables receive fresh DDL and data');
 done_testing();

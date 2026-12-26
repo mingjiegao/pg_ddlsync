@@ -42,9 +42,9 @@ for my $case (
 }
 my ($rc, undef, $error) = $a->psql('postgres', q{
 ALTER TABLE items ADD samples int[][][]});
-ok($rc && $error =~ /unsupported array declaration.*samples/, 'FORM-13.rank rejects a three-dimensional declaration')
+ok($rc && $error =~ /unsupported array declaration.*samples/, 'FORM-13.rank@error rejects a three-dimensional declaration')
   or diag($error);
-is(publish($snapshot), $original, 'rejected declaration leaves no column');
+is(publish($snapshot), $original, 'FORM-13.rank@unchanged rejected declaration leaves no column');
 
 # A one-dimensional declaration permits multi-dimensional values in PostgreSQL.
 publish(q{
@@ -59,11 +59,14 @@ check_payment($b, 'flow', 2);
 for my $node ($a, $b)
 {
 	my $side = $node->name;
+	is($node->safe_psql('postgres', q{SELECT attndims, array_ndims(samples)
+FROM pg_attribute, items WHERE attrelid='items'::regclass AND attname='samples' AND id=3}),
+		'1|3', "FORM-13.catalog-$side\@dimensions one declared dimension holds a three-dimensional value");
 	is($node->safe_psql('postgres', 'TABLE items ORDER BY id'),
 		"1|1|2|3|4|5|\n2|8|2|3|4|5|\n3||||||{{{1,2},{3,4}}}",
-		"FORM-13.defaults-$side reset, clear five defaults and retain array values");
+		"FORM-13.defaults-$side\@rows reset, clear five defaults and retain array values");
 	is($node->safe_psql('postgres', q{SELECT count(*) FROM pg_attrdef WHERE adrelid='items'::regclass}),
-		'0', "FORM-13.catalog-$side defaults are absent");
+		'0', "FORM-13.catalog-$side\@defaults defaults are absent");
 }
 $b->stop;
 $a->stop;

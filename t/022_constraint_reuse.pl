@@ -54,11 +54,11 @@ for my $node ($pub, $sub)
 	my ($ret, $out, $err) = $node->psql('postgres',
 		"INSERT INTO stock VALUES (3, -1, 'third')");
 	like($err, qr/violates check constraint "positive"/,
-		'MIX-03.check replacement constrains cost on ' . $node->name);
+		'MIX-03.check@' . $node->name . ' replacement constrains cost');
 	($ret, $out, $err) = $node->psql('postgres',
 		"INSERT INTO stock VALUES (3, 42, 'third')");
 	like($err, qr/violates unique constraint "one_per_qty"/,
-		'MIX-03.unique detects a duplicate cost on ' . $node->name);
+		'MIX-03.unique@' . $node->name . ' detects a duplicate cost');
 }
 
 $sub->stop;

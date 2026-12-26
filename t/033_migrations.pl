@@ -27,8 +27,8 @@ $pub->wait_for_catchup('migrations');
 my $sub_owner = $sub->safe_psql('postgres', $owner);
 $pub->safe_psql('postgres', 'ALTER TABLE orders OWNER TO owner_role');
 $pub->wait_for_catchup('migrations');
-is($pub->safe_psql('postgres', $owner), 'owner_role', 'MIX-13.owner changes on publisher');
-is($sub->safe_psql('postgres', $owner), $sub_owner, 'MIX-13.owner stays local');
+is($pub->safe_psql('postgres', $owner), 'owner_role', 'MIX-13.owner@pub changes on publisher');
+is($sub->safe_psql('postgres', $owner), $sub_owner, 'MIX-13.owner@sub stays local');
 
 my $payment = 0;
 sub advance
@@ -60,9 +60,10 @@ for my $value ('initial', 'updated', '')
 		my $case = "MIX-06.$kind";
 		$expected[$i] = $value ? "$kind $value" : '';
 		my $literal = $value ? "'$expected[$i]'" : 'NULL';
-		advance("COMMENT ON $object IS $literal", $case);
+		my $phase = $value || 'clear';
+		advance("COMMENT ON $object IS $literal", "$case\@$phase-write");
 		is($sub->safe_psql('postgres', $comments), join('|', @expected),
-			"$case sets $literal without touching adjacent comments");
+			"$case\@$phase sets $literal without touching adjacent comments");
 	}
 }
 
@@ -75,18 +76,18 @@ my ($ret, $out, $err) = $pub->psql('postgres', q{
 SET ROLE owner_role;
 ALTER TABLE orders ADD COLUMN discount int DEFAULT 7,
     ALTER COLUMN qty TYPE bigint USING qty + 1});
-like($err, qr/USING is not supported/, 'MIX-07.rejected-using diagnoses the conversion');
-is($pub->safe_psql('postgres', $catalog), $before, 'the rejected ALTER adds no column');
+like($err, qr/USING is not supported/, 'MIX-07.rejected-using@error diagnoses the conversion');
+is($pub->safe_psql('postgres', $catalog), $before, 'MIX-07.rejected-using@pub the rejected ALTER adds no column');
 $pub->wait_for_catchup('migrations');
-is($sub->safe_psql('postgres', $catalog), $before, 'no part of the ALTER arrived');
+is($sub->safe_psql('postgres', $catalog), $before, 'MIX-07.rejected-using@sub no part of the ALTER arrived');
 
 advance('ALTER TABLE orders ADD COLUMN discount int DEFAULT 7, SET (fillfactor=80)',
-	'MIX-07.local-option');
+	'MIX-07.local-option@write');
 my $options = q{SELECT reloptions FROM pg_class WHERE oid = 'orders'::regclass};
-is($pub->safe_psql('postgres', $options), '{fillfactor=80}', 'publisher set fillfactor');
-is($sub->safe_psql('postgres', $options), '', 'subscriber keeps local storage settings');
+is($pub->safe_psql('postgres', $options), '{fillfactor=80}', 'MIX-07.local-option@pub publisher set fillfactor');
+is($sub->safe_psql('postgres', $options), '', 'MIX-07.local-option@sub subscriber keeps local storage settings');
 is($sub->safe_psql('postgres', 'SELECT qty, discount FROM orders'), '4|7',
-	'MIX-07.local-option preserves qty and backfills discount');
+	'MIX-07.local-option@rows preserves qty and backfills discount');
 
 # Reuse the populated table. Compare historical, omitted, explicit and NULL
 # values using each type's own equality.
@@ -111,6 +112,10 @@ advance(qq{
 INSERT INTO orders (id, qty) VALUES (2, 2);
 INSERT INTO orders (id, qty, $columns) VALUES (3, 3, $values), (4, 4, $nulls)
 }, 'typed writes');
+for my $node ($pub, $sub)
+{
+	is($node->safe_psql('postgres', 'SELECT count(*) FROM orders'), 4, 'all four typed rows on ' . $node->name);
+}
 for my $field (@fields)
 {
 	my ($name, $type, $default, $value) = @$field;
@@ -120,8 +125,14 @@ SELECT id, v_$name IS NOT DISTINCT FROM
 FROM orders ORDER BY id};
 	for my $node ($pub, $sub)
 	{
-		is($node->safe_psql('postgres', $query), "1|t\n2|t\n3|t\n4|t",
-			"MIX-11.$name backfill, omitted, explicit and NULL values on " . $node->name);
+		my @rows = split /\n/, $node->safe_psql('postgres', $query);
+		my $side = $node->name;
+		my $id = 0;
+		for my $phase (qw(backfill omitted explicit null))
+		{
+			++$id;
+			is(shift @rows, "$id|t", "MIX-11.$name\@$side-$phase");
+		}
 	}
 }
 
@@ -148,15 +159,15 @@ for my $op (
 	my $case = "MIX-13.$key";
 	my $old = $pub->safe_psql('postgres', $check);
 	my $local = $sub->safe_psql('postgres', $check);
-	advance($sql, $case);
+	advance($sql, "$case\@write");
 	# Statistics can lag the completion of the manual VACUUM.
 	if ($key eq 'vacuum')
 	{
 		$pub->poll_query_until('postgres', "SELECT ($check) > $old")
 		  or die 'VACUUM did not update the publisher statistics';
 	}
-	isnt($pub->safe_psql('postgres', $check), $old, "$case takes effect on publisher");
-	is($sub->safe_psql('postgres', $check), $local, "$case leaves subscriber unchanged");
+	isnt($pub->safe_psql('postgres', $check), $old, "$case\@pub takes effect on publisher");
+	is($sub->safe_psql('postgres', $check), $local, "$case\@sub leaves subscriber unchanged");
 }
 for my $node ($pub, $sub)
 {

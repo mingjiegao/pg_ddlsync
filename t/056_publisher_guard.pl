@@ -31,12 +31,13 @@ FROM ddlsync.managed_tables};
 my $before = $pub->safe_psql('postgres', $state);
 sub blocked
 {
-	my ($node, $sql, $reason) = @_;
+	my ($node, $sql, $reason, $action) = @_;
+	my ($case, $mode) = $action ? ('REC-12.absent', "-$action") : ('REC-12.reconnect', '');
 	my ($rc, undef, $err) = $node->psql('postgres', "$strict $sql");
-	isnt($rc, 0, "blocked $sql");
-	like($err, $reason, 'error explains slot readiness');
+	isnt($rc, 0, "$case\@rejected$mode blocked $sql");
+	like($err, $reason, "$case\@diagnostic$mode error explains slot readiness");
 	is($node->safe_psql('postgres', $state), $before,
-		'registration, channel and column count are unchanged');
+		"$case\@unchanged$mode registration, channel and column count are unchanged");
 }
 
 blocked($pub, $alter, qr/logical replication slot "sales" is not ready/);
@@ -45,7 +46,7 @@ $pub->wait_for_catchup('sales');
 $pub->safe_psql('postgres', "$strict $alter");
 $pub->wait_for_catchup('sales');
 is($sub->safe_psql('postgres', 'SELECT qty FROM orders'), '5',
-	'REC-12.reconnect migration succeeds after the stream returns');
+	'REC-12.reconnect@rows migration succeeds after the stream returns');
 $before = $pub->safe_psql('postgres', $state);
 $sub->safe_psql('postgres', 'ALTER SUBSCRIPTION sales DISABLE');
 $pub->wait_for_replay_catchup($standby);
@@ -53,17 +54,17 @@ $pub->stop('fast');
 $standby->promote;
 is($standby->safe_psql('postgres', q{
 SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'sales'}), '0',
-	'REC-12.absent ordinary slot did not survive promotion');
-for my $sql ('ALTER TABLE orders ADD COLUMN note text', 'DROP TABLE orders',
-	'ALTER TABLE orders RENAME TO invoices', 'CREATE INDEX by_qty ON orders(qty)')
+	'REC-12.absent@slot ordinary slot did not survive promotion');
+for my $action (['add', 'ALTER TABLE orders ADD COLUMN note text'], ['drop', 'DROP TABLE orders'],
+	['rename', 'ALTER TABLE orders RENAME TO invoices'], ['index', 'CREATE INDEX by_qty ON orders(qty)'])
 {
-	blocked($standby, $sql, qr/no ready logical replication slot/);
+	blocked($standby, $action->[1], qr/no ready logical replication slot/, $action->[0]);
 }
 $standby->safe_psql('postgres', "$strict ALTER TABLE orders SET (fillfactor=80)");
-is($standby->safe_psql('postgres', $state), $before, 'local settings still work');
+is($standby->safe_psql('postgres', $state), $before, 'REC-12.absent@local local settings still work');
 $standby->safe_psql('postgres', 'ALTER TABLE orders ADD COLUMN note text');
 is($standby->safe_psql('postgres', $state), 'orders|3|3',
-	'default behavior still captures offline migrations');
+	'REC-12.absent@offline default behavior still captures offline migrations');
 $sub->stop;
 $standby->stop;
 done_testing();

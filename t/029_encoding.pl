@@ -19,6 +19,7 @@ for my $pair (['UTF8', 'LATIN1'], ['LATIN1', 'UTF8'], ['UTF8', 'UTF8'])
 {
 	my ($from, $to) = @$pair;
 	my $tag = lc(join('_', @$pair));
+	my $pair_id = lc(join('-', @$pair));
 	my $pub = encoded_node("p_$tag", $from);
 	my $sub = encoded_node("s_$tag", $to);
 	$_->safe_psql('postgres', "CREATE TABLE existing $definition") for ($pub, $sub);
@@ -40,15 +41,26 @@ INSERT INTO other VALUES (9)});
 	is($pub->safe_psql('postgres', q{
 SELECT count(*) FROM ddlsync.ddl_channel
 WHERE op_type='register_table' AND ddl_sql LIKE 'EMPTY=_;SIGCHR=%'}),
-		'3', "JOIN-10.framing ASCII and multibyte signatures use character counts on $tag");
-	my $pair_id = lc(join('-', @$pair));
+		'3', "JOIN-10.framing\@$pair_id ASCII and multibyte signatures use character counts on $tag");
 	my $name = q{U&"caf\00E9"};
 	is($sub->safe_psql('postgres', "SELECT id,$name,doubled,qty FROM sales"), '1|4|8|7',
-		($from eq $to ? $tag : "JOIN-10.$pair_id-new") . ' bootstraps a missing table');
+		"JOIN-10.$pair_id-new\@rows bootstraps a missing table");
 	is($sub->safe_psql('postgres', "SELECT id,$name,doubled FROM existing ORDER BY id"),
-		"1|3|6\n2|5|10", "JOIN-10.$pair_id-existing matches an existing generated expression");
+		"1|3|6\n2|5|10", "JOIN-10.$pair_id-existing\@rows matches an existing generated expression");
 	is($sub->safe_psql('postgres', 'SELECT * FROM other'), '9',
-		"$tag continues applying writes to other tables");
+		"JOIN-10.framing\@$pair_id-next continues applying writes to other tables");
+
+	# The multibyte column must remain addressable after an incremental rename.
+	$pub->safe_psql('postgres', qq{
+ALTER TABLE sales RENAME COLUMN $name TO price;
+UPDATE sales SET price=5 WHERE id=1;
+UPDATE existing SET $name=6 WHERE id=1;
+DELETE FROM existing WHERE id=2});
+	$pub->wait_for_catchup('sync');
+	is($sub->safe_psql('postgres', 'SELECT id,price,doubled,qty FROM sales'), '1|5|10|7',
+		"JOIN-10.$pair_id-new\@rename recalculates the generated value");
+	is($sub->safe_psql('postgres', "SELECT id,$name,doubled FROM existing"), '1|6|12',
+		"JOIN-10.$pair_id-existing\@dml updates and deletes by the original key");
 	$sub->stop;
 	$pub->stop;
 }

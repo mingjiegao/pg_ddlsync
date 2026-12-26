@@ -40,10 +40,10 @@ for my $case (
 	source("ALTER DOMAIN named ADD $order") if $case->[0] eq 'refresh';
 	my ($rc, undef, $err) = $a->psql('postgres', "\\set VERBOSITY verbose\n$case->[1]");
 	ok($rc && $err =~ /0A000:.*constraint "earlier".*node-local OID/,
-		"DEP-06.$case->[0] rejects ordering in the shared domain") or diag($err);
+		"DEP-06.$case->[0]\@error rejects ordering in the shared domain") or diag($err);
+	is(source($events), $before, "DEP-06.$case->[0]\@events");
 	source('ALTER DOMAIN named DROP CONSTRAINT earlier') if $case->[0] eq 'refresh';
 }
-is(source($events), $before, 'no rejected change produced an event');
 is(source(q{
 SELECT NOT EXISTS(SELECT FROM ddlsync.managed_tables WHERE relid='unsafe_refs'::regclass),
        to_regclass('by_rank') IS NULL, count(*) FROM pg_attribute
@@ -55,7 +55,7 @@ SELECT ddlsync.refresh_table('live_refs');
 INSERT INTO live_refs VALUES (2,'alpha','alpha')});
 $a->wait_for_catchup('sales');
 is(target('TABLE live_refs ORDER BY id'), "1|alpha|\n2|alpha|alpha",
-	'DEP-06.equal reference equality works through bootstrap, ALTER and refresh');
+	'DEP-06.equal@rows reference equality works through bootstrap, ALTER and refresh');
 
 # Preflight a domain defined differently on B, then repair and retry while
 # keeping B's additional, portable table CHECK in place.
@@ -63,7 +63,7 @@ my $create = 'CREATE DOMAIN shared_ref AS regclass; CREATE TABLE existing(id int
 source("$create; CREATE TABLE payments(id int PRIMARY KEY); SELECT ddlsync.register_table('payments')");
 target("$create; ALTER DOMAIN shared_ref ADD $order");
 my $report = "\\set table public.existing\n\\i tools/schema.sql";
-isnt(target($report), source($report), 'DEP-06.report identifies the extra domain rule before enrollment');
+isnt(target($report), source($report), 'DEP-06.report@diff identifies the extra domain rule before enrollment');
 target('ALTER TABLE existing ADD CONSTRAINT local_ref CHECK ((ref::named) IS NOT NULL)');
 $a->wait_for_catchup('sales');
 my $offset = -s $b->logfile;
@@ -73,17 +73,19 @@ INSERT INTO payments VALUES (1);
 SELECT ddlsync.register_table('existing');
 INSERT INTO existing VALUES (1,'alpha');
 COMMIT});
-$b->wait_for_log(qr/check constraint "earlier" depends on a node-local OID/, $offset);
 $b->poll_query_until('postgres', "SELECT NOT subenabled FROM pg_subscription WHERE subname='sales'")
   or die 'subscription still enabled';
+like(slurp_file($b->logfile, $offset), qr/check constraint "earlier" depends on a node-local OID/,
+	'DEP-06.target@error subscriber rejects the nonportable domain rule');
 is(target(q{SELECT count(*) FROM payments; SELECT count(*) FROM ddlsync.managed_tables
-WHERE relid='existing'::regclass}), "0\n0", 'DEP-06.target rejects the local domain before registration commits');
+WHERE relid='existing'::regclass}), "0\n0", 'DEP-06.target@rollback rejects the local domain before registration commits');
 target('ALTER DOMAIN shared_ref DROP CONSTRAINT earlier');
 target('ALTER SUBSCRIPTION sales ENABLE');
-check_payment($b, 'sales', 1);
-is(target(q{TABLE existing; SELECT count(*) FROM pg_constraint
-WHERE conrelid='existing'::regclass AND conname='local_ref'}), "1|alpha\n1",
-	'DEP-06.retry delivers the row once and retains the extra table CHECK');
+check_payment($b, 'sales', 1, 'DEP-06.retry@payment');
+is(target('TABLE existing'), '1|alpha', 'DEP-06.retry@rows delivers the row once');
+is(target(q{SELECT count(*) FROM pg_constraint
+WHERE conrelid='existing'::regclass AND conname='local_ref'}), '1',
+	'DEP-06.retry@rules retains the extra table CHECK');
 
 # The first unsafe domain can arrive in an ordinary ALTER without an enum
 # check event. Only the subscriber has the extra rule on the target type.

@@ -42,8 +42,8 @@ SET LOCAL lock_timeout = '250ms';
 $second;
 \\echo :SQLSTATE
 ROLLBACK;});
-ok($failed, 'the second migration failed while waiting for orders');
-is($state, '55P03', 'lock timeout rather than a deadlock victim');
+ok($failed, 'CON-05.retry@rejected the second migration failed while waiting for orders');
+is($state, '55P03', 'CON-05.retry@diagnostic lock timeout rather than a deadlock victim');
 $b->quit;
 $a->query_safe('COMMIT');
 $pub->wait_for_catchup('sales');
@@ -51,13 +51,14 @@ $pub->wait_for_catchup('sales');
 my $events = q{SELECT count(*) FROM ddlsync.ddl_channel WHERE op_type='ddl'};
 my $rows = 'TABLE orders ORDER BY id; TABLE payments ORDER BY id';
 my $registry = 'SELECT relid FROM ddlsync.managed_tables ORDER BY relid::text';
-is($pub->safe_psql('postgres', $events), '2', 'only the winning migration emitted DDL');
+is($pub->safe_psql('postgres', $events), '2', 'CON-05.retry@events only the winning migration emitted DDL');
 for my $node ($pub, $sub)
 {
+	my $name = $node->name;
 	is($node->safe_psql('postgres', $rows), "1|5\n1|6",
-		'failed first ALTER and update rolled back on ' . $node->name);
+		"CON-05.retry\@rollback-$name failed first ALTER and update rolled back on $name");
 	is($node->safe_psql('postgres', $registry), "orders\npayments",
-		'both registrations survived on ' . $node->name);
+		"CON-05.retry\@registry-$name both registrations survived on $name");
 }
 
 # Retry the identical two-table migration while the subscriber is behind.
@@ -66,10 +67,10 @@ $pub->poll_query_until('postgres',
 	"SELECT NOT active FROM pg_replication_slots WHERE slot_name = 'sales'")
   or die 'sales is still active';
 $pub->safe_psql('postgres', "BEGIN; $first; $second; COMMIT");
-is($pub->safe_psql('postgres', $events), '4', 'retry emitted two additional events');
+is($pub->safe_psql('postgres', $events), '4', 'CON-05.retry@committed retry emitted two additional events');
 is($pub->safe_psql('postgres', $rows), "1|5|7\n1|6|1",
-	'CON-05.retry a single payment increment and both new columns');
-is($sub->safe_psql('postgres', $rows), "1|5\n1|6", 'retry is still awaiting replay');
+	'CON-05.retry@rows a single payment increment and both new columns');
+is($sub->safe_psql('postgres', $rows), "1|5\n1|6", 'REC-16.cleanup@pending retry is still awaiting replay');
 
 # A concurrent maintenance session sees only committed channel history.
 $a->query_safe(q{
@@ -83,14 +84,14 @@ SET lock_timeout = '3s';
 \i tools/cleanup.sql
 VACUUM ddlsync.ddl_channel;};
 like($pub->safe_psql('postgres', $cleanup), qr/Deleted 6 channel rows/,
-	'cleanup removed two registrations and four committed changes');
+	'REC-16.cleanup@removed cleanup removed two registrations and four committed changes');
 $a->query_safe('COMMIT');
 $a->quit;
-is($pub->safe_psql('postgres', $events), '1', 'concurrent rename survived cleanup');
+is($pub->safe_psql('postgres', $events), '1', 'REC-16.cleanup@retained concurrent rename survived cleanup');
 $sub->safe_psql('postgres', 'ALTER SUBSCRIPTION sales ENABLE');
 $pub->wait_for_catchup('sales');
 is($sub->safe_psql('postgres', $rows), "1|5|7\n2|8|9\n1|6|1",
-	'REC-16.cleanup the retry and concurrent migration replayed in order');
+	'REC-16.cleanup@backlog the retry and concurrent migration replayed in order');
 
 $pub->safe_psql('postgres', q{
 ALTER TABLE orders ALTER COLUMN amount SET DEFAULT 42;
@@ -98,10 +99,11 @@ INSERT INTO orders(id) VALUES(3)});
 $pub->wait_for_catchup('sales');
 for my $node ($pub, $sub)
 {
+	my $name = $node->name;
 	is($node->safe_psql('postgres', $rows), "1|5|7\n2|8|9\n3|5|42\n1|6|1",
-		'next migration and write on ' . $node->name);
+		"REC-16.cleanup\@next-$name next migration and write on $name");
 	is($node->safe_psql('postgres', $registry), "orders\npayments",
-		'cleanup kept both registrations on ' . $node->name);
+		"REC-16.cleanup\@registry-$name cleanup kept both registrations on $name");
 }
 $sub->stop;
 $pub->stop;

@@ -61,7 +61,7 @@ SELECT ddlsync.register_table('payments');
 INSERT INTO orders (id) VALUES (1);
 INSERT INTO payments VALUES (1, 10)});
 	catch_up();
-	is(target($data), "1|8\n1|10", "$case starts with the original rows");
+	is(target($data), "1|8\n1|10", "$case\@initial starts with the original rows");
 	return target($errors);
 }
 
@@ -72,27 +72,27 @@ sub verify_recovery
 	my $reconnected = target($errors);
 	if (defined $expected_errors)
 	{
-		is($reconnected, $expected_errors, "$case no unexpected apply errors or missing updates");
+		is($reconnected, $expected_errors, "$case\@errors no unexpected apply errors or missing updates");
 	}
 	else
 	{
 		# A broken connection can increment the cumulative apply count.
 		# Only compare that counter once the publisher has reconnected.
-		like($reconnected, qr/^\d+\|0\|0$/, "$case no sync errors or missing updates");
+		like($reconnected, qr/^\d+\|0\|0$/, "$case\@errors no sync errors or missing updates");
 	}
-	is(target($default), '42', "$case preserves the new default");
-	is(target($data), "1|8\n2|42\n1|11", "$case restores one insert and one update");
+	is(target($default), '42', "$case\@default preserves the new default");
+	is(target($data), "1|8\n2|42\n1|11", "$case\@recovered restores one insert and one update");
 	is(target('SELECT relid::text FROM ddlsync.managed_tables ORDER BY 1'),
-		"orders\npayments", "$case preserves both registrations");
+		"orders\npayments", "$case\@registry preserves both registrations");
 	publish(q{
 ALTER TABLE orders ADD COLUMN discount int DEFAULT 5;
 INSERT INTO orders (id, discount) VALUES (3, 7);
 INSERT INTO payments VALUES (2, 20)});
 	catch_up();
 	is(target($data), "1|8|5\n2|42|5\n3|42|7\n1|11\n2|20",
-		"$case delivers fresh DDL and independent payments");
-	is(target($data), publish($data), "$case matches both source tables");
-	is(target($errors), $reconnected, "$case has no further apply errors or conflicts");
+		"$case\@next delivers fresh DDL and independent payments");
+	is(target($data), publish($data), "$case\@rows matches both source tables");
+	is(target($errors), $reconnected, "$case\@progress has no further apply errors or conflicts");
 	publish('DROP TABLE orders; DROP TABLE payments');
 	catch_up();
 }
@@ -124,8 +124,8 @@ SELECT EXISTS (
       AND l.mode = 'AccessExclusiveLock' AND l.granted
       AND $pid = ANY(pg_blocking_pids(l.pid)))})
 	  or die "$case could not interrupt apply";
-	is(target("SET lock_timeout TO '3s'; $default"), '8', "$case pending DDL is invisible");
-	is(target('SELECT amount FROM payments'), '10', "$case pending update is invisible");
+	is(target("SET lock_timeout TO '3s'; $default"), '8', "$case\@pending-schema pending DDL is invisible");
+	is(target('SELECT amount FROM payments'), '10', "$case\@pending-update pending update is invisible");
 	if ($variant eq 'subscriber-crash-during-apply')
 	{
 		$sub->stop('immediate');
@@ -148,11 +148,11 @@ SELECT EXISTS (
 my $before_drift = setup('REC-03.acknowledged-drift');
 publish("SET pg_ddlsync.enabled = off; $migration");
 catch_up();
-is(target($data), publish($data), 'rows match despite the missed migration');
+is(target($data), publish($data), 'REC-03.acknowledged-drift@before rows match despite the missed migration');
 target('ALTER SUBSCRIPTION recover REFRESH PUBLICATION');
 publish("SELECT ddlsync.refresh_table('orders')");
 catch_up();
-is(target($default), '8', 'neither membership nor registration refresh repairs prior drift');
+is(target($default), '8', 'REC-03.acknowledged-drift@refresh neither membership nor registration refresh repairs prior drift');
 target("SET pg_ddlsync.allow_subscriber_ddl = on; $change");
 verify_recovery('REC-03.acknowledged-drift', $before_drift);
 
@@ -169,7 +169,7 @@ for my $variant (qw(missing-slot lost-wal))
 	{
 		publish("SELECT pg_drop_replication_slot('recover')");
 		is(publish("SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'recover'"),
-			'0', "$case confirms the slot is gone");
+			'0', "$case\@slot confirms the slot is gone");
 	}
 	else
 	{
@@ -182,12 +182,12 @@ for my $variant (qw(missing-slot lost-wal))
 		publish('CHECKPOINT');
 		is(publish(q{SELECT wal_status, invalidation_reason
 FROM pg_replication_slots WHERE slot_name = 'recover'}),
-			'lost|wal_removed', "$case checkpoints away the required WAL");
+			'lost|wal_removed', "$case\@slot checkpoints away the required WAL");
 		$pub->adjust_conf('postgresql.conf', 'max_slot_wal_keep_size', undef);
 		$pub->reload;
 		publish("SELECT pg_drop_replication_slot('recover')");
 	}
-	is(target($data), "1|8\n1|10", "$case leaves the subscriber behind");
+	is(target($data), "1|8\n1|10", "$case\@behind leaves the subscriber behind");
 
 	# With writes paused, detach the unusable slot. Reconcile the schema,
 	# empty the disposable target, and let native initial sync copy all rows.

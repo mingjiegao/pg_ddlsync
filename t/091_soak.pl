@@ -136,8 +136,9 @@ FROM pg_replication_slots WHERE slot_type='logical'});
 		++$cycles;
 		$pub->safe_psql('postgres', "INSERT INTO payments VALUES ($cycles)");
 		check_payment($dest[0], $dest[0]->name, $cycles);
+		my $tag = $cycles == 1 ? 'LOAD-04.soak@lag ' : '';
 		is($slow->safe_psql('postgres', 'SELECT count(*) FROM payments'), $cycles,
-			'paused destination is behind a live destination');
+			$tag . 'paused destination is behind a live destination');
 		my $resume = time;
 		$slow->safe_psql('postgres', "ALTER SUBSCRIPTION $slot ENABLE");
 		check_payment($slow, $slot, $cycles);
@@ -157,9 +158,9 @@ FROM pg_replication_slots WHERE slot_type='logical'});
 $owner->quit;
 $writers->finish or die "pgbench failed: $err";
 ok($cycles >= ($interval ? 2 : 1) && $round >= 2,
-	'repeated migrations and resumed the slow destination');
+	'LOAD-04.soak@cycles repeated migrations and resumed the slow destination');
 $slow->safe_psql('postgres', "ALTER SUBSCRIPTION $slot ENABLE") if defined $paused_at;
-like($out, qr/number of failed transactions: 0 /, 'no writer failures');
+like($out, qr/number of failed transactions: 0 /, 'LOAD-04.soak@writers no writer failures');
 my ($commits) = $out =~ /number of transactions actually processed: (\d+)/;
 die "missing pgbench transaction count: $out" unless $commits;
 
@@ -189,11 +190,15 @@ my $expected = $pub->safe_psql('postgres', $rows);
 is($pub->safe_psql('postgres', qq{
 SELECT count(*), sum(qty), count(DISTINCT id%4) FILTER (WHERE qty>0),
        count(*) FILTER (WHERE fee=CASE WHEN id=1025 THEN $round ELSE 0 END) FROM orders}),
-	"1025|$commits|4|1025", 'all writer increments and final default accounted for');
+	"1025|$commits|4|1025", 'LOAD-04.soak@totals all writer increments and final default accounted for');
 
 for my $node ($pub, @dest)
 {
 	my $name = $node->name;
+	# Extra subscribers are still checked without changing the fixed matrix.
+	my $site = $node == $pub ? 'source' : $node == $slow ? 'slow'
+	  : $node == $dest[0] ? 'live' : undef;
+	my $tag = sub { defined $site ? "LOAD-04.soak\@$_[0]-$site " : '' };
 	is($node->safe_psql('postgres', q{
 SELECT string_agg(attname || ' ' || format_type(atttypid,atttypmod), ',' ORDER BY attnum)
 FROM pg_attribute WHERE attrelid='orders'::regclass AND attnum>0 AND NOT attisdropped;
@@ -205,12 +210,12 @@ SELECT count(*) FROM ddlsync.managed_tables WHERE relid IN ('payments'::regclass
 		"id integer,qty bigint,fee integer\n$round\n"
 		  . "CREATE UNIQUE INDEX orders_pkey ON public.orders USING btree (id)\n"
 		  . "CREATE INDEX by_qty ON public.orders USING btree (qty)\n2",
-		"registrations, default and rebuilt index on $name");
+		$tag->('schema') . "registrations, default and rebuilt index on $name");
 	next if $node == $pub;
-	is($node->safe_psql('postgres', $rows), $expected, "LOAD-04.soak all rows on $name");
+	is($node->safe_psql('postgres', $rows), $expected, $tag->('rows') . "all rows on $name");
 	is($node->safe_psql('postgres', q{
 SELECT apply_error_count + sync_table_error_count + confl_update_missing
-FROM pg_stat_subscription_stats}), 0, "no apply failures or missing updates on $name");
+FROM pg_stat_subscription_stats}), 0, $tag->('errors') . "no apply failures or missing updates on $name");
 }
 $_->stop for reverse @dest;
 $pub->stop;

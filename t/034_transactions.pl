@@ -65,15 +65,15 @@ ALTER TABLE orders_$end ADD COLUMN discount int NOT NULL DEFAULT 10;
 INSERT INTO orders_$end VALUES (3, 6, 50);
 INSERT INTO payments_$end VALUES (2);
 });
-	is(target($orders), '1|4', "TX-01.$end uncommitted table and rows stay private");
-	is(target($payments), '1', "TX-01.$end uncommitted payment stays private");
+	is(target($orders), '1|4', "TX-01.$end\@pending-orders uncommitted table and rows stay private");
+	is(target($payments), '1', "TX-01.$end\@pending-payments uncommitted payment stays private");
 	$writer->query_safe($end);
 	$writer->quit;
 	catch_up();
 	my $rows = $end eq 'commit' ? "1|4|10\n2|5|10\n3|6|50" : '1|4';
 	my $paid = $end eq 'commit' ? "1\n2" : '1';
-	is(target($orders), $rows, "TX-01.$end both row shapes follow the outcome");
-	is(target($payments), $paid, "TX-01.$end payment has the same outcome");
+	is(target($orders), $rows, "TX-01.$end\@orders both row shapes follow the outcome");
+	is(target($payments), $paid, "TX-01.$end\@payments payment has the same outcome");
 
 	# Keep the order rows and reverse the outcome for the next transaction.
 	my $finish = $end eq 'commit' ? 'rollback' : 'commit';
@@ -85,8 +85,8 @@ $finish;
 });
 	catch_up();
 	is(target($orders), $finish eq 'commit' ? '4|7' : $rows,
-		"TX-06.$finish table contents after truncate and insert");
-	is(target($payments), $paid, "TX-06.$finish payments are untouched");
+		"TX-06.$finish\@orders table contents after truncate and insert");
+	is(target($payments), $paid, "TX-06.$finish\@payments payments are untouched");
 }
 
 start_orders('sp');
@@ -102,8 +102,8 @@ COMMIT;
 });
 catch_up();
 is(target('SELECT * FROM orders_sp ORDER BY id'), "1|4\n2|6",
-	'TX-02.base the committed row uses the original definition');
-is(target('SELECT * FROM payments_sp'), '1', 'TX-02.base no discarded payment');
+	'TX-02.base@orders the committed row uses the original definition');
+is(target('SELECT * FROM payments_sp'), '1', 'TX-02.base@payments no discarded payment');
 
 for my $mode (qw(one-transaction separate-commits))
 {
@@ -111,31 +111,31 @@ for my $mode (qw(one-transaction separate-commits))
 	start_orders($name);
 	my $table = "orders_$name";
 	my @steps = (
-		["ALTER TABLE $table ADD COLUMN note int", '{"id":1,"qty":4,"note":null}'],
-		["ALTER TABLE $table RENAME COLUMN note TO tag", '{"id":1,"qty":4,"tag":null}'],
-		["UPDATE $table SET tag = 9", '{"id":1,"qty":4,"tag":9}'],
-		["ALTER TABLE $table DROP COLUMN tag", '{"id":1,"qty":4}'],
-		["ALTER TABLE $table ADD COLUMN tag text DEFAULT 'new'", '{"id":1,"qty":4,"tag":"new"}']);
+		['add', "ALTER TABLE $table ADD COLUMN note int", '{"id":1,"qty":4,"note":null}'],
+		['rename', "ALTER TABLE $table RENAME COLUMN note TO tag", '{"id":1,"qty":4,"tag":null}'],
+		['update', "UPDATE $table SET tag = 9", '{"id":1,"qty":4,"tag":9}'],
+		['drop', "ALTER TABLE $table DROP COLUMN tag", '{"id":1,"qty":4}'],
+		['replace', "ALTER TABLE $table ADD COLUMN tag text DEFAULT 'new'", '{"id":1,"qty":4,"tag":"new"}']);
 	my $insert = "INSERT INTO $table VALUES (2, 5, 'fresh')";
 	if ($mode eq 'one-transaction')
 	{
-		publish(join('; ', 'BEGIN', (map { $_->[0] } @steps), $insert, 'COMMIT'));
+		publish(join('; ', 'BEGIN', (map { $_->[1] } @steps), $insert, 'COMMIT'));
 	}
 	else
 	{
 		for my $step (@steps)
 		{
-			my ($sql, $expected) = @$step;
+			my ($stage, $sql, $expected) = @$step;
 			publish($sql);
 			catch_up();
 			is(target("SELECT row_to_json(o) FROM $table o"), $expected,
-				"TX-03.$mode visible after $sql");
+				"TX-03.$mode\@$stage visible after $sql");
 		}
 		publish($insert);
 	}
 	catch_up();
 	is(target("SELECT *, pg_typeof(tag) FROM $table ORDER BY id"),
-		"1|4|new|text\n2|5|fresh|text", "TX-03.$mode reusing a name replaces the old values and type");
+		"1|4|new|text\n2|5|fresh|text", "TX-03.$mode\@rows reusing a name replaces the old values and type");
 }
 
 for my $case (
@@ -164,8 +164,11 @@ $write
 COMMIT;
 });
 	catch_up();
+	is(target(qq{SELECT data_type, column_default FROM information_schema.columns
+WHERE table_schema = 'public' AND table_name = 'orders_$name' AND column_name = 'cost'}),
+		'integer|10', "TX-04.$variant\@column cost retains its type and default");
 	is(target("SELECT * FROM orders_$name ORDER BY id"), $expected,
-		"TX-04.$variant new definition applies to the exact keys and values");
+		"TX-04.$variant\@rows new definition applies to the exact keys and values");
 }
 
 # Keep the application connection and its prepared statement open while
@@ -186,12 +189,12 @@ PREPARE bump(bigint) AS UPDATE orders_$name SET qty=qty+\$1 WHERE id=1;
 EXECUTE bump(2)});
 	catch_up();
 	my $read = "SELECT * FROM orders_$name";
-	is(target($read), '1|6', "TX-09.prepared-$kind first execution reached the subscriber");
+	is(target($read), '1|6', "TX-09.prepared-$kind\@initial first execution reached the subscriber");
 	publish("ALTER TABLE orders_$name $change");
 	$app->query_safe("EXECUTE bump($delta)");
 	$app->quit;
 	catch_up();
-	is(target($read), $expected, "TX-09.prepared-$kind same statement uses the migrated table");
+	is(target($read), $expected, "TX-09.prepared-$kind\@reused same statement uses the migrated table");
 }
 
 # Compare the full document even when the UPDATE sends only changed fields.
@@ -203,7 +206,7 @@ ALTER TABLE orders_payload ADD COLUMN doc jsonb;
 UPDATE orders_payload SET doc=$doc WHERE id=1});
 catch_up();
 is(target("SELECT length(doc->>'data'), doc=$doc FROM orders_payload"), '128000|t',
-	'TX-10.unchanged-jsonb the original large document arrives intact');
+	'TX-10.unchanged-jsonb@initial the original large document arrives intact');
 publish(q{
 BEGIN;
 ALTER TABLE orders_payload ADD COLUMN cost int DEFAULT 10;
@@ -211,7 +214,7 @@ UPDATE orders_payload SET qty=5, cost=20 WHERE id=1;
 COMMIT});
 catch_up();
 is(target("SELECT id, qty, cost, doc=$doc FROM orders_payload"), '1|5|20|t',
-	'TX-10.unchanged-jsonb updating other fields preserves the complete document');
+	'TX-10.unchanged-jsonb@rows updating other fields preserves the complete document');
 
 for my $variant (qw(commit rollback second-invalid))
 {
@@ -227,24 +230,25 @@ for my $variant (qw(commit rollback second-invalid))
 	my ($rc, $out, $err) = $pub->psql('postgres', "BEGIN; $sql $finish;");
 	if ($invalid)
 	{
-		isnt($rc, 0, 'TX-05.second-invalid registration fails');
-		like($err, qr/$tables[1].*publication/, 'diagnostic names the unpublished table');
+		isnt($rc, 0, 'TX-05.second-invalid@rejected registration fails');
+		like($err, qr/$tables[1].*publication/, 'TX-05.second-invalid@diagnostic diagnostic names the unpublished table');
 	}
 	else
 	{
-		is($rc, 0, "TX-05.$variant both registrations executed") or diag $err;
+		is($rc, 0, "TX-05.$variant\@executed both registrations executed") or diag $err;
 	}
 	publish(join('', map { "COMMENT ON TABLE $_ IS 'tracked';" } @tables));
 	catch_up();
 	for my $table (@tables)
 	{
+		my $which = $table eq $tables[0] ? 'first' : 'second';
 		my $state = qq{SELECT EXISTS (SELECT FROM ddlsync.managed_tables
     WHERE relid = '$table'::regclass), obj_description('$table'::regclass, 'pg_class')};
 		my $active = $variant eq 'commit';
 		is($pub->safe_psql('postgres', $state), $active ? 't|tracked' : 'f|tracked',
-			"TX-05.$variant publisher tracking for $table");
+			"TX-05.$variant\@publisher-$which publisher tracking for $table");
 		is(target($state), $active ? 't|tracked' : 'f|',
-			"TX-05.$variant subscriber tracking and subsequent change for $table");
+			"TX-05.$variant\@subscriber-$which subscriber tracking and subsequent change for $table");
 	}
 }
 done_testing();

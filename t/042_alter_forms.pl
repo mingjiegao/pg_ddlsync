@@ -39,7 +39,7 @@ sub progress
 {
 	++$marker;
 	$a->query_safe("INSERT INTO payments VALUES ($marker)");
-	check_payment($sub, 'forms', $marker);
+	check_payment($sub, 'forms', $marker, shift);
 }
 
 sub events
@@ -54,15 +54,17 @@ sub local_steps
 	my ($id, $object, $probe, @steps) = @_;
 	my $before = events();
 	my $remote = $b->query_safe($probe);
+	my $n = 0;
 	for my $step (@steps)
 	{
+		++$n;
 		my ($action, $value) = @$step;
 		$a->query_safe("$object $action");
 		progress();
-		is($a->query_safe($probe), $value, "$id $action on publisher");
-		is($b->query_safe($probe), $remote, "$id $action stays local");
+		is($a->query_safe($probe), $value, "$id\@step$n-pub $action on publisher");
+		is($b->query_safe($probe), $remote, "$id\@step$n-sub $action stays local");
 	}
-	is(events(), $before, "$id no DDL sent");
+	is(events(), $before, "$id\@events no DDL sent");
 }
 
 progress();
@@ -136,13 +138,13 @@ for my $spec (
 	$a->query_safe($sql);
 	progress();
 	my $def = "SELECT pg_get_indexdef('$name'::regclass)";
-	is($b->query_safe($def), $a->query_safe($def), "INDEX-01.$key index definition");
+	is($b->query_safe($def), $a->query_safe($def), "INDEX-01.$key\@definition index definition");
 }
 for my $node ($pub, $sub)
 {
 	my ($rc, undef, $err) = $node->psql('postgres', 'INSERT INTO orders (id,qty) VALUES (2,3)');
 	isnt($rc, 0, 'second NULL rejected');
-	like($err, qr/duplicate key.*singleton/, 'INDEX-01.singleton enforces uniqueness on ' . $node->name);
+	like($err, qr/duplicate key.*singleton/, 'INDEX-01.singleton@unique-' . $node->name . ' rejects a second NULL');
 }
 
 local_steps('INDEX-02.options', 'ALTER INDEX expr',
@@ -198,40 +200,48 @@ for my $spec (
 {
 	my ($id, $ddl, $reason) = @$spec;
 	my ($rc, undef, $err) = $pub->psql('postgres', "SET ROLE merchant; $ddl");
-	isnt($rc, 0, "$id rejected");
-	like($err, $reason // qr/unsupported DDL.*orders/, "$id diagnostic");
-	progress();
-	is(events(), $count, "$id no event");
-	is($_->query_safe($snapshot), $before, "$id original definition and row") for ($a, $b);
+	isnt($rc, 0, "$id\@refused rejected");
+	like($err, $reason // qr/unsupported DDL.*orders/, "$id\@error diagnostic");
+	progress("$id\@progress later payment arrives once");
+	is(events(), $count, "$id\@events no event");
+	is($a->query_safe($snapshot), $before, "$id\@unchanged-pub original definition and row");
+	is($b->query_safe($snapshot), $before, "$id\@unchanged-sub original definition and row");
 }
 is($a->query_safe("SELECT to_regclass('parent_idx') IS NOT NULL"), 't',
-	'INDEX-03.mixed the unmanaged index survives');
+	'INDEX-03.mixed@survives the unmanaged index survives');
 
 $a->query_safe('DROP INDEX IF EXISTS summary RESTRICT');
 progress();
-is($_->query_safe("SELECT to_regclass('summary') IS NULL"), 't',
-	'INDEX-04.retry dropped the expected index') for ($a, $b);
+my %sessions = (pub => $a, sub => $b);
+for my $side (qw(pub sub))
+{
+	is($sessions{$side}->query_safe("SELECT to_regclass('summary') IS NULL"), 't',
+		"INDEX-04.retry\@drop-$side dropped the expected index");
+}
 $count = events();
 $a->query_safe(q{
 ALTER INDEX IF EXISTS summary RENAME TO unused;
 DROP INDEX IF EXISTS summary;
 CREATE INDEX IF NOT EXISTS inverted ON orders (qty)});
 progress();
-is(events(), $count, 'INDEX-04.retry skipped statements emit nothing');
-like($_->query_safe("SELECT pg_get_indexdef('inverted'::regclass)"), qr/USING gin/,
-	'INDEX-04.retry retains the original index') for ($a, $b);
+is(events(), $count, 'INDEX-04.retry@events skipped statements emit nothing');
+for my $side (qw(pub sub))
+{
+	like($sessions{$side}->query_safe("SELECT pg_get_indexdef('inverted'::regclass)"), qr/USING gin/,
+		"INDEX-04.retry\@preserve-$side retains the original index");
+}
 
 my $local = "SELECT to_regclass('local_qty') IS NOT NULL";
 my $sub_events = $b->query_safe('SELECT count(*) FROM ddlsync.ddl_channel');
 $b->query_safe('SET pg_ddlsync.allow_subscriber_ddl = on');
 $b->query_safe('CREATE INDEX CONCURRENTLY local_qty ON orders (qty)');
-is($b->query_safe($local), 't', 'INDEX-04.concurrent creates a local index');
-is($a->query_safe($local), 'f', 'INDEX-04.concurrent leaves publisher unchanged');
+is($b->query_safe($local), 't', 'INDEX-04.concurrent@create creates a local index');
+is($a->query_safe($local), 'f', 'INDEX-04.concurrent@unchanged leaves publisher unchanged');
 $b->query_safe('DROP INDEX CONCURRENTLY local_qty');
 $b->query_safe('RESET pg_ddlsync.allow_subscriber_ddl');
-is($b->query_safe($local), 'f', 'INDEX-04.concurrent removes the local index');
+is($b->query_safe($local), 'f', 'INDEX-04.concurrent@drop removes the local index');
 is($b->query_safe('SELECT count(*) FROM ddlsync.ddl_channel'), $sub_events,
-	'INDEX-04.concurrent no local events');
+	'INDEX-04.concurrent@events no local events');
 
 $a->query_safe(q{
 ALTER TABLE orders ADD COLUMN total int GENERATED ALWAYS AS (qty*2) VIRTUAL;
@@ -239,13 +249,14 @@ ALTER TABLE orders ALTER COLUMN total SET EXPRESSION AS (qty*3);
 ALTER TABLE orders ADD CONSTRAINT pending CHECK (qty<1) NOT ENFORCED;
 INSERT INTO orders(id,qty,note,code) VALUES (2,5,'new',7)});
 progress();
-for my $session ($a, $b)
+for my $side (qw(pub sub))
 {
+	my $session = $sessions{$side};
 	is($session->query_safe('SELECT id,qty,note,total FROM orders ORDER BY id'),
-		"1|4|old|12\n2|5|new|15", 'AMEND-03.virtual recomputes old and new rows');
-	is($session->query_safe(q{SELECT conenforced FROM pg_constraint
+		"1|4|old|12\n2|5|new|15", "AMEND-03.virtual\@rows-$side recomputes old and new rows");
+	is($session->query_safe(q{SELECT conenforced, (SELECT count(*) FROM orders WHERE qty>=1) FROM pg_constraint
 WHERE conrelid='orders'::regclass AND conname='pending'}),
-		'f', 'AMEND-03.pending records the check but permits both violating rows');
+		'f|2', "AMEND-03.pending\@violations-$side records the check but permits both violating rows");
 }
 
 $a->query_safe(q{
@@ -260,11 +271,11 @@ progress();
 for my $node ($pub, $sub)
 {
 	is($node->safe_psql('postgres', 'SELECT id FROM leases ORDER BY id'),
-		"1\n2", 'AMEND-03.period retains adjacent bookings');
+		"1\n2", 'AMEND-03.period@adjacent-' . $node->name . ' retains adjacent bookings');
 	my ($rc, undef, $err) = $node->psql('postgres',
 		q{INSERT INTO leases VALUES (3,'[1,2)','[2026-01-07,2026-01-10)')});
 	isnt($rc, 0, 'overlapping booking rejected');
-	like($err, qr/conflicting key.*slots/, 'AMEND-03.period rejects overlap on ' . $node->name);
+	like($err, qr/conflicting key.*slots/, 'AMEND-03.period@overlap-' . $node->name . ' rejects overlapping bookings');
 }
 
 $a->quit;

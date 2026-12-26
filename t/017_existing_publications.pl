@@ -43,34 +43,34 @@ SELECT pubname, puballtables, puballsequences, pubinsert, pubupdate, pubviaroot,
 FROM pg_publication p WHERE pubname <> 'p_ddl' ORDER BY pubname};
 my $original = $pub->safe_psql('postgres', $business);
 my ($rc, $out, $err) = $pub->psql('postgres', 'CREATE EXTENSION pg_ddlsync');
-isnt($rc, 0, 'START-04.base reserved publication name conflict aborts installation');
-like($err, qr/p_ddl.*already has members/, 'name conflict identifies the existing publication');
+isnt($rc, 0, 'START-04.base@reject reserved publication name conflict aborts installation');
+like($err, qr/p_ddl.*already has members/, 'START-04.base@error name conflict identifies the existing publication');
 is($pub->safe_psql('postgres', q{
 SELECT puballtables FROM pg_publication WHERE pubname = 'p_ddl'}), 't',
-	'the existing publication was not repurposed');
+	'START-04.base@preserved the existing publication was not repurposed');
 $pub->safe_psql('postgres', 'DROP PUBLICATION p_ddl');
 $pub->safe_psql('postgres', 'BEGIN; CREATE EXTENSION pg_ddlsync; ROLLBACK');
-is($pub->safe_psql('postgres', $business), $original, 'install rollback preserves publications');
+is($pub->safe_psql('postgres', $business), $original, 'START-04.base@rollback install rollback preserves publications');
 $pub->safe_psql('postgres', q{
 CREATE EXTENSION pg_ddlsync;
 DROP EXTENSION pg_ddlsync;
 CREATE EXTENSION pg_ddlsync;
 });
 is($pub->safe_psql('postgres', $business), $original,
-	'START-03.all-with-exclusions preserves exclusions, sequence membership and options');
+	'START-03.all-with-exclusions@options preserves exclusions, sequence membership and options');
 is($pub->safe_psql('postgres', q{
 SELECT pubname, tablename FROM pg_publication_tables WHERE schemaname = 'ddlsync'}),
-	'p_ddl|ddl_channel', 'only p_ddl publishes the channel and no publication publishes the registry')
+	'p_ddl|ddl_channel', 'START-04.base@retry only p_ddl publishes the channel and no publication publishes the registry')
   or BAIL_OUT('business publications contain extension tables');
 is($pub->safe_psql('postgres', q{
 SELECT tablename FROM pg_publication_tables WHERE pubname = 'All tables' ORDER BY 1}),
-	"child\norders", 'excluded parent does not exclude its inheritance child');
+	"child\norders", 'START-03.all-with-exclusions@members excluded parent does not exclude its inheritance child');
 is($pub->safe_psql('postgres', q{
 SELECT tablename FROM pg_publication_tables WHERE pubname = 'explicit_orders'}),
-	'orders', 'START-03.explicit retains the selected table');
+	'orders', 'START-03.explicit@members retains the selected table');
 is($pub->safe_psql('postgres', q{
 SELECT tablename FROM pg_publication_tables WHERE pubname = 'schema_orders' ORDER BY 1}),
-	"child\neast\norders\nparent", 'START-03.schema retains the business schema');
+	"child\neast\norders\nparent", 'START-03.schema@members retains the business schema');
 
 $sub->safe_psql('postgres', 'CREATE SEQUENCE seq');
 $sub->safe_psql('postgres', q{
@@ -84,7 +84,7 @@ INSERT INTO orders VALUES (2, 100, 8);
 });
 $pub->wait_for_catchup('live');
 is($sub->safe_psql('postgres', 'SELECT * FROM orders ORDER BY id'),
-	"1|42|5\n2|100|8", 'existing subscription carries DDL and new rows');
+	"1|42|5\n2|100|8", 'START-03.all-with-exclusions@rows existing subscription carries DDL and new rows');
 $sub->stop;
 $pub->stop;
 done_testing();

@@ -24,10 +24,10 @@ sub progress
 
 sub rejected
 {
-	my ($node, $sql, $state) = @_;
+	my ($node, $sql, $state, $label) = @_;
 	my ($rc, undef, $err) = $node->psql('postgres', "\\set VERBOSITY verbose\nBEGIN; $sql; ROLLBACK;");
 	isnt($rc, 0, "rejected on " . $node->name);
-	like($err, qr/ERROR:\s+$state:/, "expected SQLSTATE $state");
+	like($err, qr/ERROR:\s+$state:/, "$label expected SQLSTATE $state");
 }
 
 sub report
@@ -41,11 +41,11 @@ sub verify
 	progress();
 	my $report = report($table);
 	is($sub->safe_psql('postgres', $report), $pub->safe_psql('postgres', $report),
-		"$label definitions agree");
+		"$label-definition definitions agree");
 	for my $node ($pub, $sub)
 	{
 		is($node->safe_psql('postgres', $query), $expected,
-			"$label rows on " . $node->name);
+			"$label-" . $node->name . " expected keys and values");
 	}
 }
 
@@ -71,12 +71,12 @@ INSERT INTO $table VALUES (1,$bad),(2,'10')});
 	my $rows = "SELECT id, coalesce(v::text, '<NULL>') FROM $table ORDER BY id";
 	my $before = $pub->safe_psql('postgres', "$report\n$rows");
 	my $alter = "ALTER TABLE $table $action";
-	rejected($pub, $alter, $state);
+	rejected($pub, $alter, $state, "$case\@alter");
 	progress();
 	for my $node ($pub, $sub)
 	{
 		is($node->safe_psql('postgres', "$report\n$rows"), $before,
-			"$case leaves definition and rows unchanged on " . $node->name);
+			"$case\@unchanged-" . $node->name . " definition and rows preserved");
 	}
 
 	publish(qq{
@@ -84,10 +84,10 @@ UPDATE $table SET v='20' WHERE id=1;
 $alter;
 INSERT INTO $table VALUES (3,'30')});
 	my $scale = $key eq 'numeric' ? '.00' : '';
-	verify($table, $rows, "1|20$scale\n2|10$scale\n3|30$scale", "$case after retry");
+	verify($table, $rows, "1|20$scale\n2|10$scale\n3|30$scale", "$case\@retry");
 	for my $node ($pub, $sub)
 	{
-		rejected($node, "INSERT INTO $table VALUES (4,$bad)", $state);
+		rejected($node, "INSERT INTO $table VALUES (4,$bad)", $state, "$case\@write-" . $node->name);
 	}
 }
 
@@ -100,16 +100,16 @@ ALTER TABLE parcels DROP CONSTRAINT parcels_pkey, ADD PRIMARY KEY (region,id);
 INSERT INTO parcels VALUES (1,'west');
 UPDATE parcels SET region='north' WHERE id=1 AND region='east'});
 my $parcels = 'SELECT * FROM parcels ORDER BY region';
-verify('parcels', $parcels, "1|north\n1|west", 'RETRY-02.composite updates one key');
+verify('parcels', $parcels, "1|north\n1|west", 'RETRY-02.composite@update');
 for my $node ($pub, $sub)
 {
 	is($node->safe_psql('postgres', q{
 SELECT pg_get_constraintdef(oid) FROM pg_constraint
 WHERE conrelid='parcels'::regclass AND contype='p'}), 'PRIMARY KEY (region, id)',
-		'RETRY-02.composite preserves key order on ' . $node->name);
+		'RETRY-02.composite@key-' . $node->name . ' ordered key');
 }
 publish("DELETE FROM parcels WHERE id=1 AND region='north'");
-verify('parcels', $parcels, '1|west', 'RETRY-02.composite deletes by the new key');
+verify('parcels', $parcels, '1|west', 'RETRY-02.composite@delete');
 
 publish(q{
 CREATE TABLE codes(id int PRIMARY KEY, code int);
@@ -119,11 +119,12 @@ ALTER TABLE codes ADD UNIQUE NULLS NOT DISTINCT (code)});
 $pub->wait_for_catchup('retry');
 for my $node ($pub, $sub)
 {
-	rejected($node, 'INSERT INTO codes VALUES (2,NULL)', '23505');
+	rejected($node, 'INSERT INTO codes VALUES (2,NULL)', '23505',
+		'RETRY-03.nulls-not-distinct@reject-' . $node->name);
 }
 publish('UPDATE codes SET code=1 WHERE id=1; INSERT INTO codes VALUES (2,NULL)');
 verify('codes', 'SELECT id, code, code IS NULL FROM codes ORDER BY id',
-	"1|1|f\n2||t", 'RETRY-03.nulls-not-distinct accepts a single NULL again');
+	"1|1|f\n2||t", 'RETRY-03.nulls-not-distinct@retry');
 
 my $migration = q{ALTER TABLE carts DROP COLUMN IF EXISTS note,
     ADD COLUMN IF NOT EXISTS qty int DEFAULT 4};
@@ -133,12 +134,12 @@ SELECT ddlsync.register_table('carts');
 INSERT INTO carts VALUES (1,'old'), (2,'old');
 $migration});
 my $carts = 'SELECT * FROM carts ORDER BY id';
-verify('carts', $carts, "1|4\n2|4", 'RETRY-04.repeat backfills both rows');
+verify('carts', $carts, "1|4\n2|4", 'RETRY-04.repeat@backfill');
 publish(qq{
 UPDATE carts SET qty=7 WHERE id=1;
 $migration;
 INSERT INTO carts(id) VALUES (3)});
-verify('carts', $carts, "1|7\n2|4\n3|4", 'RETRY-04.repeat retains updates and the default');
+verify('carts', $carts, "1|7\n2|4\n3|4", 'RETRY-04.repeat@rerun');
 
 $sub->stop;
 $pub->stop;

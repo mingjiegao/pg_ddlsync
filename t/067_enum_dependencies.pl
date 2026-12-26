@@ -19,10 +19,12 @@ SELECT ddlsync.register_table('payments')});
 $a->wait_for_catchup('sales');
 
 my $marker = 0;
+my $pending;
 sub blocked
 {
 	my ($case, $sql, $group) = @_;
 	$group //= 'DEP-03';
+	$pending = "$group.$case";
 	my $offset = -s $b->logfile;
 	++$marker;
 	source("BEGIN; INSERT INTO payments VALUES ($marker); $sql; COMMIT");
@@ -31,15 +33,15 @@ sub blocked
 SELECT NOT subenabled OR EXISTS ($paid) FROM pg_subscription WHERE subname = 'sales'})
 	  or die 'no outcome for enum comparison';
 	like(slurp_file($b->logfile, $offset), qr/enum definitions do not match publisher/,
-		"$group.$case enum mismatch stops replay");
-	is(target("SELECT EXISTS ($paid)"), 'f', 'earlier write rolled back')
+		"$pending\@error enum mismatch stops replay");
+	is(target("SELECT EXISTS ($paid)"), 'f', "$pending\@payment earlier write rolled back")
 	  or BAIL_OUT('subscriber accepted incompatible enum order');
 }
 
 sub resume
 {
 	target('ALTER SUBSCRIPTION sales ENABLE');
-	check_payment($b, 'sales', $marker);
+	check_payment($b, 'sales', $marker, "$pending\@retry");
 }
 
 for my $case (qw(expression default range multirange))
@@ -87,44 +89,44 @@ for my $case (qw(expression default range multirange))
 	source("$deps $create");
 	target("$reversed; $deps $create");
 	my $before = target($report);
-	isnt($before, source($report), "$case report detects enum order drift");
+	isnt($before, source($report), "DEP-03.$case\@report report detects enum order drift");
 	like($before, qr/"type public\.$stage", "labels", .*done.*draft/,
-		"$case report follows the enum dependency");
-	is(source("BEGIN; $write; $read; ROLLBACK"), 't', "$case source comparison");
-	is(target("BEGIN; $write; $read; ROLLBACK"), 'f', "$case target comparison");
+		"DEP-03.$case\@labels report follows the enum dependency");
+	is(source("BEGIN; $write; $read; ROLLBACK"), 't', "DEP-03.$case\@pub source comparison");
+	is(target("BEGIN; $write; $read; ROLLBACK"), 'f', "DEP-03.$case\@sub target comparison");
 
 	# Reuse existing expression tables. Bootstrap the range tables.
 	my $existing = $case eq 'expression' || $case eq 'default';
 	target("DROP TABLE $table") unless $existing;
 	blocked($case, "SELECT ddlsync.register_table('$table'); $write");
 	is(target("SELECT to_regclass('$table')"), $existing ? $table : '',
-		'failed registration preserves the initial table state');
+		"DEP-03.$case\@rollback failed registration preserves the initial table state");
 	is(target("SELECT count(*) FROM ddlsync.managed_tables WHERE relid = to_regclass('$table')"),
-		'0', 'no registration');
+		'0', "DEP-03.$case\@registry no registration");
 	target("DROP TABLE $table") if $existing;
 	target("DROP TYPE $stage CASCADE; $labels; $deps");
 	target($create) if $existing;
 	if ($case eq 'expression')
 	{
 		my $order = "SELECT '$stage'::regtype::oid < 'priority'::regtype::oid";
-		isnt(source($order), target($order), 'types have opposite OID order');
+		isnt(source($order), target($order), 'DEP-03.expression@order types have opposite OID order');
 	}
 	resume();
-	is(target($read), 't', 'repaired registration applies the expected value once');
-	is(target($report), source($report), 'reports agree after repair');
+	is(target($read), 't', "DEP-03.$case\@rows repaired registration applies the expected value once");
+	is(target($report), source($report), "DEP-03.$case\@repair reports agree after repair");
 }
 
 # Refresh must recheck the nested type even on an already registered table.
 my $add = q{ALTER TYPE stage_multirange ADD VALUE 'review' BEFORE 'done'};
 source($add);
 blocked('refresh', q{SELECT ddlsync.refresh_table('orders_multirange')});
-is(target('SELECT count(*) FROM orders_multirange'), '1', 'existing row survives rejection');
+is(target('SELECT count(*) FROM orders_multirange'), '1', 'DEP-03.refresh@rollback existing row survives rejection');
 target($add);
 resume();
 source(q{INSERT INTO orders_multirange VALUES (2, '{[review,review]}', '{[done,done]}')});
 $a->wait_for_catchup('sales');
 is(target('SELECT advanced FROM orders_multirange ORDER BY id'), "t\nf",
-	'repaired refresh allows writes with the new enum label');
+	'DEP-03.refresh@rows repaired refresh allows writes with the new enum label');
 
 # A multi-action ALTER must verify its final layout exactly once, including
 # backfilled rows. A failed check rolls back earlier writes and every action.
@@ -141,14 +143,14 @@ ALTER TABLE shipments
 	ADD COLUMN history progress[] DEFAULT '{draft,done}',
 	ADD COLUMN advanced boolean GENERATED ALWAYS AS (history[2] > history[1]) STORED;
 INSERT INTO shipments(id) VALUES (2)});
-is(target('TABLE shipments'), '1', 'all added columns and the new row rolled back');
+is(target('TABLE shipments'), '1', 'DEP-03.alter@rollback all added columns and the new row rolled back');
 is(source(q{SELECT count(*) FROM ddlsync.ddl_channel
 	WHERE table_name='shipments' AND op_type='check_enums'}),
-	'1', 'one enum check for the final layout');
+	'1', 'DEP-03.alter@events one enum check for the final layout');
 target("DROP TYPE progress; $labels");
 resume();
 is(target('SELECT id, advanced FROM shipments ORDER BY id'), "1|t\n2|t",
-	'historical and inserted values agree after retry');
+	'DEP-03.alter@rows historical and inserted values agree after retry');
 
 # The columns themselves have only built-in types.
 source(q{
@@ -160,10 +162,10 @@ $a->wait_for_catchup('sales');
 target(q{CREATE TYPE phase AS ENUM ('done','draft')});
 blocked('rewrite', q{ALTER TABLE tickets ALTER COLUMN flag SET EXPRESSION AS
 	(id > 0 AND 'draft'::phase > 'done'::phase)});
-is(target('TABLE tickets'), '1|t', 'original generated value survived failed rewrite');
+is(target('TABLE tickets'), '1|t', 'DEP-03.rewrite@rollback original generated value survived failed rewrite');
 target(q{DROP TYPE phase; CREATE TYPE phase AS ENUM ('draft','done')});
 resume();
-is(target('TABLE tickets'), '1|f', 'corrected expression rewrites the historical row');
+is(target('TABLE tickets'), '1|f', 'DEP-03.rewrite@rows corrected expression rewrites the historical row');
 
 # The enum is visible only through a default, a function or an operator result.
 for my $entry (['domain-default', 'bills'], ['function-result', 'tasks'], ['operator-result', 'jobs'])
@@ -200,15 +202,15 @@ INSERT INTO $table VALUES (1)});
 	target("CREATE TYPE $stage AS ENUM ('done','draft'); $deps; CREATE TABLE preview ($column)");
 	my $report = "\\set table public.preview\n\\i tools/schema.sql";
 	like(target($report), qr/"type public\.$stage", "labels", .*done.*draft/,
-		"$case report identifies reversed labels before migration");
+		"DEP-03.$case\@labels report identifies reversed labels before migration");
 	target('DROP TABLE preview');
 	blocked($case, "ALTER TABLE $table ADD COLUMN $column; INSERT INTO $table (id) VALUES (2)");
-	is(target("TABLE $table"), '1', "$case backfill and insert rolled back");
+	is(target("TABLE $table"), '1', "DEP-03.$case\@rollback backfill and insert rolled back");
 	target('DROP DOMAIN selected') if $case eq 'domain-default';
 	target("DROP TYPE $stage CASCADE; $labels; $deps");
 	resume();
 	is(target("SELECT id, flag FROM $table ORDER BY id"), "1|t\n2|t",
-		"$case repaired backfill and insert agree");
+		"DEP-03.$case\@rows repaired backfill and insert agree");
 }
 
 # Only the operator result exposes this enum. Reversing its order swaps
@@ -235,8 +237,8 @@ CREATE OPERATOR $schema.## (LEFTARG=int, RIGHTARG=int, FUNCTION=$schema.step)};
 	my $report = "\\set table public.$table\n\\i tools/schema.sql";
 	my $preview = target($report);
 	like($preview, qr/"type $schema\.stage", "labels", .*done.*draft/,
-		"$case report follows the operator return type");
-	isnt($preview, source($report), "$case report exposes reversed labels");
+		"DEP-04.$case\@labels report follows the operator return type");
+	isnt($preview, source($report), "DEP-04.$case\@report report exposes reversed labels");
 	target("DROP TABLE $table");
 	if ($case ne 'bootstrap')
 	{
@@ -247,12 +249,12 @@ CREATE OPERATOR $schema.## (LEFTARG=int, RIGHTARG=int, FUNCTION=$schema.step)};
 	my $change = $case eq 'bootstrap' ? $register : $ddl;
 	my $rows = $case eq 'index' ? '(1,1),(2,1),(3,2)' : '(1,2)';
 	blocked($case, "$change; INSERT INTO $table VALUES $rows", 'DEP-04');
-	is(target($report), $before, "$case schema rolled back");
+	is(target($report), $before, "DEP-04.$case\@rollback schema rolled back");
 	target("DROP TYPE $schema.stage CASCADE; $labels; $deps");
 	resume();
-	is(target($report), source($report), "$case definitions agree after repair");
+	is(target($report), source($report), "DEP-04.$case\@repair definitions agree after repair");
 	my $read = "SELECT * FROM $table ORDER BY id";
-	is(target($read), source($read), "$case retry preserves all rows");
+	is(target($read), source($read), "DEP-04.$case\@rows retry preserves all rows");
 }
 
 # Existing subscribers may enforce additional local rules.
@@ -268,8 +270,10 @@ SELECT ddlsync.refresh_table('extras');
 ALTER TABLE extras ADD COLUMN rank priority DEFAULT 'low';
 INSERT INTO extras(id) VALUES (1);
 INSERT INTO payments VALUES ($marker)});
-check_payment($b, 'sales', $marker);
-is(target('TABLE extras'), '1|low', 'DEP-04.local extra subscriber rules do not block replay');
+check_payment($b, 'sales', $marker, 'DEP-04.local@payment');
+is(target(q{SELECT to_regclass('extra_idx') IS NOT NULL, count(*) FROM pg_constraint
+WHERE conrelid='extras'::regclass AND contype='c'}), 't|1', 'DEP-04.local@rules extra index and CHECK survive');
+is(target('TABLE extras'), '1|low', 'DEP-04.local@rows extra subscriber rules do not block replay');
 
 # A local CHECK must not satisfy a missing column default dependency.
 my $formula = q{'low'::priority < 'high'::priority};
@@ -280,7 +284,7 @@ target("ALTER TABLE required ALTER flag SET DEFAULT ($formula)");
 resume();
 source('INSERT INTO required(id) VALUES (1)');
 $a->wait_for_catchup('sales');
-is(target('TABLE required'), '1|t', 'DEP-04.origin shared enum remains a column dependency');
+is(target('TABLE required'), '1|t', 'DEP-04.origin@rows shared enum remains a column dependency');
 
 $b->stop;
 $a->stop;

@@ -78,7 +78,7 @@ for my $probe (
 	for my $node ($pub, $sub)
 	{
 		is($node->safe_psql('postgres', "SELECT $probe->[1] FROM shipment WHERE id = 1"),
-			't', "$probe->[0] exact historical value on " . $node->name);
+			't', "$probe->[0]\@" . $node->name . " exact historical value");
 	}
 }
 

@@ -30,15 +30,15 @@ CREATE TABLE orders (id int PRIMARY KEY);
 
 sub check_rejected
 {
-	my ($table, $description, $pattern) = @_;
+	my ($table, $description, $pattern, $case) = @_;
 	my ($ret, $stdout, $stderr) =
 	  $pub->psql('postgres', "SELECT ddlsync.register_table('$table')");
-	isnt($ret, 0, $description);
-	like($stderr, $pattern // qr/p_ddl/, 'error explains how to fix coverage');
+	isnt($ret, 0, $case ? "$case\@reject $description" : $description);
+	like($stderr, $pattern // qr/p_ddl/, $case ? "$case\@error" : 'error explains how to fix coverage');
 	is($pub->safe_psql('postgres', q{
 SELECT (SELECT count(*) FROM ddlsync.managed_tables),
        (SELECT count(*) FROM ddlsync.ddl_channel)}),
-		'0|0', 'rejection leaves the registry and channel untouched');
+		'0|0', $case ? "$case\@unchanged" : 'rejection leaves the registry and channel untouched');
 }
 
 # The comma and p_ddl here are part of one publication name.
@@ -85,15 +85,15 @@ CREATE SUBSCRIPTION sub_native CONNECTION '$connstr'
     PUBLICATION "Sales, p_ddl" WITH (copy_data = false);
 });
 $sub->wait_for_subscription_sync($pub, 'sub_native');
-check_rejected('native_only', 'JOIN-06.business-only rejects a business-only stream',
-	qr/slot "sub_native" streams publication "Sales, p_ddl" without "p_ddl"/);
+check_rejected('native_only', 'rejects a business-only stream',
+	qr/slot "sub_native" streams publication "Sales, p_ddl" without "p_ddl"/, 'JOIN-06.business-only');
 
 # A separate channel subscription cannot order DDL with the native rows.
 $sub->safe_psql('postgres',
 	"CREATE SUBSCRIPTION sub_ddl CONNECTION '$connstr' PUBLICATION p_ddl");
 $sub->wait_for_subscription_sync($pub, 'sub_ddl');
-check_rejected('native_only', 'JOIN-06.split-subscriptions cannot deliver DDL separately',
-	qr/slot "sub_native" .* without "p_ddl"/);
+check_rejected('native_only', 'cannot deliver DDL separately',
+	qr/slot "sub_native" .* without "p_ddl"/, 'JOIN-06.split-subscriptions');
 $sub->safe_psql('postgres', 'DROP SUBSCRIPTION sub_ddl');
 
 $sub->safe_psql(
@@ -105,8 +105,8 @@ $sub->wait_for_subscription_sync($pub, 'sub_covered');
 check_rejected('mixed', 'a covered stream cannot compensate for an uncovered one',
 	qr/slot "sub_native" .* without "p_ddl"/);
 is($pub->safe_psql('postgres', q{SELECT ddlsync.check_downstream('unmatched')}),
-	'f', 'ROUTE-09.unrelated-stream unrelated streams do not imply coverage');
-check_rejected('unmatched', 'reject a table with no matching business stream');
+	'f', 'ROUTE-09.unrelated-stream@coverage unrelated streams do not imply coverage');
+check_rejected('unmatched', 'reject a table with no matching business stream', undef, 'ROUTE-09.unrelated-stream');
 
 # Only sub_covered carries orders. Its DDL must still reach the subscriber.
 $pub->safe_psql(

@@ -47,7 +47,7 @@ WHERE attrelid = '$table'::regclass AND attnum > 0 ORDER BY attnum};
 	$pub->safe_psql('postgres', "BEGIN; ALTER TABLE $table $actions; ROLLBACK;");
 	$pub->wait_for_catchup('s');
 	is($sub->safe_psql('postgres', $columns), $before,
-		"$table rollback leaves both column definitions unchanged");
+		"$case\@rollback rollback leaves both column definitions unchanged");
 
 	++$id;
 	$pub->safe_psql('postgres', qq{
@@ -57,11 +57,11 @@ INSERT INTO $table (id, qty) VALUES (2, 3000000000);
 COMMIT;
 INSERT INTO receipts VALUES ($id, 20, 20);
 });
-	wait_for_receipt($id, "$table does not block later writes to another table");
+	wait_for_receipt($id, "$case\@receipt does not block later writes to another table");
 	is($sub->safe_psql('postgres', $columns), $pub->safe_psql('postgres', $columns),
-		"$table preserves column types and generation expression");
+		"$case\@columns preserves column types and generation expression");
 	is($sub->safe_psql('postgres', "SELECT * FROM $table ORDER BY id"),
-		"1|4|8\n2|3000000000|6000000000", "$case computes old and new rows");
+		"1|4|8\n2|3000000000|6000000000", "$case\@rows computes old and new rows");
 }
 
 # An intermediate integer = text comparison would prevent rebuilding the CHECK.
@@ -69,17 +69,17 @@ $pub->safe_psql('postgres', q{
 ALTER TABLE receipts ALTER COLUMN paid TYPE text, ALTER COLUMN due TYPE text;
 INSERT INTO receipts VALUES (4, 'paid', 'paid');
 });
-wait_for_receipt(4, 'apply continues after rebuilding a shared constraint');
+wait_for_receipt(4, 'MIX-02.base@receipt apply continues after rebuilding a shared constraint');
 is($sub->safe_psql('postgres', 'SELECT * FROM receipts ORDER BY id'),
 	"1|10|10\n2|20|20\n3|20|20\n4|paid|paid",
-	'columns used by the same check constraint change type together');
+	'MIX-02.base@rows columns used by the same check constraint change type together');
 
 for my $node ($pub, $sub)
 {
 	my ($ret, $out, $err) =
 	  $node->psql('postgres', "INSERT INTO receipts VALUES (5, 'paid', 'due')");
 	like($err, qr/violates check constraint "receipts_check"/,
-		'MIX-02.base enforces the rebuilt check on ' . $node->name);
+		'MIX-02.base@' . $node->name . ' enforces the rebuilt check');
 }
 
 $sub->stop;

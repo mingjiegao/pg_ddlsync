@@ -44,9 +44,9 @@ $b->wait_for_log(qr/type "public\.stage" does not exist/, $offset);
 $b->poll_query_until('postgres', "SELECT NOT subenabled FROM pg_subscription WHERE subname='ab'")
   or die 'relay still enabled after missing domain';
 is($b->safe_psql('postgres', $state), "bigint|5000000000|f\n25",
-	'TX-13.rollback restores sequence type, counter and old row');
-is($b->safe_psql('postgres', $events), $before, 'relay forwarded no partial migration');
-is($c->safe_psql('postgres', $state), "bigint|88|t\n25", 'last hop retains its independent counter');
+	'TX-13.rollback@counter restores sequence type, counter and old row');
+is($b->safe_psql('postgres', $events), $before, 'TX-13.rollback@events relay forwarded no partial migration');
+is($c->safe_psql('postgres', $state), "bigint|88|t\n25", 'TX-13.rollback@downstream last hop retains its independent counter');
 
 $b->safe_psql('postgres', $type);
 $b->safe_psql('postgres', 'ALTER SUBSCRIPTION ab ENABLE');
@@ -54,16 +54,17 @@ $a->wait_for_catchup('ab');
 $b->wait_for_catchup('bc');
 my $rows = "25|7\n26|7\n27|7";
 is($b->safe_psql('postgres', $state), "integer|10|f\n$rows",
-	'TX-13.retry resets only the invalid counter and applies each write once');
+	'TX-13.retry@counter resets only the invalid counter and applies each write once');
 is($c->safe_psql('postgres', $state), "integer|88|t\n$rows",
-	'TX-13.cascade preserves the downstream counter through replay');
+	'TX-13.cascade@counter preserves the downstream counter through replay');
 for my $node ($a, $b)
 {
+	my $name = $node->name;
 	is($node->safe_psql('postgres', 'SELECT DISTINCT protocol_version FROM ddlsync.ddl_channel'),
-		'2', 'TX-13.protocol current DDL format on ' . $node->name);
+		'2', "TX-13.protocol\@version-$name current DDL format on $name");
 }
 my $committed = $a->safe_psql('postgres', $events);
-unlike($committed, qr/DROP IDENTITY|RESTART/, 'neither the savepoint drop nor local restart was published');
-is($b->safe_psql('postgres', $events), $committed, 'relay forwarded exactly the committed definitions');
+unlike($committed, qr/DROP IDENTITY|RESTART/, 'TX-13.protocol@omitted neither the savepoint drop nor local restart was published');
+is($b->safe_psql('postgres', $events), $committed, 'TX-13.protocol@events relay forwarded exactly the committed definitions');
 $_->stop for ($c, $b, $a);
 done_testing();

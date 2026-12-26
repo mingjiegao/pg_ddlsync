@@ -52,11 +52,14 @@ ALTER TABLE $table ALTER COLUMN qty SET DEFAULT 42;
 INSERT INTO $table (id) VALUES (1);
 });
 	$a->wait_for_catchup('ab');
-	is($b->safe_psql('postgres', qq{
-SELECT count(*) FROM ddlsync.managed_tables WHERE relid = '$table'::regclass;
-SELECT pg_get_expr(adbin, adrelid), id, qty FROM pg_attrdef, $table
-WHERE adrelid = '$table'::regclass}), "1\n42|1|42",
-		"ROUTE-01.$name one registration, correct default and one order");
+	is($b->safe_psql('postgres',
+		"SELECT count(*) FROM ddlsync.managed_tables WHERE relid = '$table'::regclass"),
+		'1', "ROUTE-01.$name\@registry one registration");
+	is($b->safe_psql('postgres',
+		"SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = '$table'::regclass"),
+		'42', "ROUTE-01.$name\@default the new default is installed");
+	is($b->safe_psql('postgres', "SELECT id, qty FROM $table"), '1|42',
+		"ROUTE-01.$name\@rows one order uses the new default");
 }
 
 $a->safe_psql('postgres', q{
@@ -80,13 +83,13 @@ for my $case (['fan-out', $c], ['cascade-with-one-exclusion', $d])
 {
 	my ($name, $dest) = @$case;
 	is($dest->safe_psql('postgres', $orders), "1|4|10\n2|5|50",
-		"ROUTE-02.$name both orders and the discount arrive");
+		"ROUTE-02.$name\@orders both orders and the discount arrive");
 	is($dest->safe_psql('postgres', q{
 SELECT count(*) FROM app.payments;
 SELECT count(*) FROM pg_attribute WHERE attrelid = 'app.payments'::regclass
   AND attname = 'amount';
 SELECT relid FROM ddlsync.managed_tables}), "0\n0\napp.orders",
-		"ROUTE-02.$name payment registration, column and row stay off this branch");
+		"ROUTE-02.$name\@excluded payment registration, column and row stay off this branch");
 }
 
 my $comment = q{SELECT obj_description('app.orders'::regclass, 'pg_class')};
@@ -99,9 +102,9 @@ COMMENT ON TABLE app.orders IS '$name';
 RESET pg_ddlsync.allow_subscriber_ddl;
 COMMENT ON TABLE app.orders IS 'forbidden';
 });
-	isnt($rc, 0, "TX-08.$name later edit is refused");
-	like($err, qr/cannot locally modify.*orders/, 'the diagnostic identifies orders');
-	is($dest->safe_psql('postgres', $comment), $name, "TX-08.$name local correction remains");
+	isnt($rc, 0, "TX-08.$name\@rejected later edit is refused");
+	like($err, qr/cannot locally modify.*orders/, "TX-08.$name\@diagnostic the diagnostic identifies orders");
+	is($dest->safe_psql('postgres', $comment), $name, "TX-08.$name\@comment local correction remains");
 }
 
 $a->safe_psql('postgres', "SELECT ddlsync.unregister_table('app.orders')");
@@ -112,14 +115,15 @@ INSERT INTO app.orders VALUES (3, 6, 60);
 });
 catch_up();
 is($d->safe_psql('postgres', $comment), 'source',
-	'TX-08.relay neither local edit propagated to the final node');
+	'TX-08.relay@downstream neither local edit propagated to the final node');
 for my $dest ($a, $b, $c, $d)
 {
+	my $name = $dest->name;
 	is($dest->safe_psql('postgres', q{
 SELECT count(*) FROM ddlsync.managed_tables WHERE relid = 'app.orders'::regclass}),
-		'0', 'ROUTE-07.cascade registration removed at every hop');
+		'0', "ROUTE-07.cascade\@registry-$name registration removed at every hop");
 	is($dest->safe_psql('postgres', $orders), "1|4|10\n2|5|50\n3|6|60",
-		'ROUTE-07.cascade native writes continue before detachment');
+		"ROUTE-07.cascade\@rows-$name native writes continue before detachment");
 }
 $a->safe_psql('postgres', q{
 ALTER PUBLICATION branch DROP TABLE app.orders;

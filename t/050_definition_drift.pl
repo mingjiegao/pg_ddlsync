@@ -38,17 +38,19 @@ my $old = "1|1||4|\n2|1||4|";
 for my $n ($pub, $sub)
 {
 	is($n->safe_psql('postgres', $values), $old,
-		'DOMAIN-03.values inherited, absent, explicit and NULL defaults on ' . $n->name);
+		'DOMAIN-03.values@' . $n->name . ' inherited, absent, explicit and NULL defaults');
 	is($n->safe_psql('postgres', q{SELECT count(*) FROM pg_attrdef
 WHERE adrelid='bills'::regclass AND adnum IN (2,3)}), '0',
-		'no permanent column override');
+		'DOMAIN-03.values@catalog-' . $n->name . ' no permanent column override');
 }
 my $bills = report('bills');
-like(publish($bills), qr/"type public.fee", "domain default", "1"/, 'source domain default');
+like(publish($bills), qr/"type public.fee", "domain default", "1"/, 'DOMAIN-03.compare@pub source domain default');
 like(target($bills), qr/"type public.fee", "domain default", "9"/,
-	'DOMAIN-03.compare the local domain still differs');
+	'DOMAIN-03.compare@sub the local domain still differs');
+like(publish($bills), qr/"function public.valid_fee\(integer\)", "definition", .*>= 0/,
+	'DOMAIN-03.check-function@pub source function accepts zero');
 like(target($bills), qr/"function public.valid_fee\(integer\)", "definition", .*>= 1/,
-	'DOMAIN-03.check-function domain CHECK depends on a local function');
+	'DOMAIN-03.check-function@sub domain CHECK depends on a local function');
 target(q{CREATE OR REPLACE FUNCTION valid_fee(int) RETURNS bool LANGUAGE sql IMMUTABLE RETURN $1 >= 0});
 for my $n ($pub, $sub)
 {
@@ -56,8 +58,8 @@ for my $n ($pub, $sub)
 }
 publish('INSERT INTO bills(id) VALUES (3); INSERT INTO payments VALUES (2)');
 check_payment($sub, 'drift', 2);
-is(target($values), "$old\n3|5||4|", 'DOMAIN-03.inherit future rows use the changed domain');
-is(target($bills), publish($bills), 'matching domain definitions after repair');
+is(target($values), "$old\n3|5||4|", 'DOMAIN-03.inherit@rows future rows use the changed domain');
+is(target($bills), publish($bills), 'DOMAIN-03.inherit@report matching domain definitions after repair');
 
 # Compare an empty, pre-existing target before enrollment. A column report
 # alone cannot distinguish these same-named functions, enums and composites.
@@ -81,8 +83,8 @@ for my $case (
 	['composite', qr/"type public.item", "fields", .*bigint/],
 	['function', qr/"function public.cost_rule\(integer\)", "definition", .*\* 9/])
 {
-	like($diff, $case->[1], "DEP-01.$case->[0] local definition visible before registration");
-	unlike($expected, $case->[1], 'difference is confined to the target');
+	like($diff, $case->[1], "DEP-01.$case->[0]\@sub local definition visible before registration");
+	unlike($expected, $case->[1], "DEP-01.$case->[0]\@pub difference is confined to the target");
 }
 target(qq{
 DROP TABLE quotes;
@@ -92,8 +94,8 @@ $deps;
 $table;
 ALTER TABLE quotes ALTER COLUMN qty SET DEFAULT 9, ADD CONSTRAINT small CHECK (qty <= 5)});
 $diff = target($quotes);
-like($diff, qr/"column qty", "default", "9"/, 'DEP-01.default different default');
-like($diff, qr/"constraint small", "definition", .*qty <= 5/, 'DEP-01.check stricter target');
+like($diff, qr/"column qty", "default", "9"/, 'DEP-01.default@report different default');
+like($diff, qr/"constraint small", "definition", .*qty <= 5/, 'DEP-01.check@report stricter target');
 
 # Registration and refresh reuse the target. A local CHECK can still stop
 # apply. Verify the whole transaction retries after the operator fixes it.
@@ -114,19 +116,19 @@ $sub->wait_for_log(qr/violates check constraint "small"/, $offset);
 $sub->poll_query_until('postgres', "SELECT NOT subenabled FROM pg_subscription WHERE subname='drift'")
   or die 'subscription did not stop';
 my $rows = 'SELECT id,qty,status,(detail).code,price FROM quotes ORDER BY id';
-is(target($rows), '1|3|draft|a|6', 'DEP-01.blocked transaction rolled back');
-is(target('SELECT max(id) FROM payments'), '3', 'later payment has not arrived');
+is(target($rows), '1|3|draft|a|6', 'DEP-01.blocked@rows transaction rolled back');
+is(target('SELECT max(id) FROM payments'), '3', 'DEP-01.blocked@payment later payment has not arrived');
 target(q{
 SET pg_ddlsync.allow_subscriber_ddl = on;
 ALTER TABLE quotes DROP CONSTRAINT small, ALTER COLUMN qty SET DEFAULT 3;
 ALTER SUBSCRIPTION drift ENABLE});
-check_payment($sub, 'drift', 4);
+check_payment($sub, 'drift', 4, 'DEP-01.retry@payment');
 publish('INSERT INTO quotes(id) VALUES (3); INSERT INTO payments VALUES (5)');
 check_payment($sub, 'drift', 5);
 is(target($rows), "1|6|draft|a|12\n2|8|done|b|16\n3|3|||6",
-	'DEP-01.retry historical, retried and new rows have matching generated values');
-is(target($rows), publish($rows), 'same data after repair');
-is(target($quotes), publish($quotes), 'same definitions after repair');
+	'DEP-01.retry@rows historical, retried and new rows have matching generated values');
+is(target($rows), publish($rows), 'DEP-01.retry@data same data after repair');
+is(target($quotes), publish($quotes), 'DEP-01.retry@report same definitions after repair');
 
 # pg_depend records the operator, not its implementation function.
 my $fold = q{CREATE OR REPLACE FUNCTION eq_name(x text, y text)
@@ -143,17 +145,17 @@ INSERT INTO labels VALUES (1,'A');
 INSERT INTO payments VALUES (6)});
 check_payment($sub, 'drift', 6);
 my $hit = 'SELECT id,hit FROM labels ORDER BY id';
-is(publish($hit), '1|t', 'case-insensitive operator matches');
-is(target($hit), '1|f', 'same operator name, different stored value');
+is(publish($hit), '1|t', 'DEP-01.operator@pub case-insensitive operator matches');
+is(target($hit), '1|f', 'DEP-01.operator@sub same operator name, different stored value');
 my $labels = report('labels');
 like(publish($labels), qr/"operator public\.===\(text,text\)", "function", "public\.eq_name\(text,text\)"/,
-	'operator report names the implementation');
-isnt(target($labels), publish($labels), 'DEP-01.operator comparison reveals different function bodies');
+	'DEP-01.operator@function operator report names the implementation');
+isnt(target($labels), publish($labels), 'DEP-01.operator@report comparison reveals different function bodies');
 target($fold);
-is(target($labels), publish($labels), 'aligned operator definitions');
+is(target($labels), publish($labels), 'DEP-01.operator@repair aligned operator definitions');
 publish(q{UPDATE labels SET code=code; INSERT INTO labels VALUES (2,'A'); INSERT INTO payments VALUES (7)});
 check_payment($sub, 'drift', 7);
-is(target($hit), "1|t\n2|t", 'rewritten and new values agree after repair');
+is(target($hit), "1|t\n2|t", 'DEP-01.operator@rows rewritten and new values agree after repair');
 
 $sub->stop;
 $pub->stop;

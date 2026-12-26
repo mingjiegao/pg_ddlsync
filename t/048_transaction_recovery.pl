@@ -37,7 +37,7 @@ check_payment($sub, 'sales', 1);
 ok($pub->poll_query_until('postgres', q{
 SELECT spill_count > 1 AND spill_bytes > pg_size_bytes('1 MB')
 FROM pg_stat_replication_slots WHERE slot_name = 'sales'}),
-	'TX-11.spill logical decoding spilled multiple batches to disk');
+	'TX-11.spill@spill logical decoding spilled multiple batches to disk');
 is(target(q{
 SELECT count(*), count(DISTINCT id) FILTER (WHERE
     (id BETWEEN 1 AND 1000 AND payload = repeat('before', 200) AND kept = 8)
@@ -46,7 +46,7 @@ FROM imports;
 SELECT attname, format_type(atttypid, atttypmod), pg_get_expr(adbin, adrelid)
 FROM pg_attribute LEFT JOIN pg_attrdef ON adrelid = attrelid AND adnum = attnum
 WHERE attrelid = 'imports'::regclass AND attnum > 2 AND NOT attisdropped}),
-	"2000|2000\nkept|integer|8", 'TX-11.spill only committed rows and the final column survive');
+	"2000|2000\nkept|integer|8", 'TX-11.spill@rows only committed rows and the final column survive');
 
 # Fail partway through a transaction, after one migration and writes to
 # both tables. A subsequent payment must also wait for reconciliation.
@@ -73,32 +73,32 @@ my $log = slurp_file($sub->logfile, $offset);
 $log =~ /ERROR:  type "public\.order_state" does not exist.*?CONTEXT:.*?finished at ([[:xdigit:]]+\/[[:xdigit:]]+)/s
   or die 'missing finish LSN for the failed order migration';
 my $lsn = $1;
-is(target($rows), "1\n1", 'REC-10.skip no partial migration, inserts or later payment');
+is(target($rows), "1\n1", 'REC-10.skip@rollback no partial migration, inserts or later payment');
 
 # Reproduce the entire transaction locally before skipping its exact LSN.
 target("BEGIN; SET LOCAL pg_ddlsync.allow_subscriber_ddl = on; $type; $batch COMMIT");
-is(target($rows), "1|4|open\n2|5|paid\n1\n2", 'REC-10.skip reconciled both tables before resuming');
+is(target($rows), "1|4|open\n2|5|paid\n1\n2", 'REC-10.skip@reconciled reconciled both tables before resuming');
 target("ALTER SUBSCRIPTION sales SKIP (lsn = '$lsn')");
 target('ALTER SUBSCRIPTION sales ENABLE');
 check_payment($sub, 'sales', 3);
 like(slurp_file($sub->logfile, $offset), qr/completed skipping transaction at LSN \Q$lsn\E/,
-	'REC-10.skip the worker skipped the reconciled transaction');
+	'REC-10.skip@skipped the worker skipped the reconciled transaction');
 publish(q{
 ALTER TABLE orders RENAME COLUMN state TO status;
 INSERT INTO orders (id) VALUES (3);
 INSERT INTO payments VALUES (4)});
 check_payment($sub, 'sales', 4);
 is(target($rows), "1|4|open\n2|5|paid\n3|4|open\n1\n2\n3\n4",
-	'REC-10.skip queued and new writes arrived exactly once');
+	'REC-10.skip@rows queued and new writes arrived exactly once');
 is(target('SELECT pg_typeof(status), status FROM orders WHERE id = 3'),
-	'order_state|open', 'REC-10.skip fresh DDL on the repaired column');
+	'order_state|open', 'REC-10.skip@next fresh DDL on the repaired column');
 is(target('SELECT relid::text FROM ddlsync.managed_tables ORDER BY 1'),
 	"imports\norders\npayments", 'all three registrations survive');
 
 ok($sub->poll_query_until('postgres', q{
 SELECT apply_error_count = 1 AND sync_table_error_count = 0 AND confl_update_missing = 0
 FROM pg_stat_subscription_stats WHERE subname = 'sales'}),
-	'REC-10.skip the missing type was the only apply error');
+	'REC-10.skip@errors the missing type was the only apply error');
 $sub->stop;
 $pub->stop;
 done_testing();

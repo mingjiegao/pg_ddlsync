@@ -10,7 +10,7 @@ my $identity = 'SELECT ddlsync.local_node_id()';
 my $source = $cluster->safe_psql('postgres', $identity);
 $cluster->safe_psql('template1', 'CREATE DATABASE replica TEMPLATE postgres');
 my $clone = $cluster->safe_psql('replica', $identity);
-isnt($clone, $source, 'a template clone has its own origin');
+isnt($clone, $source, 'REC-06.template-clone@identity a template clone has its own origin');
 $cluster->safe_psql('postgres', 'ALTER DATABASE replica RENAME TO target');
 $cluster->restart;
 is($cluster->safe_psql('postgres', $identity), $source, 'source survives restart');
@@ -32,9 +32,9 @@ ALTER TABLE orders ADD COLUMN qty int DEFAULT 3;
 INSERT INTO orders(id) VALUES (7)});
 $cluster->wait_for_catchup('from_source');
 is($cluster->safe_psql('target', 'SELECT * FROM orders'), '7|3',
-	'REC-06.template-clone DDL and data reach the renamed, restarted clone');
+	'REC-06.template-clone@rows DDL and data reach the renamed, restarted clone');
 is($cluster->safe_psql('postgres', 'SELECT DISTINCT origin_node FROM ddlsync.ddl_channel'),
-	$source, 'published events carry the SQL-visible node identity');
+	$source, 'REC-06.template-clone@origin published events carry the SQL-visible node identity');
 
 # A physical standby must take over the existing origin, including its
 # registrations. Quiesce the local subscriber before the physical backup.
@@ -48,11 +48,11 @@ $standby->init_from_backup($cluster, 'physical', has_streaming => 1);
 $standby->start;
 $cluster->wait_for_catchup($standby);
 is($standby->safe_psql('postgres', $identity), $source,
-	'physical standby keeps the publisher identity');
+	'REC-06.promoted-physical-standby@standby physical standby keeps the publisher identity');
 $cluster->stop;
 $standby->promote;
 is($standby->safe_psql('postgres', $identity), $source,
-	'REC-06.promoted-physical-standby promotion keeps the original identity');
+	'REC-06.promoted-physical-standby@identity promotion keeps the original identity');
 
 # Slots do not travel in a base backup. Reconnect the matching target
 # using a fresh slot on the promoted database before the next migration.
@@ -67,6 +67,6 @@ ALTER TABLE orders ADD COLUMN price int DEFAULT 8;
 INSERT INTO orders VALUES (8, 4, 12)});
 $standby->wait_for_catchup('from_source');
 is($standby->safe_psql('target', 'SELECT * FROM orders ORDER BY id'), "7|3|8\n8|4|12",
-	'old and new rows use the next migration on the promoted publisher');
+	'REC-06.promoted-physical-standby@rows old and new rows use the next migration on the promoted publisher');
 $standby->stop;
 done_testing();

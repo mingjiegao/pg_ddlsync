@@ -34,9 +34,17 @@ wal_retrieve_retry_interval = 200ms
 sub expect_psql_error
 {
 	my ($node, $sql, $pattern, $test_name) = @_;
+	my $id = $test_name =~ s/^([A-Z]+-\d+\.[a-z0-9-]+) // ? $1 : undef;
+	my $state = q{
+SELECT relid, registered_at FROM ddlsync.managed_tables ORDER BY 1;
+SELECT count(*) FROM ddlsync.ddl_channel;
+SELECT subname, subpublications, subenabled FROM pg_subscription ORDER BY subname};
+	$state .= "\n\\set table app.items\n\\i tools/schema.sql" if $id && $id =~ /^MIX-14\./;
+	my $before = $node->safe_psql('postgres', $state) if $id;
 	my ($ret, $stdout, $stderr) = $node->psql('postgres', $sql);
-	isnt($ret, 0, "$test_name: command failed as expected");
-	like($stderr, $pattern, "$test_name: error message matches");
+	isnt($ret, 0, $id ? "$id\@reject $test_name" : "$test_name: command failed as expected");
+	like($stderr, $pattern, $id ? "$id\@error diagnostic" : "$test_name: error message matches");
+	is($node->safe_psql('postgres', $state), $before, "$id\@unchanged no partial changes") if $id;
 }
 
 my $node_pub = init_ddlsync_node('pub');
@@ -81,7 +89,7 @@ expect_psql_error(
 	$node_sub,
 	"CREATE SUBSCRIPTION sub_bad_parallel CONNECTION '$pub_connstr' PUBLICATION p_ddl, p_biz WITH (streaming = parallel)",
 	qr/streaming must be off on a pg_ddlsync subscription/,
-	'reject explicit streaming = parallel');
+	'START-06.streaming-parallel reject explicit streaming = parallel');
 
 expect_psql_error(
 	$node_sub,
@@ -145,7 +153,7 @@ SELECT ddlsync.register_table('app.unpublished_tbl');
 INSERT INTO app.unpublished_tbl VALUES (1)});
 $node_pub->wait_for_catchup('sub_fail');
 is($node_sub->safe_psql('postgres', 'SELECT * FROM app.unpublished_tbl'),
-	'1', 'enrollment succeeds after adding the table to the publication');
+	'1', 'JOIN-06.unpublished@retry enrollment succeeds after adding the table to the publication');
 $node_pub->safe_psql('postgres', 'DROP TABLE app.unpublished_tbl');
 $node_pub->wait_for_catchup('sub_fail');
 
@@ -199,7 +207,7 @@ $node_pub->safe_psql('postgres', 'CREATE TABLE app.filtered_tbl (id int PRIMARY 
 for my $case (
 	['JOIN-07.row-filter', 'WHERE (id > 0)'],
 	['JOIN-07.column-list', '(id)'],
-	['combined publication filter', '(id) WHERE (id > 0)'])
+	['JOIN-07.combined-filter', '(id) WHERE (id > 0)'])
 {
 	my ($name, $clause) = @$case;
 	$node_pub->safe_psql('postgres',
@@ -297,7 +305,7 @@ WHERE conrelid = 'app.restricted'::regclass AND conname = 'bad'};
 	expect_psql_error($node_pub, "SELECT ddlsync.register_table('app.restricted')",
 		qr/constraint "bad".* is not supported/, "JOIN-08.$name rejects enrollment");
 	is($node_pub->safe_psql('postgres', $snapshot), $before,
-		"$name rejection preserves existing rows and constraints");
+		"JOIN-08.$name\@rows rejection preserves existing rows and constraints");
 	$node_pub->safe_psql('postgres', 'DROP TABLE app.restricted');
 }
 
@@ -700,11 +708,13 @@ INSERT INTO app.payments VALUES ($id)});
 			"SELECT NOT subenabled FROM pg_subscription WHERE subname = 'sub_fail'")
 		  or die 'subscription was not disabled after a missing type';
 	}
+	is($node_sub->safe_psql('postgres', "SELECT subenabled FROM pg_subscription WHERE subname='sub_fail'"),
+		$re_enable ? 'f' : 't', "$label\@enabled retry policy determines worker state");
 	is($node_sub->safe_psql('postgres', qq{
 SELECT count(*) FROM pg_attribute WHERE attrelid='app.items'::regclass AND attname='$column';
 SELECT count(*) FROM app.items WHERE name='stall_$id';
 SELECT count(*) FROM app.payments WHERE id=$id}),
-		"0\n0\n0", "$label no partial change or later payment");
+		"0\n0\n0", "$label\@blocked no partial change or later payment");
 
 	$node_sub->safe_psql('postgres', $type);
 	$node_sub->safe_psql('postgres', 'ALTER SUBSCRIPTION sub_fail ENABLE') if $re_enable;
@@ -712,7 +722,7 @@ SELECT count(*) FROM app.payments WHERE id=$id}),
 	is($node_sub->safe_psql('postgres', qq{
 SELECT name, qty, $column FROM app.items WHERE name IN ('outer_after','stall_$id') ORDER BY id;
 SELECT count(*) FROM app.payments WHERE id=$id}),
-		"outer_after|61|B\nstall_$id|60|B\n1", "$label repair replays the full backlog once");
+		"outer_after|61|B\nstall_$id|60|B\n1", "$label\@retry repair replays the full backlog once");
 }
 
 # -------------------------------------------------------------------------

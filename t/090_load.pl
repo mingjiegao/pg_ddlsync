@@ -55,10 +55,11 @@ sub drain
 		$case, $stop - $start, time() - $stop));
 	for my $node (@dest)
 	{
+		my $site = substr($node->name, -1);
 		is($node->safe_psql('postgres', q{
 SELECT apply_error_count + sync_table_error_count + sync_seq_error_count
      + confl_insert_exists + confl_multiple_unique_conflicts
-FROM pg_stat_subscription_stats}), '0', "$case no apply errors or insert conflicts on " . $node->name);
+FROM pg_stat_subscription_stats}), '0', "$case\@errors-$site no apply errors or insert conflicts on " . $node->name);
 	}
 }
 
@@ -67,6 +68,7 @@ FROM pg_stat_subscription_stats}), '0', "$case no apply errors or insert conflic
 sub inventory
 {
 	my ($node, $case, $tables, $default) = @_;
+	my $site = substr($node->name, -1);
 	my $name = $tables == 1 ? "'orders'" : "'orders_' || i";
 	my $column = defined $default
 	  ? "a.attnotnull AND a.atttypid = 'integer'::regtype AND pg_get_expr(d.adbin,d.adrelid) = ($default)::text"
@@ -78,7 +80,7 @@ JOIN ddlsync.managed_tables m ON m.relid = to_regclass($name)
 JOIN pg_index k ON k.indrelid=m.relid AND k.indisprimary AND k.indisvalid AND k.indkey='1'::int2vector
 LEFT JOIN pg_attribute a ON a.attrelid=m.relid AND a.attname='fee'
 LEFT JOIN pg_attrdef d ON d.adrelid=m.relid AND d.adnum=a.attnum
-WHERE $column}), ($tables + 1) . "|1\n$tables", "$case registrations, keys and defaults on " . $node->name);
+WHERE $column}), ($tables + 1) . "|1\n$tables", "$case\@inventory-$site registrations, keys and defaults on " . $node->name);
 }
 
 # Use one transaction per table in each phase. The variable default and
@@ -106,6 +108,7 @@ $sql$, i) FROM generate_series(1,1000) i
 	drain($case, $start, 1, @nodes);
 	for my $node (@nodes)
 	{
+		my $site = substr($node->name, -1);
 		inventory($node, $case, 1000, 'i');
 		is($node->safe_psql('postgres', q{
 SELECT format($sql$
@@ -115,7 +118,7 @@ SELECT format($sql$
           AND fee = CASE WHEN id=21 THEN 0 ELSE %1$s END) <> 21
 $sql$, i) FROM generate_series(1,1000) i
 \gexec
-}), '', "$case all 21 rows in each table on " . $node->name);
+}), '', "$case\@rows-$site all 21 rows in each table on " . $node->name);
 	}
 	$_->stop for reverse @nodes;
 }
@@ -145,12 +148,13 @@ $end});
 		drain($case, $start, $commit ? 2 : 1, @nodes);
 		for my $node (@nodes)
 		{
+			my $site = substr($node->name, -1);
 			inventory($node, $case, 1, $commit ? 3 : undef);
 			is($node->safe_psql('postgres', $commit ? q{
 SELECT count(*), count(*) FILTER (WHERE id BETWEEN 1 AND 200000 AND qty=2*id
     AND fee=CASE WHEN id<=100000 THEN 3 ELSE 4 END) FROM orders}
 				: 'SELECT count(*) FROM orders'), $commit ? '200000|200000' : '0',
-				"$case both batches on " . $node->name);
+				"$case\@rows-$site both batches on " . $node->name);
 		}
 	}
 	$_->stop for reverse @nodes;
@@ -204,11 +208,12 @@ COMMIT});
 	$writers->finish or die "pgbench failed: $err";
 	drain($case, $start, 1, @nodes);
 	like($out, qr/number of transactions actually processed: 20000\/20000/,
-		"$case all eight clients finished");
-	like($out, qr/number of failed transactions: 0 /, "$case no client errors");
+		"$case\@clients all eight clients finished");
+	like($out, qr/number of failed transactions: 0 /, "$case\@errors no client errors");
 	diag("$case $1") if $out =~ /(latency average = .+)/;
 	for my $node (@nodes)
 	{
+		my $site = substr($node->name, -1);
 		inventory($node, $case, 1, 4);
 		is($node->safe_psql('postgres', q{
 SELECT count(*), count(*) FILTER (WHERE id BETWEEN 1 AND 20000 AND qty=2*id
@@ -216,7 +221,7 @@ SELECT count(*), count(*) FILTER (WHERE id BETWEEN 1 AND 20000 AND qty=2*id
 SELECT pg_get_indexdef(indexrelid) FROM pg_index
 WHERE indrelid='orders'::regclass AND indisvalid AND NOT indisprimary}),
 			"20000|20000\nCREATE INDEX by_qty ON public.orders USING btree (qty, id)",
-			"$case keys, values and live index on " . $node->name);
+			"$case\@rows-$site keys, values and live index on " . $node->name);
 	}
 	$_->stop for reverse @nodes;
 }

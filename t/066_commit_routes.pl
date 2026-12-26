@@ -41,12 +41,12 @@ $qty
 RELEASE trial;
 RESET pg_ddlsync.required_ddl_slots;
 PREPARE TRANSACTION 'migration'});
-isnt($rc, 0, 'guarded migration cannot be prepared for later commit');
+isnt($rc, 0, 'ROUTE-15.prepare@rejected guarded migration cannot be prepared for later commit');
 like($error, qr/cannot prepare a transaction containing guarded pg_ddlsync DDL/,
-	'ROUTE-15.prepare PREPARE explains the unsupported migration');
+	'ROUTE-15.prepare@diagnostic PREPARE explains the unsupported migration');
 # Release the prepared locks if the guard regresses.
 $pub->safe_psql('postgres', "ROLLBACK PREPARED 'migration'") if $rc == 0;
-is($pub->safe_psql('postgres', 'TABLE orders'), '1', 'failed PREPARE rolled back DDL and DML');
+is($pub->safe_psql('postgres', 'TABLE orders'), '1', 'ROUTE-15.prepare@unchanged failed PREPARE rolled back DDL and DML');
 $pub->safe_psql('postgres', qq{
 BEGIN;
 $all
@@ -64,7 +64,7 @@ PREPARE TRANSACTION 'after_rollback'});
 $pub->safe_psql('postgres', q{COMMIT PREPARED 'after_rollback'});
 $pub->wait_for_catchup('sales');
 is($shop->safe_psql('postgres', 'TABLE orders ORDER BY id'), "1\n2\n3",
-	'ROUTE-15.dml DML can be prepared before and after a cancelled migration');
+	'ROUTE-15.dml@rows DML can be prepared before and after a cancelled migration');
 
 # A skipped command produces no migration to recheck at COMMIT PREPARED.
 $pub->safe_psql('postgres', qq{
@@ -78,7 +78,7 @@ PREPARE TRANSACTION 'noop'});
 $pub->safe_psql('postgres', q{COMMIT PREPARED 'noop'});
 $pub->wait_for_catchup('sales');
 is($shop->safe_psql('postgres', 'TABLE orders ORDER BY id'), "1\n2\n3\n4",
-	'ROUTE-15.noop skipped ALTER and index creation leave preparable DML');
+	'ROUTE-15.noop@rows skipped ALTER and index creation leave preparable DML');
 
 # Each removal sees a second route until the other node commits its change.
 $pub->safe_psql('postgres', 'CREATE PUBLICATION p_extra FOR TABLE orders');
@@ -103,14 +103,15 @@ $shop->safe_psql('postgres', 'ALTER SUBSCRIPTION sales DROP PUBLICATION p_extra 
 wait_sales_route('false');
 my ($result) = $change->query("COMMIT;\n\\echo :SQLSTATE");
 $change->quit;
-is($result, '55000', 'ROUTE-15.concurrent commit must preserve a route to the changed table');
+is($result, '55000', 'ROUTE-15.concurrent@state commit must preserve a route to the changed table');
 $pub->safe_psql('postgres', 'INSERT INTO orders VALUES (5)');
 $pub->wait_for_catchup('sales');
 for my $node ($pub, $shop)
 {
+	my $name = $node->name;
 	is($node->safe_psql('postgres', q{
 SELECT obj_description('orders'::regclass), count(*) FROM orders WHERE id=5}),
-		'|1', 'no comment and one fresh row on ' . $node->name);
+		'|1', "ROUTE-15.concurrent\@rows-$name no comment and one fresh row on $name");
 }
 BAIL_OUT('lost the sales route') if $result ne '55000';
 $pub->safe_psql('postgres', 'DROP PUBLICATION p_extra');
@@ -124,7 +125,7 @@ $pub->safe_psql('postgres', q{COMMIT PREPARED 'unguarded'});
 $pub->wait_for_catchup('sales');
 is($shop->safe_psql('postgres', q{
 SELECT count(*) FROM pg_attribute WHERE attrelid='items'::regclass AND attname='original'}),
-	'1', 'ROUTE-15.unguarded offline-capable DDL can be committed in another session');
+	'1', 'ROUTE-15.unguarded@rows offline-capable DDL can be committed in another session');
 
 # Both orders commands initially observe only sales. The second also needs
 # unrelated slots to remain ready. Do not fold it into the explicit check.
@@ -175,26 +176,26 @@ for my $case (['mixed', $mixed], ['outer', $outer])
 	my ($name, $session) = @$case;
 	my ($state, $failed) = $session->query("COMMIT;\n\\echo :SQLSTATE");
 	$session->quit;
-	ok($failed, "$name transaction rejects an inactive destination");
-	is($state, '55000', "ROUTE-15.$name the original readiness policy survives");
+	ok($failed, "ROUTE-15.$name\@rejected $name transaction rejects an inactive destination");
+	is($state, '55000', "ROUTE-15.$name\@state the original readiness policy survives");
 }
 $scoped->query_safe('COMMIT');
 $scoped->quit;
 $pub->wait_for_catchup('sales');
 is($shop->safe_psql('postgres', q{
 SELECT attname FROM pg_attribute WHERE attrelid='items'::regclass AND attnum>0 ORDER BY attnum}),
-	"id\noriginal\ncost", 'ROUTE-15.scoped rollback and skipped index leave no broader requirement');
+	"id\noriginal\ncost", 'ROUTE-15.scoped@rows rollback and skipped index leave no broader requirement');
 
 # The current set of slots is now ready, but a matching stream seen by
 # the original ALTER disappeared entirely.
 $pub->safe_psql('postgres', q{SELECT pg_drop_replication_slot('payments')});
 my ($state, $failed) = $fanout->query("COMMIT;\n\\echo :SQLSTATE");
 $fanout->quit;
-ok($failed, 'slot removal aborts the pending fan-out migration');
-is($state, '55000', 'ROUTE-15.disappeared one remaining slot cannot replace two original matches');
+ok($failed, 'ROUTE-15.disappeared@rejected slot removal aborts the pending fan-out migration');
+is($state, '55000', 'ROUTE-15.disappeared@state one remaining slot cannot replace two original matches');
 is($pub->safe_psql('postgres', q{
 SELECT table_name FROM ddlsync.ddl_channel WHERE op_type='ddl' ORDER BY table_name}),
-	"items\nitems", 'only the unguarded and explicitly scoped migrations committed');
+	"items\nitems", 'ROUTE-15.disappeared@events only the unguarded and explicitly scoped migrations committed');
 
 $bank->stop;
 $shop->stop;

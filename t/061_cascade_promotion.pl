@@ -53,20 +53,20 @@ $relay->wait_for_replay_catchup($standby);
 my $origin = q{SELECT remote_lsn FROM pg_replication_origin_status o
 JOIN pg_subscription s ON o.external_id = 'pg_' || s.oid::text WHERE s.subname = 'ab'};
 my $applied = $relay->safe_psql('postgres', $origin);
-isnt($applied, '', 'upstream position recorded');
-is(replica('TABLE orders'), '1|11|5', 'standby replayed pending migration');
-is(target('TABLE orders'), '1|10', 'last hop still has original data');
+isnt($applied, '', 'REC-14.cascade@position upstream position recorded');
+is(replica('TABLE orders'), '1|11|5', 'REC-14.cascade@standby standby replayed pending migration');
+is(target('TABLE orders'), '1|10', 'REC-14.cascade@pending last hop still has original data');
 $relay->stop('immediate');
 $standby->promote;
-is(replica($slot), $position, 'promoted relay retained downstream slot');
-is(replica($origin), $applied, 'promoted relay retained upstream progress');
+is(replica($slot), $position, 'REC-14.cascade@slot promoted relay retained downstream slot');
+is(replica($origin), $applied, 'REC-14.cascade@origin promoted relay retained upstream progress');
 
 # Resume from the original slot. Do not create a new slot or copy any tables.
 my $new_conn = $standby->connstr . ' dbname=postgres';
 target("ALTER SUBSCRIPTION bc CONNECTION '$new_conn'");
 target('ALTER SUBSCRIPTION bc ENABLE');
 check_payment($sub, 'bc', 2);
-is(target('TABLE orders'), '1|11|5', 'REC-14.cascade replayed pending changes once');
+is(target('TABLE orders'), '1|11|5', 'REC-14.cascade@backlog replayed pending changes once');
 publish(q{
 BEGIN;
 ALTER TABLE orders RENAME COLUMN price TO amount;
@@ -76,9 +76,9 @@ COMMIT});
 check_payment($standby, 'ab', 3);
 check_payment($sub, 'bc', 3);
 my $rows = 'SELECT id, qty, amount FROM orders ORDER BY id; TABLE payments ORDER BY id';
-is(target($rows), "1|11|5\n2|20|5\n1\n2\n3", 'REC-14.cascade fresh DDL and DML reached last hop');
-is(replica($rows), publish($rows), 'new relay and original publisher agree');
-is(target($rows), publish($rows), 'all three nodes agree after promotion');
+is(target($rows), "1|11|5\n2|20|5\n1\n2\n3", 'REC-14.cascade@next fresh DDL and DML reached last hop');
+is(replica($rows), publish($rows), 'REC-14.cascade@relay new relay and original publisher agree');
+is(target($rows), publish($rows), 'REC-14.cascade@rows all three nodes agree after promotion');
 
 $sub->stop;
 $standby->stop;

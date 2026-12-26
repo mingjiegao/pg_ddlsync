@@ -23,7 +23,7 @@ sub progress
 {
 	++$marker;
 	publish("INSERT INTO payments VALUES ($marker)");
-	check_payment($sub, 'migrate', $marker);
+	check_payment($sub, 'migrate', $marker, shift);
 }
 
 my $first = q{U&'\00C9t\00E9'};
@@ -63,7 +63,7 @@ FROM $table ORDER BY id};
 	{
 		is($node->safe_psql('postgres', $rows),
 			"1|$collation|t|t\n2|$collation|t|t",
-			"$id preserves the collation and both generated values on " . $node->name);
+			"$id\@values-" . $node->name . " preserves the collation and both generated values");
 	}
 }
 
@@ -79,16 +79,16 @@ for my $case (
 	publish("CREATE TABLE $table $create");
 	my $register = "SELECT ddlsync.register_table('$table')";
 	my ($rc, undef, $err) = $pub->psql('postgres', $register);
-	isnt($rc, 0, "$id refuses an unsupported declaration");
+	isnt($rc, 0, "$id\@refused refuses an unsupported declaration");
 	like($err, qr/array declaration.*"cells".*$dimensions declared dimensions/s,
-		"$id identifies the column and dimension count");
+		"$id\@error identifies the column and dimension count");
 	progress();
 	is(publish("SELECT count(*) FROM ddlsync.managed_tables WHERE relid='$table'::regclass"),
-		'0', "$id no local registration");
-	is(target("SELECT to_regclass('$table') IS NULL"), 't', "$id no target table");
+		'0', "$id\@registry no local registration");
+	is(target("SELECT to_regclass('$table') IS NULL"), 't', "$id\@absent no target table");
 	my $schema = "\\set table public.$table\n\\i tools/schema.sql";
 	like(publish($schema), qr/"column cells", "array dimensions", "$dimensions"/,
-		"$id the schema report identifies the declared dimensions");
+		"$id\@report the schema report identifies the declared dimensions");
 
 	# A single declared dimension still allows multidimensional values.
 	publish(qq{
@@ -97,9 +97,9 @@ $register;
 INSERT INTO $table VALUES (1,ARRAY[[1,2],[3,4]])});
 	progress();
 	is(target("SELECT id, array_ndims(cells), cells FROM $table"),
-		'1|2|{{1,2},{3,4}}', "ARRAY-01.value all four elements arrive after $key");
+		'1|2|{{1,2},{3,4}}', "ARRAY-01.value\@after-$key all four elements arrive");
 	like(target($schema), qr/"column cells", "array dimensions", "1"/,
-		"$id the array value does not change the declaration");
+		"$id\@declaration the array value does not change the declaration");
 }
 
 publish(q{
@@ -135,14 +135,14 @@ for my $case (
 {
 	my ($id, $alter, $reason) = @$case;
 	my ($ret, undef, $message) = $pub->psql('postgres', "ALTER TABLE grid $alter");
-	isnt($ret, 0, "$id rejects the statement");
-	like($message, $reason, "$id explains the restriction");
-	is(publish($events), $count, "$id emits no event");
-	progress();
+	isnt($ret, 0, "$id\@refused rejects the statement");
+	like($message, $reason, "$id\@error explains the restriction");
+	is(publish($events), $count, "$id\@events emits no event");
+	progress("$id\@progress later payment arrives once");
 	for my $node ($pub, $sub)
 	{
 		is($node->safe_psql('postgres', "$report\n$grid"), $before,
-			"$id preserves rows and definition on " . $node->name);
+			"$id\@unchanged-" . $node->name . " preserves rows and definition");
 	}
 }
 
@@ -159,13 +159,17 @@ ALTER TABLE grid ADD COLUMN code text UNIQUE NOT DEFERRABLE;
 SELECT ddlsync.refresh_table('grid');
 INSERT INTO grid(id, code) VALUES (2, 'abc')});
 progress();
-is(target($report), publish($report), 'the split migrations and registration refresh agree');
-is(target('SELECT id, note, price IS NULL, price, qty, code FROM grid ORDER BY id'),
-	"1|10|t||4|\n2|10|f|9|4|abc", 'split actions distinguish backfill from future defaults');
+is(target($report), publish($report), 'KEY-07.immediate@schema split migrations and refresh agree');
+is(target('SELECT id,note FROM grid ORDER BY id'), "1|10\n2|10",
+	'MIX-15.replace@retry the replacement backfills old and new rows');
+is(target('SELECT id,price IS NULL,price FROM grid ORDER BY id'), "1|t|\n2|f|9",
+	'MIX-15.default@retry setting the default separately affects only new rows');
+is(target('SELECT id,qty,code FROM grid ORDER BY id'), "1|4|\n2|4|abc",
+	'MIX-15.not-null@retry the backfill satisfies NOT NULL and subsequent writes arrive');
 is(target(q{SELECT attnotnull FROM pg_attribute WHERE attrelid='grid'::regclass AND attname='qty'}),
-	't', 'the split migration enforces NOT NULL');
+	't', 'MIX-15.not-null@constraint the split migration enforces NOT NULL');
 is(target(q{SELECT condeferrable FROM pg_constraint WHERE conrelid='grid'::regclass AND contype='u'}),
-	'f', 'KEY-07.immediate the ordinary inline constraint survives refresh');
+	'f', 'KEY-07.immediate@constraint the ordinary inline constraint survives refresh');
 
 $sub->stop;
 $pub->stop;
