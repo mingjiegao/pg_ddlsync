@@ -278,6 +278,7 @@ In **fan-out**, B and C receive orders, only B receives payments, and only C rec
 | ROUTE-11 | P0 | Use `origin = none` on both links of a cascade. Restore `origin = any` on the second link. | source, relay, restored | **Check**. B receives A's changes. C receives B's local marker but misses A's table. The relay warns and returns false. After reconnection a new registration, column and row arrive. Earlier changes stay missing. |
 | ROUTE-12 | P0 | Limit business publication actions on one fan-out branch. Restore them with an overlapping publication. Remove one row on B and update it on A during a rename. | delete, truncate, writes, overlap, missing-update | **Check** the slot warning and the omitted operations. DDL and the other branch still progress. Restoring coverage affects future writes. A missing update increments `confl_update_missing` while the rename and insert commit. Repair the row and update again. |
 | ROUTE-13 | P1 | Use binary COPY and replication with enum, array, JSONB and bytea columns. Switch to text and rename a column. | binary, text | **Sync**. Compare old and new rows including array lower bounds and zero bytes. Verify a later update and insert through the renamed column. |
+| ROUTE-14 | P0 | Specify the expected slots for managed migrations during fan-out. | owner, inactive, missing, unmatched, scoped, commit, rollback | Reject a missing or unmatched required destination, including a disconnect before commit. Preserve the correct requirements across savepoints. |
 
 ## Operations and recovery
 

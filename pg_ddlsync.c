@@ -213,6 +213,7 @@ typedef struct DDLCommand
 static bool ddlsync_enabled = true;
 static bool ddlsync_require_ready_slot = true;
 static bool ddlsync_require_ready_ddl = false;
+static char *ddlsync_required_ddl_slots;
 static bool ddlsync_allow_subscriber_ddl = false;
 static bool ddlsync_internal = false;
 static ProcessUtility_hook_type prev_ProcessUtility_hook = NULL;
@@ -2295,12 +2296,12 @@ find_walsnd_state_by_pid(pid_t target_pid, WalSndState *state_out)
 }
 
 /*
- * Verify that all pgoutput logical replication slots in the current database
- * are persistent, active, and streaming, and no new logical walsender in the
- * current database is in the pre-slot startup window.
+ * Verify that pgoutput slots are persistent, active and streaming. For
+ * explicitly scoped migrations an unlisted inactive slot can be ignored.
+ * Never accept a new sender in the pre-slot startup window.
  */
 static ReadyStream *
-ready_replication_streams(int *count)
+ready_replication_streams(int *count, List *required)
 {
 	ReadyStream *streams;
 	int			ready_slots = 0;
@@ -2337,6 +2338,9 @@ ready_replication_streams(int *count)
 
 		if (persistency != RS_PERSISTENT || active_proc == INVALID_PROC_NUMBER)
 		{
+			/* With explicit destinations, unrelated offline slots can wait. */
+			if (required && !str_list_member(required, sname))
+				continue;
 			strlcpy(unready_slot, sname, sizeof(unready_slot));
 			break;
 		}
@@ -2453,15 +2457,17 @@ stream_is_unfiltered(const ReadyStream *stream, List *table_pubs)
 
 /* A diagnostic may have no downstream route. Registration requires a match. */
 static bool
-check_replication_streams(List *table_pubs, bool require_match)
+check_replication_streams(List *table_pubs, bool require_match,
+						  List *required, List **observed)
 {
 	int			count;
-	ReadyStream *streams = ready_replication_streams(&count);
+	ReadyStream *streams = ready_replication_streams(&count, required);
+	List	   *matched = NIL;
 	bool		covered = false;
 	bool		complete = true;
 	int			i;
 
-	if (require_match && count == 0)
+	if (require_match && count == 0 && required == NIL)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("no ready logical replication slot found in database \"%s\"",
@@ -2482,6 +2488,8 @@ check_replication_streams(List *table_pubs, bool require_match)
 							NameStr(streams[i].slot), pub, DDLSYNC_PUBLICATION),
 					 errhint("Set streaming = off and add p_ddl to the same subscription. Wait for replication to resume and retry.")));
 		covered = true;
+		if (required || observed)
+			matched = lappend(matched, pstrdup(NameStr(streams[i].slot)));
 
 		/* Intentional filters are allowed at registration. */
 		if (!require_match && !stream_is_unfiltered(&streams[i], table_pubs))
@@ -2489,6 +2497,16 @@ check_replication_streams(List *table_pubs, bool require_match)
 	}
 
 	pfree(streams);
+	foreach_ptr(char, name, required)
+	{
+		if (!str_list_member(matched, name))
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("required logical replication slot \"%s\" has no matching stream", name),
+					 errhint("Check the slot and its subscription to p_ddl and a publication for this table.")));
+	}
+	if (observed)
+		*observed = required ? required : matched;
 	if (require_match && !covered)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
@@ -2513,7 +2531,7 @@ ddlsync_check_downstream(PG_FUNCTION_ARGS)
 
 	rel = table_open(relid, AccessShareLock);
 	pubs = relation_pubnames(relid, false);
-	covered = pubs != NIL && check_replication_streams(pubs, false);
+	covered = pubs != NIL && check_replication_streams(pubs, false, NIL, NULL);
 	table_close(rel, AccessShareLock);
 	PG_RETURN_BOOL(covered);
 }
@@ -2593,7 +2611,7 @@ send_registration(Oid relid, bool refresh)
 
 	validate_managed_table(rel);
 	if (ddlsync_require_ready_slot)
-		check_replication_streams(pubs, true);
+		check_replication_streams(pubs, true, NIL, NULL);
 
 	payload = build_register_payload(rel, schema, table);
 
@@ -3747,14 +3765,141 @@ capture_target(DDLCommand *cmd, Oid relid)
 	return managed_target(cmd, relid) && !subscriber_override(cmd, relid);
 }
 
+/*
+ * By default a migration may queue offline. A named list also enables
+ * checking, and makes an entirely missing destination observable.
+ */
+static bool
+check_ddl_slot_names(char **newval, void **extra, GucSource source)
+{
+	char	   *raw = pstrdup(*newval);
+	List	   *names;
+	bool		ok = SplitGUCList(raw, ',', &names);
+
+	if (**newval && names == NIL)
+		ok = false;
+	if (ok)
+	{
+		List	   *seen = NIL;
+
+		foreach_ptr(char, name, names)
+		{
+			if (!ReplicationSlotValidateName(name, false, DEBUG2) ||
+				str_list_member(seen, name))
+			{
+				ok = false;
+				break;
+			}
+			seen = lappend(seen, name);
+		}
+		list_free(seen);
+	}
+	if (!ok)
+		GUC_check_errdetail("Use distinct, comma-separated replication slot names.");
+	list_free(names);
+	pfree(raw);
+	return ok;
+}
+
+typedef struct MigrationRoute
+{
+	SubTransactionId subid;
+	List	   *pubs;
+	List	   *slots;
+	struct MigrationRoute *next;
+} MigrationRoute;
+
+static MigrationRoute *pending_routes;
+
+static bool
+same_names(List *left, List *right)
+{
+	ListCell   *a;
+	ListCell   *b;
+
+	if (list_length(left) != list_length(right))
+		return false;
+	forboth(a, left, b, right)
+	{
+		if (strcmp(lfirst(a), lfirst(b)) != 0)
+			return false;
+	}
+	return true;
+}
+
+/* The statement context and SET LOCAL values can disappear before COMMIT. */
+static void
+remember_route(List *pubs, List *slots)
+{
+	SubTransactionId subid = GetCurrentSubTransactionId();
+	MemoryContext old;
+	MigrationRoute *route;
+
+	/* Consecutive changes to one route need only one commit-time check. */
+	if (pending_routes && pending_routes->subid == subid &&
+		same_names(pubs, pending_routes->pubs) &&
+		same_names(slots, pending_routes->slots))
+		return;
+	old = MemoryContextSwitchTo(TopTransactionContext);
+	route = palloc0_object(MigrationRoute);
+	route->subid = subid;
+	foreach_ptr(char, pub, pubs)
+		route->pubs = lappend(route->pubs, pstrdup(pub));
+	foreach_ptr(char, slot, slots)
+		route->slots = lappend(route->slots, pstrdup(slot));
+	route->next = pending_routes;
+	pending_routes = route;
+	MemoryContextSwitchTo(old);
+}
+
+static void
+migration_subxact(SubXactEvent event, SubTransactionId subid,
+				  SubTransactionId parent, void *arg)
+{
+	MigrationRoute *r;
+
+	/* Entries for the innermost savepoint are contiguous at the head. */
+	if (event == SUBXACT_EVENT_ABORT_SUB)
+	{
+		while (pending_routes && pending_routes->subid == subid)
+			pending_routes = pending_routes->next;
+	}
+	else if (event == SUBXACT_EVENT_COMMIT_SUB)
+	{
+		for (r = pending_routes; r && r->subid == subid; r = r->next)
+			r->subid = parent;
+	}
+}
+
+static void
+migration_xact(XactEvent event, void *arg)
+{
+	if (event == XACT_EVENT_PRE_COMMIT || event == XACT_EVENT_PRE_PREPARE)
+	{
+		for (MigrationRoute *r = pending_routes; r; r = r->next)
+			check_replication_streams(r->pubs, true, r->slots, NULL);
+	}
+	else if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_ABORT ||
+			 event == XACT_EVENT_PREPARE)
+		pending_routes = NULL;	/* freed with TopTransactionContext */
+}
+
 /* Check once per local command, even for multi-action ALTER TABLE. */
 static List *
 migration_publications(Oid relid)
 {
 	List	   *pubs = relation_pubnames(relid, false);
 
-	if (ddlsync_require_ready_ddl)
-		check_replication_streams(pubs, true);
+	if (ddlsync_require_ready_ddl || ddlsync_required_ddl_slots[0])
+	{
+		List	   *required;
+		List	   *observed;
+
+		if (!SplitGUCList(pstrdup(ddlsync_required_ddl_slots), ',', &required))
+			elog(ERROR, "invalid pg_ddlsync.required_ddl_slots");
+		check_replication_streams(pubs, true, required, &observed);
+		remember_route(pubs, observed);
+	}
 	return pubs;
 }
 
@@ -3973,7 +4118,7 @@ check_publication_routes(DDLCommand *cmd)
 
 		/* A surviving publication must reach every affected stream. */
 		if (retained && !streams)
-			streams = ready_replication_streams(&count);
+			streams = ready_replication_streams(&count, NIL);
 		for (i = 0; i < count; i++)
 		{
 			const char *previous = common_publication(streams[i].pubs, route->names);
@@ -4628,12 +4773,19 @@ _PG_init(void)
 							 NULL, &ddlsync_require_ready_ddl, false, PGC_SUSET, 0,
 							 NULL, NULL, NULL);
 
+	DefineCustomStringVariable("pg_ddlsync.required_ddl_slots",
+							   "Require these logical replication slots to carry each managed migration.",
+							   NULL, &ddlsync_required_ddl_slots, "", PGC_SUSET, GUC_LIST_INPUT,
+							   check_ddl_slot_names, NULL, NULL);
+
 	DefineCustomBoolVariable("pg_ddlsync.allow_subscriber_ddl",
 							 "Allow forced local DDL modifications on replicated pg_ddlsync tables on a subscriber.",
 							 NULL, &ddlsync_allow_subscriber_ddl, false, PGC_SUSET, 0,
 							 NULL, NULL, NULL);
 
 	MarkGUCPrefixReserved("pg_ddlsync");
+	RegisterXactCallback(migration_xact, NULL);
+	RegisterSubXactCallback(migration_subxact, NULL);
 	prev_ProcessUtility_hook = ProcessUtility_hook;
 	ProcessUtility_hook = ddlsync_ProcessUtility;
 }

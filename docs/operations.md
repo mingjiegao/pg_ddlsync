@@ -35,9 +35,20 @@ By default a publisher can queue migrations while a subscriber is paused. To req
 SET pg_ddlsync.require_ready_ddl = on;
 ```
 
-With local capture enabled, the check runs before managed schema changes such as column additions, renames, index creation and table drops. It uses the registration rules. All current `pgoutput` slots in the database must be ready, even unrelated ones. At least one stream must carry a publication for the table and every matching stream must include `p_ddl`. Intentional publication filters are allowed. The check leaves ordinary DML, local settings, incoming replay and registration functions unchanged.
+With local capture enabled, the check runs before managed schema changes such as column additions, renames, index creation and table drops. Each matching stream must include `p_ddl`. Without an explicit list, all current `pgoutput` slots in the database must be ready, including unrelated ones. At least one stream must carry a publication for the table. A surviving stream can hide a destination that was already missing at statement start.
 
-This is a point-in-time check. A stream may disconnect later, and one remaining route can hide a missing destination. Compare the slot list against the expected subscribers. For a planned switch use native failover slots and verify each synchronized slot is persistent, valid and caught up before promotion. Fence the old writer and reconnect subscriptions to the promoted server. Verify delivery and schema parity at each hop.
+For a fan-out migration, give the publisher the expected slot names. Use the slots from the deployment inventory, including any that are currently absent. The names are logical replication slot names on the publisher. Subscription names may differ.
+
+```sql
+BEGIN;
+SET LOCAL pg_ddlsync.required_ddl_slots = 'shop, archive';
+ALTER TABLE public.orders ADD COLUMN qty integer DEFAULT 5;
+COMMIT;
+```
+
+A nonempty list enables the guard independently. Every listed slot must stream the channel and a business publication covering each changed table. Choose a separate list for a table with different destinations. Unlisted inactive slots may remain offline. Active streams still undergo publication checks. This setting does not change the registration or diagnostic functions.
+
+The publisher checks the destinations again before commit. Resetting a setting does not remove checks already scheduled in the transaction. Rolling back a savepoint removes its checks. A stream can still stop after the final check. These checks do not establish WAL continuity for a recreated slot or guarantee delivery. Ordinary DML, incoming replay and intentional publication filters are unaffected.
 
 If a required slot is missing, pause writes and migrations. A new slot starts at a new position. Channel history cannot recover the intervening data changes. Reconcile schema and rows or provision the subscriber again before resuming.
 
