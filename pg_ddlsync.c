@@ -30,6 +30,7 @@
 #include "catalog/pg_depend.h"
 #include "catalog/pg_enum.h"
 #include "catalog/pg_extension.h"
+#include "catalog/pg_index.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_namespace_d.h"
 #include "catalog/pg_proc.h"
@@ -963,6 +964,54 @@ contains_local_oid(Node *node, void *context)
 	return expression_tree_walker(node, contains_local_oid, context);
 }
 
+/* Use the catalog tree before planning can fold a regclass cast to a number. */
+static bool
+catalog_expr_has_local_oid(SysCacheIdentifier cache, HeapTuple tup, AttrNumber attnum)
+{
+	bool		isnull;
+	Datum		value = SysCacheGetAttr(cache, tup, attnum, &isnull);
+
+	return !isnull && contains_local_oid(stringToNode(TextDatumGetCString(value)), NULL);
+}
+
+static void
+check_constraint_expression(HeapTuple tup)
+{
+	Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(tup);
+
+	if (con->contype == CONSTRAINT_CHECK && con->conenforced &&
+		catalog_expr_has_local_oid(CONSTROID, tup, Anum_pg_constraint_conbin))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("check constraint \"%s\" depends on a node-local OID",
+						NameStr(con->conname)),
+				 errhint("Use a stable key or compare object references for equality.")));
+}
+
+static void
+check_published_index(Oid idxoid, const char *schema, const char *table)
+{
+	HeapTuple	tup = SearchSysCache1(INDEXRELID, ObjectIdGetDatum(idxoid));
+
+	if (!HeapTupleIsValid(tup))
+		elog(ERROR, "cache lookup failed for index %u", idxoid);
+	/* Bootstrap would turn an invalid index into a valid one on replay. */
+	if (!((Form_pg_index) GETSTRUCT(tup))->indisvalid)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("invalid index \"%s\" on table \"%s.%s\"",
+						get_rel_name(idxoid), schema, table),
+				 errhint("Rebuild or drop the index before registering or refreshing the table.")));
+	if (catalog_expr_has_local_oid(INDEXRELID, tup, Anum_pg_index_indexprs) ||
+		catalog_expr_has_local_oid(INDEXRELID, tup, Anum_pg_index_indpred))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("index \"%s\" on table \"%s.%s\" depends on a node-local OID",
+						get_rel_name(idxoid), schema, table),
+				 errhint("Use a stable key or compare object references for equality.")));
+	ReleaseSysCache(tup);
+}
+
 static void
 check_local_oid(Relation rel, Form_pg_attribute att, Node *expr)
 {
@@ -1742,6 +1791,7 @@ validate_managed_table(Relation rel)
 	{
 		Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(tup);
 
+		check_constraint_expression(tup);
 		if (con->contype == CONSTRAINT_FOREIGN ||
 			con->contype == CONSTRAINT_EXCLUSION ||
 			con->condeferrable)
@@ -2839,16 +2889,8 @@ send_registration(Oid relid, bool refresh)
 				 errhint("Add the table to a publication and ensure subscribers are ready before calling ddlsync.register_table().")));
 
 	validate_managed_table(rel);
-	/* Bootstrap would turn an invalid index into a valid one on replay. */
 	foreach_oid(idxoid, RelationGetIndexList(rel))
-	{
-		if (!get_index_isvalid(idxoid))
-			ereport(ERROR,
-					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-					 errmsg("invalid index \"%s\" on table \"%s.%s\"",
-							get_rel_name(idxoid), schema, table),
-					 errhint("Rebuild or drop the index before registering or refreshing the table.")));
-	}
+		check_published_index(idxoid, schema, table);
 	if (ddlsync_require_ready_slot)
 		check_replication_streams(pubs, true, NIL, NULL);
 
@@ -3819,6 +3861,7 @@ finish_alter_table(DDLCommand *command)
 		else
 			continue;
 
+		check_constraint_expression(tup);
 		if (con->contype == CONSTRAINT_NOTNULL)
 			emit_command(command, DDL_EXEC, sql);
 		else
@@ -4333,7 +4376,10 @@ finish_index(DDLCommand *cmd)
 		ours = TransactionIdIsCurrentTransactionId(HeapTupleHeaderGetXmin(tuple->t_data));
 		ReleaseSysCache(tuple);
 		if (ours)
+		{
+			check_published_index(idxoid, cmd->schema, cmd->table);
 			emit_command(cmd, DDL_EXEC, deparse_indexdef_safe(idxoid));
+		}
 	}
 }
 

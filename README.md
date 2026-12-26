@@ -270,6 +270,8 @@ Register a standalone heap table. A table created with `CREATE TABLE ... OF` has
 
 Registration and refresh reject invalid publisher indexes. A failed concurrent build can leave one behind. Rebuild it or remove it before retrying. Replaying its definition would create a valid index on the subscriber and could enforce uniqueness there alone.
 
+Enforced `CHECK` constraints, index expressions and partial index predicates also reject numeric casts of object references. The same two tables can have opposite OID order on different nodes. Use stable keys for ordering. Equality and inequality (`=` and `<>`) between two `regclass` references remain supported.
+
 Registration copies logical definitions. Physical placement and tuning, including table and constraint-index fill factors, can differ on each node. Moving a table or an index to another tablespace stays local.
 
 Use `ADD CONSTRAINT ... UNIQUE USING INDEX` or `PRIMARY KEY USING INDEX` to attach an existing unique index on both nodes. A multi-action `ALTER TABLE` can also reuse the name of a constraint removed by `DROP COLUMN`. Related type changes replay together before new generated columns, in either input order.

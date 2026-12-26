@@ -166,6 +166,47 @@ for my $node ($pub, $sub)
 		"1|f|t\n2|t|f\n3|t|f", 'VALUE-01.null-safe reference comparisons on ' . $node->name);
 }
 
+# The same pair of relation names sorts in opposite OID order.
+$pub->safe_psql('postgres', 'CREATE TABLE alpha(i int); CREATE TABLE beta(i int)');
+$sub->safe_psql('postgres', 'CREATE TABLE beta(i int); CREATE TABLE alpha(i int)');
+my $ordered = q{SELECT 'alpha'::regclass::oid < 'beta'::regclass::oid};
+isnt($pub->safe_psql('postgres', $ordered), $sub->safe_psql('postgres', $ordered),
+	'the local object ordering differs');
+$pub->safe_psql('postgres', q{
+CREATE TABLE edges(id int PRIMARY KEY, a regclass, b regclass, tag int);
+CREATE UNIQUE INDEX by_tag ON edges(tag) WHERE a::oid > b::oid;
+CREATE TABLE sorted(a regclass, b regclass, CHECK (a::oid < b::oid))});
+$before = $pub->safe_psql('postgres', $channel_count);
+for my $case (['index', 'edges'], ['constraint', 'sorted'])
+{
+	my ($key, $table) = @$case;
+	my ($rc, undef, $err) = $pub->psql('postgres', "SELECT ddlsync.register_table('$table')");
+	ok($rc && $err =~ /node-local OID/, "VALUE-02.$key rejects the existing definition")
+	  or BAIL_OUT("unexpected registration result for $table: $err");
+}
+is($pub->safe_psql('postgres', $channel_count), $before, 'no nonportable bootstrap event');
+$pub->safe_psql('postgres', q{
+DROP INDEX by_tag;
+SELECT ddlsync.register_table('edges');
+INSERT INTO edges VALUES (1,'alpha','beta',7)});
+$before = $pub->safe_psql('postgres', $channel_count);
+for my $case (
+	['predicate', 'CREATE UNIQUE INDEX by_tag ON edges(tag) WHERE a::oid > b::oid'],
+	['expression', q{CREATE INDEX by_tag ON edges((tag + 'alpha'::regclass::bigint))}],
+	['check', 'ALTER TABLE edges ADD CONSTRAINT ordered CHECK (a::oid < b::oid)'])
+{
+	my ($rc, undef, $err) = $pub->psql('postgres', $case->[1]);
+	ok($rc && $err =~ /node-local OID/, "VALUE-02.$case->[0] rejects numeric OIDs") or diag($err);
+}
+is($pub->safe_psql('postgres', $channel_count), $before, 'rejected rules emit no events');
+$pub->safe_psql('postgres', q{
+CREATE UNIQUE INDEX by_tag ON edges(tag) WHERE a = b;
+ALTER TABLE edges ADD CONSTRAINT ordered CHECK (a <> b);
+INSERT INTO edges VALUES (2,'alpha','beta',7)});
+$pub->wait_for_catchup('sub_rows');
+is($sub->safe_psql('postgres', 'SELECT * FROM edges ORDER BY id'),
+	"1|alpha|beta|7\n2|alpha|beta|7", 'VALUE-02.portable equality uses local references');
+
 $sub->stop;
 $pub->stop;
 done_testing();
