@@ -31,6 +31,7 @@ INSERT INTO orders VALUES (1, 10);
 INSERT INTO payments VALUES (1)});
 $pub->wait_for_catchup('ab');
 $relay->wait_for_catchup('bc');
+check_payment($sub, 'bc', 1);
 target('ALTER SUBSCRIPTION bc DISABLE');
 $relay->poll_query_until('postgres',
 	"SELECT NOT active FROM pg_replication_slots WHERE slot_name = 'bc'")

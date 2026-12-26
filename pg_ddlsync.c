@@ -53,11 +53,13 @@
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
+#include "nodes/nodeFuncs.h"
 #include "nodes/parsenodes.h"
 #include "nodes/primnodes.h"
 #include "optimizer/optimizer.h"
 #include "parser/parse_coerce.h"
 #include "parser/parse_collate.h"
+#include "parser/parse_type.h"
 #include "parser/parser.h"
 #include "replication/slot.h"
 #include "replication/walsender.h"
@@ -901,14 +903,82 @@ build_replica_identity_sql(Relation rel, const char *schema, const char *table)
 	return NULL;
 }
 
+/* Built-in reg* types have an implicit binary cast to oid. */
+static bool
+is_oid_alias(Oid type)
+{
+	type = getBaseType(type);
+	return type != INT4OID && type != OIDOID && IsBinaryCoercible(type, OIDOID);
+}
+
+/*
+ * Logical apply does not supply tableoid while computing stored columns.
+ * OID aliases such as regclass resolve by name on each node. Materializing
+ * their numeric value in a rewrite can silently produce different rows.
+ */
+static bool
+contains_local_oid(Node *node, void *context)
+{
+	Node	   *arg = NULL;
+
+	if (node == NULL)
+		return false;
+	if (IsA(node, Var))
+		return castNode(Var, node)->varattno == TableOidAttributeNumber;
+	if (IsA(node, OpExpr))
+	{
+		OpExpr    *op = castNode(OpExpr, node);
+
+		/* Reference equality uses implicit oid casts on both sides. */
+		if (op->opfuncid == F_OIDEQ || op->opfuncid == F_OIDNE)
+		{
+			Node	   *left = strip_implicit_coercions(linitial(op->args));
+			Node	   *right = strip_implicit_coercions(lsecond(op->args));
+
+			if (exprType(left) == exprType(right) && is_oid_alias(exprType(left)))
+				return contains_local_oid(left, context) || contains_local_oid(right, context);
+		}
+	}
+	else if (IsA(node, CoerceToDomain) || IsA(node, RelabelType))
+	{
+		Oid			base = getBaseType(exprType(node));
+
+		if (base == INT4OID || base == OIDOID)
+			arg = IsA(node, CoerceToDomain)
+				? (Node *) castNode(CoerceToDomain, node)->arg
+				: (Node *) castNode(RelabelType, node)->arg;
+	}
+	else if (IsA(node, FuncExpr) && castNode(FuncExpr, node)->funcid == F_INT8_OID)
+		arg = linitial(castNode(FuncExpr, node)->args);
+
+	if (arg && is_oid_alias(exprType(arg)))
+		return true;
+	return expression_tree_walker(node, contains_local_oid, context);
+}
+
+static void
+check_local_oid(Relation rel, Form_pg_attribute att, Node *expr)
+{
+	if (contains_local_oid(expr, NULL) &&
+		(att->attgenerated == ATTRIBUTE_GENERATED_STORED || !relation_is_empty(rel)))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("pg_ddlsync cannot compute column \"%s\" from a node-local OID",
+						NameStr(att->attname)),
+				 errhint("Use a stable key instead of tableoid or the numeric value of an object reference.")));
+}
+
 /* Resolve local OIDs to SQL names before comparing expressions across nodes. */
 static char *
 generation_expression(Relation rel, AttrNumber attnum)
 {
+	Form_pg_attribute att = TupleDescAttr(RelationGetDescr(rel), attnum - 1);
 	Node	   *expr = TupleDescGetDefault(RelationGetDescr(rel), attnum);
 
 	if (expr == NULL)
 		elog(ERROR, "missing generation expression for attribute %d", attnum);
+	if (att->attgenerated == ATTRIBUTE_GENERATED_STORED)
+		check_local_oid(rel, att, expr);
 	return deparse_catalog_expr(expr, rel);
 }
 
@@ -1635,7 +1705,7 @@ validate_managed_table(Relation rel)
 		relform->relpersistence != RELPERSISTENCE_PERMANENT ||
 		relform->relam != HEAP_TABLE_AM_OID ||
 		relform->relispartition ||
-		has_superclass(relid) || has_subclass(relid))
+		has_superclass(relid) || find_inheritance_children(relid, NoLock) != NIL)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("pg_ddlsync requires an ordinary permanent heap table without inheritance or partitioning")));
@@ -1649,6 +1719,16 @@ validate_managed_table(Relation rel)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("zero-column tables are not supported by pg_ddlsync")));
+
+	foreach_oid(seqid, getOwnedSequences(relid))
+	{
+		if (get_rel_persistence(seqid) != RELPERSISTENCE_PERMANENT)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("unlogged sequence \"%s\" owned by table \"%s.%s\" is not supported by pg_ddlsync",
+							get_rel_name(seqid), schema, table),
+					 errhint("Use ALTER SEQUENCE ... SET LOGGED before registration.")));
+	}
 
 	scan = begin_constraint_scan(relid);
 	while (HeapTupleIsValid(tup = systable_getnext(scan)))
@@ -1856,12 +1936,13 @@ format_comment_sql(const char *kind_sql, const char *comment)
  * Replicated rows don't advance the subscriber's identity sequence.  A new
  * bound can therefore reject its local counter even when the publisher did
  * not need RESTART.  In that case alone, restart at the resulting START.
- * Change only the local parse tree so each downstream makes its own check.
+ * Keep the forwarded event unchanged so each downstream checks its counter.
  */
 static void
 adjust_identity_bounds(Oid relid, AlterTableCmd *cmd)
 {
-	List	   *options = castNode(List, cmd->def);
+	bool		altertype = cmd->subtype == AT_AlterColumnType;
+	List	   *options = altertype ? NIL : castNode(List, cmd->def);
 	DefElem    *minval = find_defelem(options, "minvalue");
 	DefElem    *maxval = find_defelem(options, "maxvalue");
 	AttrNumber	attnum;
@@ -1872,14 +1953,15 @@ adjust_identity_bounds(Oid relid, AlterTableCmd *cmd)
 	bool		isnull;
 	int64		last;
 
-	if ((!minval && !maxval) || find_defelem(options, "restart"))
+	if (!altertype && ((!minval && !maxval) || find_defelem(options, "restart")))
 		return;
 
 	attnum = get_attnum(relid, cmd->name);
 	if (attnum <= 0)
 		return;
 	rel = table_open(relid, NoLock);
-	seqid = getIdentitySequence(rel, attnum, true);
+	seqid = TupleDescAttr(RelationGetDescr(rel), attnum - 1)->attidentity
+		? getIdentitySequence(rel, attnum, true) : InvalidOid;
 	table_close(rel, NoLock);
 	if (!OidIsValid(seqid))
 		return;
@@ -1891,8 +1973,22 @@ adjust_identity_bounds(Oid relid, AlterTableCmd *cmd)
 	if (isnull)
 		return;
 	last = DatumGetInt64(value);
-	if ((minval && minval->arg && last < defGetInt64(minval)) ||
-		(maxval && maxval->arg && last > defGetInt64(maxval)))
+	if (altertype)
+	{
+		ColumnDef  *def = castNode(ColumnDef, cmd->def);
+		Oid			typid = typenameTypeId(NULL, def->typeName);
+
+		if ((typid == INT2OID && (last < PG_INT16_MIN || last > PG_INT16_MAX)) ||
+			(typid == INT4OID && (last < PG_INT32_MIN || last > PG_INT32_MAX)))
+		{
+			/* Core alters the sequence type before any SET IDENTITY runs. */
+			LockRelationOid(seqid, AccessExclusiveLock);
+			ResetSequence(seqid);
+			CommandCounterIncrement();
+		}
+	}
+	else if ((minval && minval->arg && last < defGetInt64(minval)) ||
+			 (maxval && maxval->arg && last > defGetInt64(maxval)))
 		cmd->def = (Node *) lappend(options, makeDefElem("restart", NULL, -1));
 }
 
@@ -2123,7 +2219,7 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 		{
 			foreach_node(AlterTableCmd, cmd, castNode(AlterTableStmt, raw->stmt)->cmds)
 			{
-				if (cmd->subtype == AT_SetIdentity)
+				if (cmd->subtype == AT_SetIdentity || cmd->subtype == AT_AlterColumnType)
 					adjust_identity_bounds(relid, cmd);
 			}
 		}
@@ -2736,6 +2832,16 @@ send_registration(Oid relid, bool refresh)
 				 errhint("Add the table to a publication and ensure subscribers are ready before calling ddlsync.register_table().")));
 
 	validate_managed_table(rel);
+	/* Bootstrap would turn an invalid index into a valid one on replay. */
+	foreach_oid(idxoid, RelationGetIndexList(rel))
+	{
+		if (!get_index_isvalid(idxoid))
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("invalid index \"%s\" on table \"%s.%s\"",
+							get_rel_name(idxoid), schema, table),
+					 errhint("Rebuild or drop the index before registering or refreshing the table.")));
+	}
 	if (ddlsync_require_ready_slot)
 		check_replication_streams(pubs, true, NIL, NULL);
 
@@ -3136,10 +3242,8 @@ find_managed_rel_in_schema(List *managed_relids, Oid nspoid)
 
 /* A standalone RESTART only changes sequence state. */
 static bool
-identity_restart_only(AlterTableCmd *cmd)
+sequence_restart_only(List *options)
 {
-	List	   *options = castNode(List, cmd->def);
-
 	return list_length(options) == 1 && find_defelem(options, "restart");
 }
 
@@ -3285,7 +3389,7 @@ validate_alter_table_cmds_pre(AlterTableStmt *alter, Oid relid)
 				break;
 
 			case AT_SetIdentity:
-				if (identity_restart_only(cmd))
+				if (sequence_restart_only(castNode(List, cmd->def)))
 					break;
 				pg_fallthrough;
 			case AT_AddIdentity:
@@ -3444,6 +3548,9 @@ check_column_rewrite(Relation rel, TupleDesc old_desc, Form_pg_attribute att)
 		assign_expr_collations(NULL, expr);
 	}
 
+	/* An existing stored column can itself be converted to a numeric type. */
+	if (!att->attgenerated || att->attnum <= old_desc->natts)
+		check_local_oid(rel, att, expr);
 	if (expr != NULL && contain_mutable_functions_after_planning((Expr *) expr) &&
 		!relation_is_empty(rel))
 		ereport(ERROR,
@@ -3495,25 +3602,15 @@ finish_alter_table(DDLCommand *command)
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("zero-column tables are not supported by pg_ddlsync")));
 
-	/* Phase 1: Explicit constraint drops and pending index attachments. */
+	/*
+	 * Keep core's AT_PASS_DROP order, including DROP IDENTITY before
+	 * dropping a named NOT NULL. Collect later actions in the same pass.
+	 */
 	foreach(lc, alter->cmds)
 	{
 		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
 
-		if (cmd->subtype == AT_DropConstraint)
-		{
-			dropped_cons = lappend(dropped_cons, pstrdup(cmd->name));
-			if (str_list_member(pre->connames, cmd->name))
-			{
-				char	   *sql = psprintf("ALTER TABLE ONLY %s.%s DROP CONSTRAINT %s RESTRICT",
-										   quote_identifier(schema),
-										   quote_identifier(table),
-										   quote_identifier(cmd->name));
-
-				emit_command(command, DDL_EXEC, sql);
-			}
-		}
-		else if (cmd->subtype == AT_AddConstraint)
+		if (cmd->subtype == AT_AddConstraint)
 		{
 			Constraint *spec = castNode(Constraint, cmd->def);
 
@@ -3538,15 +3635,22 @@ finish_alter_table(DDLCommand *command)
 		}
 		else if (cmd->subtype == AT_ReplicaIdentity)
 			has_ri = true;
-	}
+		else if (cmd->subtype == AT_DropConstraint)
+		{
+			dropped_cons = lappend(dropped_cons, pstrdup(cmd->name));
+			if (str_list_member(pre->connames, cmd->name))
+			{
+				char	   *sql = psprintf("ALTER TABLE ONLY %s.%s DROP CONSTRAINT %s%s RESTRICT",
+										   quote_identifier(schema),
+										   quote_identifier(table),
+										   cmd->missing_ok ? "IF EXISTS " : "",
+										   quote_identifier(cmd->name));
 
-	/* Phase 2: Emit drops and collect type changes. */
-	foreach(lc, alter->cmds)
-	{
-		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
-
-		if (cmd->subtype == AT_DropColumn &&
-			SPI_fnumber(pre->desc, cmd->name) > 0)
+				emit_command(command, DDL_EXEC, sql);
+			}
+		}
+		else if (cmd->subtype == AT_DropColumn &&
+				 SPI_fnumber(pre->desc, cmd->name) > 0)
 		{
 			char	   *sql = psprintf("ALTER TABLE ONLY %s.%s DROP COLUMN %s RESTRICT",
 									   quote_identifier(schema),
@@ -3615,7 +3719,7 @@ finish_alter_table(DDLCommand *command)
 	}
 
 	/*
-	 * Phase 3: PostgreSQL rebuilds shared constraints after all type changes
+	 * PostgreSQL rebuilds shared constraints after all type changes
 	 * and resolves new generated columns against the resulting types.
 	 */
 	if (type_sql)
@@ -3721,7 +3825,7 @@ finish_alter_table(DDLCommand *command)
 	}
 	end_catalog_scan(scan);
 
-	/* Phase 4: SET DEFAULT, ADD/SET IDENTITY */
+	/* SET DEFAULT, ADD/SET IDENTITY */
 	foreach(lc, alter->cmds)
 	{
 		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
@@ -3741,7 +3845,7 @@ finish_alter_table(DDLCommand *command)
 		}
 		else if ((cmd->subtype == AT_AddIdentity &&
 				  !str_list_member(pre->ident_colnames, cmd->name)) ||
-				 (cmd->subtype == AT_SetIdentity && !identity_restart_only(cmd)))
+				 (cmd->subtype == AT_SetIdentity && !sequence_restart_only(castNode(List, cmd->def))))
 		{
 			AttrNumber	attnum = get_attnum(relid, cmd->name);
 			Form_pg_attribute att = TupleDescAttr(desc, attnum - 1);
@@ -3759,11 +3863,11 @@ finish_alter_table(DDLCommand *command)
 		}
 	}
 
-	/* Phase 5: Add or validate the remaining constraints. */
+	/* Add or validate the remaining constraints. */
 	foreach(lc, other_constraints)
 		emit_command(command, DDL_EXEC, lfirst(lc));
 
-	/* Phase 6: REPLICA IDENTITY */
+	/* REPLICA IDENTITY */
 	if (has_ri)
 	{
 		char	   *sql = build_replica_identity_sql(rel, schema, table);
@@ -4115,9 +4219,55 @@ check_inheritance_peers(DDLCommand *cmd)
 		Oid			oid = RangeVarGetRelid(peer, NoLock, true);
 
 		if (managed_target(cmd, oid) &&
-			(get_rel_relispartition(oid) || has_subclass(oid)) &&
+			(get_rel_relispartition(oid) || find_inheritance_children(oid, NoLock) != NIL) &&
 			!subscriber_override(cmd, oid))
 			ereport_unsupported_managed_ddl(oid);
+	}
+}
+
+/*
+ * An owned sequence is part of the table definition. Independent sequence
+ * DDL would leave later defaults or name reuse pointing at different objects.
+ */
+static void
+check_sequence_table(DDLCommand *cmd, Oid relid)
+{
+	if (capture_target(cmd, relid))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot change a sequence independently of pg_ddlsync registered table \"%s.%s\"",
+						get_namespace_name(get_rel_namespace(relid)), get_rel_name(relid)),
+				 errhint("Use ALTER TABLE for identity options. Make other structural sequence changes before registration.")));
+}
+
+static void
+check_sequence_owner(DDLCommand *cmd, Oid seqid)
+{
+	Oid			owner;
+	int32		attnum;
+
+	if (OidIsValid(seqid) && get_rel_relkind(seqid) == RELKIND_SEQUENCE &&
+		(sequenceIsOwned(seqid, DEPENDENCY_AUTO, &owner, &attnum) ||
+		 sequenceIsOwned(seqid, DEPENDENCY_INTERNAL, &owner, &attnum)))
+	{
+		LockRelationOid(owner, AccessShareLock);
+		check_sequence_table(cmd, owner);
+	}
+}
+
+/* OWNED BY can also introduce a link from a previously unrelated sequence. */
+static void
+check_owned_by(DDLCommand *cmd, List *options)
+{
+	DefElem    *opt = find_defelem(options, "owned_by");
+	List	   *names = opt ? castNode(List, opt->arg) : NIL;
+
+	if (list_length(names) > 1)
+	{
+		List	   *relname = list_copy_head(names, list_length(names) - 1);
+		RangeVar   *table = makeRangeVarFromNameList(relname);
+
+		check_sequence_table(cmd, RangeVarGetRelid(table, AccessShareLock, true));
 	}
 }
 
@@ -4131,6 +4281,14 @@ prepare_alter_table(DDLCommand *cmd, AlterTableStmt *alter)
 
 	if (!OidIsValid(relid))
 		return;
+	/* Both ALTER SEQUENCE and ALTER TABLE accept SET UNLOGGED. */
+	if (get_rel_relkind(relid) == RELKIND_SEQUENCE)
+	{
+		foreach_node(AlterTableCmd, subcmd, alter->cmds)
+			if (subcmd->subtype == AT_SetUnLogged)
+				check_sequence_owner(cmd, relid);
+		return;
+	}
 	if (!capture_target(cmd, relid))
 	{
 		if (alter->objtype != OBJECT_TABLE && alter->objtype != OBJECT_FOREIGN_TABLE)
@@ -4354,6 +4512,7 @@ prepare_rename(DDLCommand *cmd, RenameStmt *r)
 	if (r->relation == NULL)
 		return;
 	relid = lock_rename_target(r, &cmd->subname);
+	check_sequence_owner(cmd, relid);
 	if (!capture_target(cmd, relid))
 		return;
 	if (r->renameType != OBJECT_TABLE &&
@@ -4418,6 +4577,12 @@ guard_cascade(ObjectAccessType access, Oid classid, Oid objid,
 static bool
 is_cascading_drop(Node *stmt)
 {
+	if (IsA(stmt, AlterTableStmt))
+	{
+		foreach_node(AlterTableCmd, cmd, castNode(AlterTableStmt, stmt)->cmds)
+			if (cmd->behavior == DROP_CASCADE)
+				return true;
+	}
 	if (IsA(stmt, DropOwnedStmt))
 		return castNode(DropOwnedStmt, stmt)->behavior == DROP_CASCADE;
 	if (IsA(stmt, DropStmt))
@@ -4522,6 +4687,16 @@ prepare_drop(DDLCommand *cmd, DropStmt *drop)
 	if (drop->removeType == OBJECT_TABLE || drop->removeType == OBJECT_INDEX)
 	{
 		prepare_drop_relation(cmd, drop);
+		return;
+	}
+	if (drop->removeType == OBJECT_SEQUENCE)
+	{
+		foreach(lc, drop->objects)
+		{
+			RangeVar   *rv = makeRangeVarFromNameList(lfirst(lc));
+
+			check_sequence_owner(cmd, lock_ddl_target(rv, false, AccessExclusiveLock, true));
+		}
 		return;
 	}
 	if (drop->removeType == OBJECT_SCHEMA)
@@ -4789,6 +4964,31 @@ prepare_utility(DDLCommand *cmd, Node *stmt)
 		case T_TruncateStmt:
 			check_truncate(cmd, castNode(TruncateStmt, stmt));
 			break;
+		case T_CreateSeqStmt:
+			{
+				CreateSeqStmt *seq = castNode(CreateSeqStmt, stmt);
+
+				if (!seq->if_not_exists ||
+					!OidIsValid(get_relname_relid(seq->sequence->relname,
+												 RangeVarGetCreationNamespace(seq->sequence))))
+					check_owned_by(cmd, seq->options);
+				break;
+			}
+		case T_AlterSeqStmt:
+			{
+				AlterSeqStmt *seq = castNode(AlterSeqStmt, stmt);
+				Oid			seqid;
+
+				if (sequence_restart_only(seq->options))
+					break;
+				seqid = lock_ddl_target(seq->sequence, false, ShareRowExclusiveLock, false);
+				if (OidIsValid(seqid))
+				{
+					check_sequence_owner(cmd, seqid);
+					check_owned_by(cmd, seq->options);
+				}
+				break;
+			}
 		case T_CreateStmt:
 		case T_CreateForeignTableStmt:
 			cmd->inheritance_peers = ((CreateStmt *) stmt)->inhRelations;
@@ -4901,7 +5101,7 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 		}
 	}
 
-	/* Install the object hook only while core processes DROP CASCADE. */
+	/* Install the object hook only while core processes cascading drops. */
 	if (cmd.stmt && !cascade_command && is_cascading_drop(cmd.stmt))
 	{
 		cascade_command = &cmd;

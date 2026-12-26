@@ -104,6 +104,54 @@ is($sub->safe_psql('postgres', $rewritten_row),
 	$pub->safe_psql('postgres', $rewritten_row),
 	'historical row values match after widening');
 
+# A local object identifier need not have the same value on another node.
+$sub->safe_psql('postgres', 'CREATE TABLE local_only(id int)');
+$_->safe_psql('postgres', 'CREATE DOMAIN local_number AS oid') for ($pub, $sub);
+$pub->safe_psql('postgres', q{
+CREATE TABLE bad_source(id int, ok bool GENERATED ALWAYS AS (tableoid <> 0) STORED);
+CREATE TABLE refs(id int PRIMARY KEY, src regclass, mirror regclass GENERATED ALWAYS AS (src) STORED,
+    ok bool GENERATED ALWAYS AS (id > 0) STORED);
+SELECT ddlsync.register_table('refs');
+ALTER TABLE refs ADD COLUMN ref regclass DEFAULT 'refs';
+INSERT INTO refs (id,src) VALUES (1,'refs')});
+$pub->wait_for_catchup('sub_rows');
+my $oid = q{SELECT 'refs'::regclass::oid};
+isnt($pub->safe_psql('postgres', $oid), $sub->safe_psql('postgres', $oid),
+	'the same name has distinct local identifiers');
+$before = $pub->safe_psql('postgres', $channel_count);
+for my $case (
+	['register', "SELECT ddlsync.register_table('bad_source')"],
+	['add', 'ALTER TABLE refs ADD COLUMN seen bool GENERATED ALWAYS AS (tableoid <> 0) STORED'],
+	['replace', 'ALTER TABLE refs ALTER ok SET EXPRESSION AS (tableoid <> 0)'],
+	['generated', 'ALTER TABLE refs ADD COLUMN n int GENERATED ALWAYS AS (src::int) STORED'],
+	['backfill', q{ALTER TABLE refs ADD COLUMN qty int, ADD COLUMN n bigint DEFAULT 'refs'::regclass::bigint}],
+	['numeric', q{ALTER TABLE refs ADD COLUMN n oid DEFAULT 'refs'::regclass}],
+	['nested', q{ALTER TABLE refs ADD COLUMN n int DEFAULT 1 + 'refs'::regclass::int}],
+	['domain', q{ALTER TABLE refs ADD COLUMN n local_number DEFAULT 'refs'::regclass}],
+	['stored', 'ALTER TABLE refs ALTER mirror TYPE bigint'],
+	['convert', 'ALTER TABLE refs ALTER ref TYPE bigint'])
+{
+	my ($key, $sql) = @$case;
+	my ($rc, undef, $err) = $pub->psql('postgres', "\\set VERBOSITY verbose\n$sql");
+	ok($rc && $err =~ /0A000:.*node-local.*OID/, "VALUE-01.$key identifies a nonportable expression")
+	  or diag($err);
+}
+is($pub->safe_psql('postgres', $channel_count), $before, 'no local OID rewrite emits an event');
+is($pub->safe_psql('postgres', q{SELECT count(*) FROM ddlsync.managed_tables
+WHERE relid='bad_source'::regclass}), '0', 'failed registration leaves no entry');
+$pub->safe_psql('postgres', q{
+ALTER TABLE refs ADD COLUMN qty int DEFAULT 3;
+ALTER TABLE refs ADD COLUMN same_ref bool GENERATED ALWAYS AS (src = 'refs'::regclass) STORED;
+ALTER TABLE refs ALTER ok SET EXPRESSION AS (id > 1);
+INSERT INTO refs (id,src) VALUES (2,'pg_class')});
+$pub->wait_for_catchup('sub_rows');
+for my $node ($pub, $sub)
+{
+	is($node->safe_psql('postgres', 'SELECT * FROM refs ORDER BY id'),
+		"1|refs|refs|f|refs|3|t\n2|pg_class|pg_class|t|refs|3|f",
+		'VALUE-01.portable object names and generated values on ' . $node->name);
+}
+
 $sub->stop;
 $pub->stop;
 done_testing();

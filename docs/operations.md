@@ -183,11 +183,13 @@ For A → B → C, run these checks for A → B and again for B → C, using B's
 
 When registration creates a table, it preserves owned sequences and the current column defaults. You can rename a `serial` sequence or change or drop the default before registration. After registration, both `DROP DEFAULT` and `SET DEFAULT NULL` follow the resulting PostgreSQL definition.
 
+Owned sequences must be logged before registration. Once a table is registered, use `ALTER TABLE ... ALTER COLUMN` to change identity settings. Direct renames, drops, definition changes and changes of ownership for its sequences are rejected. This includes attaching a new sequence with `OWNED BY`. A standalone `ALTER SEQUENCE ... RESTART` still changes only the local counter.
+
 A table created with `LIKE ... INCLUDING DEFAULTS` or `INCLUDING ALL` can still reference the template's `serial` sequence. Create that sequence under the same qualified name on every subscriber before registering the copy.
 
 The [schema report](#compare-definitions) compares the identity mode, start, increment, minimum, maximum, cache and cycle settings. These settings replicate when registration creates a table and when you use `ALTER TABLE ... ALTER COLUMN` to add or change an identity. For tables already present on both nodes, compare the definitions before registration. Registration does not repair earlier differences.
 
-Replicated rows carry their assigned IDs. They do not advance the local sequence. The extension leaves `RESTART` and live counters local. If a new identity bound excludes the subscriber's current counter, PostgreSQL needs a valid value to apply the change. In that case the subscriber restarts at the new definition's start value. Check sequence positions before allowing local inserts after a failover.
+Replicated rows carry their assigned IDs. They do not advance the local sequence. The extension leaves `RESTART` and live counters local. If a new identity bound, including one imposed by narrowing the column type, excludes the subscriber's current counter, PostgreSQL needs a valid value to apply the change. In that case the subscriber restarts at the new definition's start value. Check sequence positions before allowing local inserts after a failover.
 
 ### Switch writers on PostgreSQL 19
 

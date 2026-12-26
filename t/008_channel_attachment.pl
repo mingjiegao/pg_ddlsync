@@ -5,6 +5,7 @@ use strict;
 use warnings FATAL => 'all';
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
+use t::DDLSync qw(wait_ready wait_channel);
 use Test::More;
 
 my $pub = PostgreSQL::Test::Cluster->new('pub');
@@ -29,7 +30,7 @@ $sub->safe_psql(
 CREATE SUBSCRIPTION sub_biz CONNECTION '$connstr'
     PUBLICATION p_biz WITH (streaming = off);
 });
-$sub->wait_for_subscription_sync($pub, 'sub_biz');
+wait_ready($pub, $sub, 'sub_biz');
 
 is($sub->safe_psql('postgres', 'SELECT id FROM orders'), '0',
 	'native initial copy includes the historical order');
@@ -64,20 +65,13 @@ for my $action ('ADD', 'SET')
 	if ($ret == 0)
 	{
 		$sub->safe_psql('postgres', 'ALTER SUBSCRIPTION sub_biz DROP PUBLICATION p_ddl');
-		$sub->wait_for_subscription_sync($pub, 'sub_biz');
+		wait_ready($pub, $sub, 'sub_biz');
 	}
 
 	# Retry with the default refresh. The second attachment also exercises a
 	# channel containing historical rows from the first registration.
 	$sub->safe_psql('postgres', $attach);
-	$sub->wait_for_subscription_sync($pub, 'sub_biz');
-	# The previous sender can still be caught up while the worker restarts.
-	$pub->poll_query_until('postgres', q{
-SELECT EXISTS (
-    SELECT FROM pg_stat_replication r JOIN pg_stat_activity a USING (pid)
-    WHERE r.application_name = 'sub_biz' AND r.state = 'streaming'
-      AND a.query LIKE '%p_ddl%')})
-	  or die 'the new sender did not start streaming p_ddl';
+	wait_channel($pub, $sub, 'sub_biz');
 	is($sub->safe_psql('postgres', $mapping),
 		"ddlsync.ddl_channel|r\norders|r", "$action makes the channel READY");
 
@@ -108,7 +102,7 @@ COMMIT;
 	$pub->safe_psql('postgres', "SELECT ddlsync.unregister_table('orders')");
 	$pub->wait_for_catchup('sub_biz');
 	$sub->safe_psql('postgres', 'ALTER SUBSCRIPTION sub_biz DROP PUBLICATION p_ddl');
-	$sub->wait_for_subscription_sync($pub, 'sub_biz');
+	wait_ready($pub, $sub, 'sub_biz');
 }
 
 $sub->stop;

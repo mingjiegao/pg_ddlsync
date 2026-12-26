@@ -13,6 +13,7 @@ use strict;
 use warnings FATAL => 'all';
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
+use t::DDLSync qw(wait_channel);
 use Test::More;
 
 sub init_ddlsync_node
@@ -114,7 +115,7 @@ $node_sub->safe_psql('postgres',
 	"ALTER SUBSCRIPTION sub_fail SET (streaming = off)");
 $node_sub->safe_psql('postgres',
 	"ALTER SUBSCRIPTION sub_fail ADD PUBLICATION p_ddl");
-$node_pub->wait_for_catchup('sub_fail');
+wait_channel($node_pub, $node_sub, 'sub_fail');
 
 expect_psql_error(
 	$node_sub,

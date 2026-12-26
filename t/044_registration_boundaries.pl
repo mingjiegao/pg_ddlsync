@@ -117,6 +117,26 @@ publish('ALTER TABLE regions DETACH PARTITION pending CONCURRENTLY');
 is(publish(q{SELECT relispartition FROM pg_class WHERE oid='pending'::regclass}),
 	'f', 'BOUND-02.concurrent native concurrent detach completes');
 
+# relhassubclass can remain true after the last child leaves.
+publish(q{
+CREATE TABLE former(id int PRIMARY KEY);
+CREATE TABLE child_one() INHERITS (former);
+CREATE TABLE child_two() INHERITS (former);
+DROP TABLE child_one});
+rejected('BOUND-05.remaining', "SELECT ddlsync.register_table('former')",
+	qr/without inheritance or partitioning/);
+publish(q{
+ALTER TABLE child_two NO INHERIT former;
+SELECT ddlsync.register_table('former');
+CREATE TABLE IF NOT EXISTS child_two() INHERITS (former);
+ALTER TABLE former ADD COLUMN qty int DEFAULT 3;
+ALTER TABLE child_two ADD COLUMN qty int;
+INSERT INTO former VALUES (1)});
+$pub->wait_for_catchup('bounds');
+is(target('TABLE former'), '1|3', 'BOUND-05.detached former parent registers immediately');
+rejected('BOUND-05.relink', 'ALTER TABLE child_two INHERIT former',
+	qr/unsupported DDL.*former/);
+
 # Hold a snapshot that has seen the partition. The first detach phase
 # commits, then the second waits for the reader and can be interrupted.
 publish('ALTER TABLE regions ATTACH PARTITION pending FOR VALUES FROM (1) TO (10)');
@@ -231,6 +251,41 @@ SELECT to_regclass('by_bucket') IS NOT NULL, count(*) FROM pg_constraint
 WHERE conrelid='sales'::regclass AND contype='c'}),
 		"1|8|open|9|kept\n2|8|closed|9|kept\n3|10\nt|1",
 		'dependencies and subsequent changes on ' . $n->name);
+}
+
+# Dropping an unregistered column or key can remove a registered default.
+my $donor = 'CREATE TABLE donor(id serial, k int CONSTRAINT donor_key UNIQUE)';
+target($donor);
+publish(qq{
+$donor;
+CREATE TABLE receipts(id int PRIMARY KEY DEFAULT nextval('donor_id_seq'),
+    src regclass DEFAULT 'donor_key');
+SELECT ddlsync.register_table('receipts')});
+$pub->wait_for_catchup('bounds');
+$before = publish($events);
+rejected('BOUND-06.column', 'ALTER TABLE donor DROP COLUMN id CASCADE',
+	qr/unsupported DDL.*receipts/);
+rejected('BOUND-06.key', 'ALTER TABLE donor DROP CONSTRAINT donor_key CASCADE',
+	qr/unsupported DDL.*receipts/);
+is(publish($events), $before, 'indirect ALTER drops emit no events');
+($rc, undef, $err) = $sub->psql('postgres', 'ALTER TABLE donor DROP COLUMN id CASCADE');
+isnt($rc, 0, 'subscriber cannot indirectly drop a managed default');
+like($err, qr/cannot locally modify.*receipts/, 'BOUND-06.target identifies the affected table');
+publish(q{
+CREATE TABLE scratch(id serial);
+CREATE TABLE scratch_ref(id int DEFAULT nextval('scratch_id_seq'));
+ALTER TABLE scratch DROP COLUMN id CASCADE;
+ALTER TABLE receipts ADD COLUMN qty int DEFAULT 4;
+INSERT INTO receipts DEFAULT VALUES});
+is(publish(q{SELECT atthasdef FROM pg_attribute
+WHERE attrelid='scratch_ref'::regclass AND attname='id'}),
+	'f', 'BOUND-06.local unrelated cascade still removes a local default');
+$pub->wait_for_catchup('bounds');
+for my $n ($pub, $sub)
+{
+	is($n->safe_psql('postgres', q{
+SELECT count(*) FROM pg_attrdef WHERE adrelid='receipts'::regclass;
+TABLE receipts}), "3\n1|donor_key|4", 'defaults and later writes on ' . $n->name);
 }
 
 $sub->stop;

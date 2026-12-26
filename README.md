@@ -137,8 +137,10 @@ SET LOCAL statement_timeout = '30s';
 DO $$
 BEGIN
     LOOP
-        IF EXISTS (SELECT FROM ddlsync.managed_tables
-                   WHERE relid = to_regclass('app.vip_orders')) THEN
+        IF EXISTS (SELECT FROM ddlsync.managed_tables m
+                   JOIN pg_class c ON c.oid = m.relid
+                   JOIN pg_namespace n ON n.oid = c.relnamespace
+                   WHERE n.nspname = 'app' AND c.relname = 'vip_orders') THEN
             EXIT WHEN (SELECT count(*) = 2 FROM app.vip_orders);
         END IF;
         PERFORM pg_sleep(0.2);
@@ -264,7 +266,9 @@ You can change or remove a `serial` default before registration and use `SET DEF
 
 Register a standalone heap table. A table created with `CREATE TABLE ... OF` has a dependency on a composite type that registration cannot reproduce. Use an ordinary table on both nodes. If the binding is no longer needed, detach it with `ALTER TABLE ... NOT OF` before registration. A composite **column** is supported when its type exists on both nodes. Registered tables cannot become partitions or inheritance parents or children, even inside `CREATE SCHEMA`.
 
-`DROP ... CASCADE` cannot remove a registered column, default, constraint or index indirectly. Drop or replace the dependent objects explicitly on the publisher first. Wait for subscribers to catch up before removing the shared type or function on each node.
+`DROP ... CASCADE` cannot remove a registered column, default, constraint or index indirectly. This also applies to an unregistered table's column or constraint if dropping it would remove a registered default. Drop or replace the dependent objects explicitly on the publisher first. Wait for subscribers to catch up before removing the shared type or function on each node.
+
+Registration and refresh reject invalid publisher indexes. A failed concurrent build can leave one behind. Rebuild it or remove it before retrying. Replaying its definition would create a valid index on the subscriber and could enforce uniqueness there alone.
 
 Registration copies logical definitions. Physical placement and tuning, including table and constraint-index fill factors, can differ on each node. Moving a table or an index to another tablespace stays local.
 
@@ -275,6 +279,8 @@ Use separate statements in one transaction to drop and recreate the same column 
 Use one pair of brackets for array columns, such as `integer[]`. PostgreSQL still accepts multidimensional values. Registration and migrations reject declarations like `integer[][]`. Arrays inferred by `LIKE` or `CREATE TABLE AS` can have zero declared dimensions and need an explicit declaration before registration. Check the [schema report](docs/operations.md#compare-definitions) and use the actual element type, for example `ALTER TABLE orders ALTER COLUMN cells TYPE integer[]`.
 
 On a registered table with existing rows, `ADD COLUMN` backfills and implicit `ALTER COLUMN ... TYPE` conversions must be immutable. Both nodes evaluate these expressions independently. For example, `DEFAULT now()` can produce different timestamps, and converting `date` to `timestamptz` depends on the session time zone. The check includes defaults inherited from domains.
+
+Stored generated columns cannot depend on `tableoid`. Logical apply can compute the value before it knows the row's table OID. Stored expressions and backfills on populated tables also reject numeric casts of object references such as `'orders'::regclass::bigint`. Each node resolves the name to its own OID. Use a business key or keep the reference as `regclass` with [compatible text replication](./docs/operations.md). Check existing rows separately after changing a formula.
 
 To use a time-dependent default for future inserts only, add a nullable column first and then use `ALTER COLUMN ... SET DEFAULT now()`. On an empty table you can specify the default directly.
 

@@ -129,6 +129,37 @@ is($sub->safe_psql('postgres', $counter), '122|f',
 is($sub->safe_psql('postgres', 'SELECT * FROM ranges ORDER BY id'),
 	"120\n125\n126", 'all writes after bound changes arrive');
 
+$_->safe_psql('postgres', 'CREATE DOMAIN small_count AS smallint') for ($pub, $sub);
+migrate('ID-04.live set distinct local counters', q{
+CREATE TABLE limits (
+    id bigint GENERATED ALWAYS AS IDENTITY (START WITH 5000000000) PRIMARY KEY,
+    falling int GENERATED ALWAYS AS IDENTITY (INCREMENT BY -2 START WITH -40000),
+    spare int GENERATED ALWAYS AS IDENTITY (START WITH 32767),
+    qty int DEFAULT 7);
+SELECT ddlsync.register_table('limits');
+ALTER TABLE limits
+    ALTER id SET START WITH 10 RESTART WITH 25,
+    ALTER falling SET START WITH -10 RESTART WITH -25,
+    ALTER spare SET START WITH 100 RESTART WITH 125;
+INSERT INTO limits DEFAULT VALUES;
+}, 'limits');
+$sub->safe_psql('postgres', q{SELECT nextval('limits_spare_seq')});
+my $counters = q{
+SELECT last_value, is_called FROM limits_id_seq;
+SELECT last_value, is_called FROM limits_falling_seq;
+SELECT last_value, is_called FROM limits_spare_seq};
+is($sub->safe_psql('postgres', $counters), "5000000000|f\n-40000|f\n32767|t",
+	'ID-04.live publisher restarts leave subscriber counters independent');
+migrate('ID-04.live narrow identity types and a plain column', q{
+ALTER TABLE limits ALTER id TYPE pg_catalog.int4, ALTER falling TYPE int2,
+    ALTER spare TYPE smallint, ALTER qty TYPE small_count;
+INSERT INTO limits DEFAULT VALUES;
+}, 'limits');
+is($sub->safe_psql('postgres', $counters), "10|f\n-10|f\n32767|t",
+	'ID-04.live only out-of-range counters restart at the local START');
+is($sub->safe_psql('postgres', 'SELECT * FROM limits ORDER BY id'),
+	"25|-25|125|7\n26|-27|126|7", 'ID-04.live writes retain publisher values');
+
 $sub->stop;
 $pub->stop;
 done_testing();

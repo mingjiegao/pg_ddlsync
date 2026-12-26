@@ -3,7 +3,7 @@
 # Attach pg_ddlsync to a running FOR ALL TABLES subscription.
 use strict;
 use warnings FATAL => 'all';
-use t::DDLSync qw(node subscribe);
+use t::DDLSync qw(node subscribe wait_channel);
 use Test::More;
 
 my $tables = q{
@@ -75,12 +75,7 @@ SELECT tablename FROM pg_publication_tables WHERE pubname = 'schema_orders' ORDE
 $sub->safe_psql('postgres', 'CREATE SEQUENCE seq');
 $sub->safe_psql('postgres', q{
 ALTER SUBSCRIPTION live ADD PUBLICATION p_ddl, explicit_orders, schema_orders, "All tables"});
-$sub->wait_for_subscription_sync($pub, 'live');
-$pub->poll_query_until('postgres', q{
-SELECT EXISTS (SELECT FROM pg_stat_replication r JOIN pg_stat_activity a USING (pid)
-               WHERE r.application_name = 'live' AND r.state = 'streaming'
-                 AND a.query LIKE '%p_ddl%')})
-  or die 'sender did not restart with p_ddl';
+wait_channel($pub, $sub, 'live');
 
 $pub->safe_psql('postgres', q{
 SELECT ddlsync.register_table('orders');
