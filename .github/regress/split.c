@@ -3,6 +3,13 @@
 #include "fe_utils/psqlscan.h"
 #include "mb/pg_wchar.h"
 
+/* A quoted psql variable like :'b' in indexing.sql stands for one literal. */
+static char *
+variable(const char *name, PsqlScanQuoteType quote, void *arg)
+{
+	return quote == PQUOTE_SQL_LITERAL ? pg_strdup("''") : NULL;
+}
+
 static void
 emit(PQExpBuffer buf)
 {
@@ -15,9 +22,10 @@ emit(PQExpBuffer buf)
 }
 
 int
-main(void)
+main(int argc, char **argv)
 {
-	PsqlScanCallbacks callbacks = {0};
+	bool		log_input = argc == 2 && strcmp(argv[1], "--log") == 0;
+	PsqlScanCallbacks callbacks = {.get_variable = variable};
 	PsqlScanState scan = psql_scan_create(&callbacks);
 	PQExpBuffer sql = createPQExpBuffer();
 	char	   *line = NULL;
@@ -48,7 +56,9 @@ main(void)
 					appendPQExpBufferChar(sql, '\n');
 				break;
 			}
-			copies = psql_scan_count_copy_from_stdin(scan);
+			/* Server statement logs omit the COPY data. */
+			if (!log_input)
+				copies = psql_scan_count_copy_from_stdin(scan);
 			emit(sql);
 			psql_scan_reset(scan);
 			if (result == PSCAN_BACKSLASH)

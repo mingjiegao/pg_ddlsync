@@ -60,8 +60,10 @@ After a full in-tree test run on Linux, run the same comparison as CI from the G
 python3 .github/regress/check.py
 ```
 
-The check uses the PostgreSQL build, its temporary installation and the node logs left by `make check`. It compiles test helpers in a temporary directory, splits the scheduled core SQL with the psql lexer and parses table and index DDL in a disposable instance. It never executes the extracted statements. CI reports any missing syntax and an upstream source file.
+The check uses the PostgreSQL build, its temporary installation and the node logs left by `make check`. It compiles test helpers in a temporary directory, splits the scheduled core SQL and logged client batches with the psql lexer and parses table and index DDL in a disposable instance. It substitutes an empty string for quoted psql literal variables. It never executes the extracted statements. CI reports any missing syntax and an upstream source file.
 
-Compare the single subcommands, combinations of distinct actions, ordered sequences including repeated actions, index methods, rename and comment targets, and explicit built-in column types. Array declarations are grouped by element type. For example, the ordered check distinguishes dropping two columns from dropping three. It does not distinguish two expressions that have the same sequence of actions.
+CI compares table and index subcommands, selected creation features, index methods, constraint kinds in ALTER commands, and targets of rename, comment, schema moves and drops. It checks explicit built-in column types and groups arrays by element type.
+
+For each multi-action `ALTER TABLE`, CI checks both the set of actions and their exact order including repetitions. Dropping two columns and dropping three share the same one-element set but count as different sequences. The check does not distinguish expressions with the same sequence of actions.
 
 The comparison includes setup, local actions and expected rejections. It skips unparseable input, SQL inside procedural code, inferred types, and statements absent from the logs. Use the [test matrix](../TEST_MATRIX.md) to verify behavior, including historical rows, transaction rollback and the next write. A full syntax match alone cannot demonstrate replay correctness.

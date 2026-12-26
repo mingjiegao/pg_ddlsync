@@ -23,10 +23,11 @@ def statements(path, split):
     if path.suffix == ".sql":
         with path.open("rb") as src:
             data = subprocess.check_output([split], stdin=src)
-        queries = data.decode(errors="replace").split("\0")
     else:
-        queries = LOG.findall(path.read_text(errors="replace"))
-    for query in queries:
+        # One client statement can be a batch, e.g. SET ROLE ...; CREATE TABLE ...
+        batches = LOG.findall(path.read_text(errors="replace"))
+        data = subprocess.check_output([split, "--log"], input="\n;\n".join(batches).encode())
+    for query in data.decode(errors="replace").split("\0"):
         query = re.sub(r"^(?:\s+|--[^\n]*(?:\n|$)|/\*.*?\*/)*", "", query, flags=re.S)
         if DDL.match(query):
             yield query
@@ -56,7 +57,22 @@ COPY inputs FROM STDIN;
     return dict(zip(queries, result))
 
 
-def collect(files, parsed, builtins, actions):
+def enum_names():
+    header = (PG / "src/include/nodes/parsenodes.h").read_text()
+    names = {}
+    for enum, prefix, keys in (
+        ("AlterTableType", "AT_", ("alter", "index_alter")),
+        ("ConstrType", "CONSTR_", ("constraint",)),
+        ("ObjectType", "OBJECT_", ("rename", "comment", "drop", "schema")),
+    ):
+        body = header.split("typedef enum " + enum, 1)[1].split("}", 1)[0]
+        values = re.findall(rf"^\s*({prefix}\w+)", body, re.M)
+        for key in keys:
+            names[key] = values
+    return names
+
+
+def collect(files, parsed, builtins, names):
     shapes = defaultdict(dict)
     skipped = 0
     for query, source in files.items():
@@ -66,8 +82,8 @@ def collect(files, parsed, builtins, actions):
         for stmt in parsed[query].split(";"):
             order = []
             for key, item in re.findall(r"(\w+)=([^\s]+)", stmt):
-                if key in ("alter", "index_alter"):
-                    item = actions[int(item)]
+                if key in names:
+                    item = names[key][int(item)]
                 if key == "alter":
                     order.append(item)
                 if key == "type":
@@ -96,18 +112,17 @@ def compare(work):
     types = subprocess.check_output(["psql", "-XqAtc", """
 SELECT typname FROM pg_type WHERE typnamespace='pg_catalog'::regnamespace
 AND typtype IN ('b','r','m') AND left(typname,1)<>'_'"""], text=True)
-    header = (PG / "src/include/nodes/parsenodes.h").read_text()
-    body = header.split("typedef enum AlterTableType", 1)[1].split("}", 1)[0]
-    actions = re.findall(r"^\s*(AT_\w+)", body, re.M)
+    enums = enum_names()
     builtins = set(types.splitlines())
     print(f"PostgreSQL regression ({len(names)} scheduled scripts)")
-    reference = collect(pg, parsed, builtins, actions)
+    reference = collect(pg, parsed, builtins, enums)
     print(f"pg_ddlsync (SQL regression and {len(logs)} node logs)")
-    observed = collect(ext, parsed, builtins, actions)
+    observed = collect(ext, parsed, builtins, enums)
     failed = False
     print("Syntax presence includes expected rejections and local operations.")
     for category in ("alter", "combined", "ordered", "index_alter", "index",
-                     "rename", "comment", "scalar", "array"):
+                     "kind", "constraint", "rename", "comment", "schema", "drop",
+                     "scalar", "array"):
         expected = reference[category]
         if not expected:
             raise RuntimeError(f"no upstream examples for {category}")

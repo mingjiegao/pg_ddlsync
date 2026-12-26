@@ -13,10 +13,13 @@ static void
 column_type(StringInfo out, ColumnDef *col)
 {
 	TypeName   *type = col->typeName;
+	int			parts = type ? list_length(type->names) : 0;
 
-	if (type && type->names)
-		appendStringInfo(out, " type=%s%s", strVal(llast(type->names)),
-						 type->arrayBounds ? "[]" : "");
+	if (parts == 0 ||
+		(parts > 1 && strcmp(strVal(list_nth(type->names, parts - 2)), "pg_catalog") != 0))
+		return;
+	appendStringInfo(out, " type=%s%s", strVal(llast(type->names)),
+					 type->arrayBounds ? "[]" : "");
 }
 
 Datum
@@ -45,6 +48,8 @@ ddl_shapes(PG_FUNCTION_ARGS)
 								 cmd->subtype);
 				if (cmd->def && IsA(cmd->def, ColumnDef))
 					column_type(&out, (ColumnDef *) cmd->def);
+				else if (cmd->def && IsA(cmd->def, Constraint))
+					appendStringInfo(&out, " constraint=%d", ((Constraint *) cmd->def)->contype);
 			}
 		}
 		else if (IsA(stmt, CreateStmt))
@@ -52,20 +57,45 @@ ddl_shapes(PG_FUNCTION_ARGS)
 			CreateStmt *create = (CreateStmt *) stmt;
 			ListCell   *lc;
 
+			appendStringInfoString(&out, " kind=create_table");
+			if (create->partspec)
+				appendStringInfoString(&out, " kind=partition_by");
+			if (create->partbound)
+				appendStringInfoString(&out, " kind=partition_of");
+			else if (create->inhRelations)
+				appendStringInfoString(&out, " kind=inherits");
+			if (create->ofTypename)
+				appendStringInfoString(&out, " kind=typed_table");
 			foreach(lc, create->tableElts)
 			{
 				Node	   *elt = lfirst(lc);
 
 				if (IsA(elt, ColumnDef))
 					column_type(&out, (ColumnDef *) elt);
+				else if (IsA(elt, TableLikeClause))
+					appendStringInfoString(&out, " kind=like");
 			}
 		}
+		else if (IsA(stmt, CreateTableAsStmt))
+			appendStringInfoString(&out, " kind=ctas");
 		else if (IsA(stmt, IndexStmt))
 		{
-			const char *method = ((IndexStmt *) stmt)->accessMethod;
+			IndexStmt  *idx = (IndexStmt *) stmt;
 
-			appendStringInfo(&out, " index=%s", method ? method : "btree");
+			appendStringInfo(&out, " index=%s", idx->accessMethod ? idx->accessMethod : "btree");
+			if (idx->unique)
+				appendStringInfoString(&out, " kind=unique_index");
+			if (idx->indexIncludingParams)
+				appendStringInfoString(&out, " kind=include");
+			if (idx->whereClause)
+				appendStringInfoString(&out, " kind=partial_index");
+			if (idx->concurrent)
+				appendStringInfoString(&out, " kind=concurrent_index");
 		}
+		else if (IsA(stmt, DropStmt))
+			appendStringInfo(&out, " drop=%d", ((DropStmt *) stmt)->removeType);
+		else if (IsA(stmt, AlterObjectSchemaStmt))
+			appendStringInfo(&out, " schema=%d", ((AlterObjectSchemaStmt *) stmt)->objectType);
 		else if (IsA(stmt, RenameStmt))
 			appendStringInfo(&out, " rename=%d", ((RenameStmt *) stmt)->renameType);
 		else if (IsA(stmt, CommentStmt))
