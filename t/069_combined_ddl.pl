@@ -287,6 +287,44 @@ migrate("ALTER TABLE stock DROP CONSTRAINT renamed; $duplicate");
 both(q{SELECT *, to_regclass('renamed') IS NULL FROM stock ORDER BY id},
 	"1|10|20||t\n2|10|20|other|t", 'INDEX-09.cover drop removes both objects and permits duplicate');
 
+# Reuse the constraint name while switching replica identity to another column.
+migrate(q{
+CREATE TABLE swaps (old_id int NOT NULL, new_id int NOT NULL, label text,
+    CONSTRAINT swap_key UNIQUE (old_id));
+ALTER TABLE swaps REPLICA IDENTITY USING INDEX swap_key;
+SELECT ddlsync.register_table('swaps');
+INSERT INTO swaps VALUES (1,2,'one'), (2,1,'two');
+CREATE UNIQUE INDEX next_key ON swaps(new_id)});
+my $next_key = $b->query_safe("SELECT 'next_key'::regclass::oid");
+my $replace = q{ALTER TABLE swaps DROP CONSTRAINT IF EXISTS swap_key,
+    ADD CONSTRAINT swap_key UNIQUE USING INDEX next_key, REPLICA IDENTITY USING INDEX swap_key};
+my $key = q{SELECT conname, pg_get_constraintdef(oid), indisreplident
+FROM pg_constraint JOIN pg_index ON indexrelid=conindid
+WHERE conrelid='swaps'::regclass AND contype='u'};
+migrate(qq{
+BEGIN;
+SET LOCAL client_min_messages=warning;
+SAVEPOINT before_swap;
+$replace;
+ROLLBACK TO before_swap;
+UPDATE swaps SET label='old' WHERE old_id=1;
+COMMIT});
+both($key, 'swap_key|UNIQUE (old_id)|t', 'INDEX-10.swap rollback retains old identity');
+migrate(qq{
+BEGIN;
+SET LOCAL client_min_messages=warning;
+UPDATE swaps SET label=label||'-key' WHERE old_id=1;
+$replace;
+UPDATE swaps SET old_id=2, new_id=3 WHERE new_id=2;
+COMMIT});
+both($key, 'swap_key|UNIQUE (new_id)|t', 'INDEX-10.swap selects the new identity');
+is($b->query_safe("SELECT 'swap_key'::regclass::oid"), $next_key,
+	'INDEX-10.swap reuses the replacement index');
+both('SELECT * FROM swaps ORDER BY new_id', "2|1|two\n2|3|old-key",
+	'INDEX-10.swap writes on both sides of the change');
+migrate('DELETE FROM swaps WHERE new_id=1');
+both('TABLE swaps', '2|3|old-key', 'INDEX-10.swap delete distinguishes duplicate old keys');
+
 # create_table_like.sql: the generated column precedes its input column.
 migrate(q{
 CREATE TABLE template (id int PRIMARY KEY, total int GENERATED ALWAYS AS (qty*2) STORED,
