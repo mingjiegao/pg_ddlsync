@@ -4120,7 +4120,11 @@ finish_alter_table(DDLCommand *command)
 	}
 	end_catalog_scan(scan);
 
-	/* SET DEFAULT, ADD/SET IDENTITY */
+	/*
+	 * Keep SET DEFAULT and ADD IDENTITY in input order after index
+	 * attachments. SET DEFAULT NULL can clear the old default, and a
+	 * renamed index can free the new identity sequence's name.
+	 */
 	foreach(lc, alter->cmds)
 	{
 		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
@@ -4154,7 +4158,7 @@ finish_alter_table(DDLCommand *command)
 				appendStringInfoString(&sql, " ADD");
 			append_identity_clause(&sql, rel, att, cmd->subtype == AT_AddIdentity
 								   ? NIL : castNode(List, cmd->def));
-			emit_command(command, DDL_EXEC, sql.data);
+			remaining = lappend(remaining, sql.data);
 		}
 	}
 
