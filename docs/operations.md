@@ -27,6 +27,20 @@ The report is read-only. It shows the incoming channel subscription, local table
 
 `unknown` means the local catalog or statistics view supplied no value.
 
+## Publisher promotion
+
+By default a publisher can queue migrations while a subscriber is paused. To require a current route before a migration, run the following as a superuser in the migration session or configure it on every potential publisher.
+
+```sql
+SET pg_ddlsync.require_ready_ddl = on;
+```
+
+With local capture enabled, the check runs before managed schema changes such as column additions, renames, index creation and table drops. It uses the registration rules. All current `pgoutput` slots in the database must be ready, even unrelated ones. At least one stream must carry a publication for the table and every matching stream must include `p_ddl`. Intentional publication filters are allowed. The check leaves ordinary DML, local settings, incoming replay and registration functions unchanged.
+
+This is a point-in-time check. A stream may disconnect later, and one remaining route can hide a missing destination. Compare the slot list against the expected subscribers. For a planned switch use native failover slots and verify each synchronized slot is persistent, valid and caught up before promotion. Fence the old writer and reconnect subscriptions to the promoted server. Verify delivery and schema parity at each hop.
+
+If a required slot is missing, pause writes and migrations. A new slot starts at a new position. Channel history cannot recover the intervening data changes. Reconcile schema and rows or provision the subscriber again before resuming.
+
 ## Existing databases
 
 Run `CREATE EXTENSION pg_ddlsync;` on both nodes. Installation automatically excludes the channel and registry from existing `FOR ALL TABLES` publications. Existing exclusions, options and sequence membership stay in place. If a publication named `p_ddl` already contains other objects, resolve the naming conflict before installation.

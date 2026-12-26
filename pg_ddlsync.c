@@ -210,6 +210,7 @@ typedef struct DDLCommand
 
 static bool ddlsync_enabled = true;
 static bool ddlsync_require_ready_slot = true;
+static bool ddlsync_require_ready_ddl = false;
 static bool ddlsync_allow_subscriber_ddl = false;
 static bool ddlsync_internal = false;
 static ProcessUtility_hook_type prev_ProcessUtility_hook = NULL;
@@ -2375,7 +2376,7 @@ check_replication_streams(List *table_pubs, bool require_match)
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("no ready logical replication slot found in database \"%s\"",
 						get_database_name(MyDatabaseId)),
-				 errhint("Create the subscription and wait until it is streaming before calling ddlsync.register_table().")));
+				 errhint("Verify the subscription and its slot, then wait for streaming before retrying.")));
 
 	for (i = 0; i < count; i++)
 	{
@@ -3656,13 +3657,24 @@ capture_target(DDLCommand *cmd, Oid relid)
 	return managed_target(cmd, relid) && !subscriber_override(cmd, relid);
 }
 
+/* Check once per local command, even for multi-action ALTER TABLE. */
+static List *
+migration_publications(Oid relid)
+{
+	List	   *pubs = relation_pubnames(relid, false);
+
+	if (ddlsync_require_ready_ddl)
+		check_replication_streams(pubs, true);
+	return pubs;
+}
+
 static void
 save_target(DDLCommand *cmd, Oid relid)
 {
 	cmd->relid = relid;
 	cmd->schema = get_namespace_name(get_rel_namespace(relid));
 	cmd->table = get_rel_name(relid);
-	cmd->pubnames = relation_pubnames(relid, false);
+	cmd->pubnames = migration_publications(relid);
 }
 
 static void
@@ -3731,7 +3743,7 @@ prepare_alter_table(DDLCommand *cmd, AlterTableStmt *alter)
 		return;
 	cmd->relid = relid;
 	cmd->alter = capture_alter_pre_info(relid, alter->cmds);
-	cmd->pubnames = relation_pubnames(relid, false);
+	cmd->pubnames = migration_publications(relid);
 	cmd->after = finish_alter_table;
 }
 
@@ -4519,6 +4531,11 @@ _PG_init(void)
 	DefineCustomBoolVariable("pg_ddlsync.require_ready_slot",
 							 "Require ready streaming logical replication slots when calling ddlsync.register_table().",
 							 NULL, &ddlsync_require_ready_slot, true, PGC_SUSET, 0,
+							 NULL, NULL, NULL);
+
+	DefineCustomBoolVariable("pg_ddlsync.require_ready_ddl",
+							 "Require a streaming publication route for local managed DDL.",
+							 NULL, &ddlsync_require_ready_ddl, false, PGC_SUSET, 0,
 							 NULL, NULL, NULL);
 
 	DefineCustomBoolVariable("pg_ddlsync.allow_subscriber_ddl",
