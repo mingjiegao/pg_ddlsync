@@ -3583,7 +3583,8 @@ finish_alter_table(DDLCommand *command)
 	List	   *dropped_defaults = NIL;
 	List	   *attached_cons = NIL;
 	List	   *other_constraints = NIL;
-	StringInfo	type_sql = NULL;
+	StringInfoData type_sql = {0};
+	StringInfoData expr_sql = {0};
 	bool		check_enums = false;
 	bool		has_ri = false;
 	ListCell   *lc;
@@ -3702,26 +3703,27 @@ finish_alter_table(DDLCommand *command)
 
 			emit_command(command, DDL_EXEC, sql);
 		}
-		else if (cmd->subtype == AT_AlterColumnType)
+		else if (cmd->subtype == AT_AlterColumnType || cmd->subtype == AT_SetExpression)
 		{
 			AttrNumber	attnum = get_attnum(relid, cmd->name);
-			Form_pg_attribute att;
+			StringInfo	sql = cmd->subtype == AT_AlterColumnType ? &type_sql : &expr_sql;
 
 			if (!AttributeNumberIsValid(attnum))
 				elog(ERROR, "altered column \"%s\" not found", cmd->name);
-			att = TupleDescAttr(desc, attnum - 1);
 
-			if (type_sql == NULL)
+			if (sql->data == NULL)
 			{
-				type_sql = makeStringInfo();
-				appendStringInfo(type_sql, "ALTER TABLE ONLY %s.%s ",
+				initStringInfo(sql);
+				appendStringInfo(sql, "ALTER TABLE ONLY %s.%s ",
 								 quote_identifier(schema), quote_identifier(table));
 			}
 			else
-				appendStringInfoString(type_sql, ", ");
-			appendStringInfo(type_sql, "ALTER COLUMN %s TYPE %s",
-							 quote_identifier(cmd->name),
-							 format_column_type(att));
+				appendStringInfoString(sql, ", ");
+			appendStringInfo(sql, "ALTER COLUMN %s ", quote_identifier(cmd->name));
+			if (cmd->subtype == AT_AlterColumnType)
+				appendStringInfo(sql, "TYPE %s", format_column_type(TupleDescAttr(desc, attnum - 1)));
+			else
+				appendStringInfo(sql, "SET EXPRESSION AS (%s)", generation_expression(rel, attnum));
 		}
 	}
 
@@ -3729,8 +3731,8 @@ finish_alter_table(DDLCommand *command)
 	 * PostgreSQL rebuilds shared constraints after all type changes
 	 * and resolves new generated columns against the resulting types.
 	 */
-	if (type_sql)
-		emit_command(command, DDL_EXEC, type_sql->data);
+	if (type_sql.data)
+		emit_command(command, DDL_EXEC, type_sql.data);
 
 	foreach(lc, alter->cmds)
 	{
@@ -3779,25 +3781,11 @@ finish_alter_table(DDLCommand *command)
 		}
 	}
 
-	/* Rewrite generated values before enforcing new NOT NULL constraints. */
-	foreach(lc, alter->cmds)
+	/* A shared CHECK must see all replacement expressions in one rewrite. */
+	if (expr_sql.data)
 	{
-		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
-
-		if (cmd->subtype == AT_SetExpression)
-		{
-			AttrNumber	attnum = get_attnum(relid, cmd->name);
-			char	   *exprstr = generation_expression(rel, attnum);
-			char	   *sql;
-
-			check_enums = true;
-			sql = psprintf("ALTER TABLE ONLY %s.%s ALTER COLUMN %s SET EXPRESSION AS (%s)",
-						   quote_identifier(schema),
-						   quote_identifier(table),
-						   quote_identifier(cmd->name),
-						   exprstr);
-			emit_command(command, DDL_EXEC, sql);
-		}
+		check_enums = true;
+		emit_command(command, DDL_EXEC, expr_sql.data);
 	}
 
 	/*
@@ -3884,7 +3872,7 @@ finish_alter_table(DDLCommand *command)
 
 	/* One check against the final layout, in the same transaction as all
 	 * subcommands. An incompatible target rolls back the entire rewrite. */
-	if (command->pubnames && (check_enums || type_sql))
+	if (command->pubnames && (check_enums || type_sql.data))
 	{
 		StringInfoData sig;
 

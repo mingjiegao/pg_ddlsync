@@ -252,6 +252,21 @@ INSERT INTO $table(id,qty,bucket) VALUES (6,1,'x')});
 	indexed_rows($table, "$id later writes", '{4,8,16,20,4}', '{1,6}', '{2}', '{3}');
 }
 
+# Rewriting lo alone would temporarily violate the shared CHECK.
+migrate(q{
+CREATE TABLE bounds (id int PRIMARY KEY,
+    lo int GENERATED ALWAYS AS (id*2) STORED,
+    hi int GENERATED ALWAYS AS (id*3) STORED,
+    CONSTRAINT ordered CHECK (lo < hi));
+SELECT ddlsync.register_table('bounds');
+INSERT INTO bounds (id) VALUES (1)});
+my $pair = 'ALTER TABLE bounds ALTER lo SET EXPRESSION AS (id*4), ALTER hi SET EXPRESSION AS';
+rejected("$pair (id*3)", '23514', 'KEY-08.paired invalid final values');
+both('TABLE bounds', '1|2|3', 'rejection preserves both values');
+migrate("$pair (id*5); INSERT INTO bounds (id) VALUES (2)");
+both('SELECT * FROM bounds ORDER BY id', "1|4|5\n2|8|10",
+	'KEY-08.paired the shared CHECK sees both new expressions');
+
 # index_including.sql: attach a covering index, then rename it from the index side.
 migrate(q{
 CREATE TABLE stock (id int PRIMARY KEY, a int, b int, extra text);
