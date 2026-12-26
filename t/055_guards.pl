@@ -7,10 +7,10 @@ use t::DDLSync qw(node subscribe wait_ready);
 
 sub rejected
 {
-	my ($node, $sql, $reason, $label) = @_;
+	my ($node, $sql, $reason, $label, $case) = @_;
 	my ($ret, $out, $err) = $node->psql('postgres', $sql);
-	isnt($ret, 0, "$label is rejected");
-	like($err, $reason, "$label reports the expected reason");
+	isnt($ret, 0, $case ? "$case\@reject $label" : "$label is rejected");
+	like($err, $reason, $case ? "$case\@error" : "$label reports the expected reason");
 }
 
 my $pub = node('pub', 'CREATE PUBLICATION p_biz FOR ALL TABLES');
@@ -44,12 +44,13 @@ $pub->safe_psql('postgres', q{
 BEGIN; INSERT INTO payments VALUES (1); PREPARE TRANSACTION 'payment'});
 my $prepared = 'SELECT count(*) FROM pg_prepared_xacts WHERE database = current_database()';
 $sub->poll_query_until('postgres', $prepared, '1') or die 'payment was not prepared';
-rejected($sub, $attach, $two_phase, 'START-06.two-phase-attach attaching an enabled two-phase subscription');
-is($sub->safe_psql('postgres', $inventory), $active, 'the original stream remains enabled');
-is($sub->safe_psql('postgres', $prepared), '1', 'the prepared payment remains pending');
+rejected($sub, $attach, $two_phase, 'attaching an enabled two-phase subscription',
+	'START-06.two-phase-attach');
+is($sub->safe_psql('postgres', $inventory), $active, 'START-06.two-phase-attach@unchanged the original stream remains enabled');
+is($sub->safe_psql('postgres', $prepared), '1', 'START-06.two-phase-attach@pending the prepared payment remains pending');
 $pub->safe_psql('postgres', "COMMIT PREPARED 'payment'");
 $pub->wait_for_catchup('native');
-is($sub->safe_psql('postgres', 'SELECT id FROM payments'), '1', 'the original transaction commits once');
+is($sub->safe_psql('postgres', 'SELECT id FROM payments'), '1', 'START-06.two-phase-attach@commit the original transaction commits once');
 
 $sub->safe_psql('postgres', 'ALTER SUBSCRIPTION native DISABLE');
 $sub->poll_query_until('postgres', 'SELECT count(*) FROM pg_stat_subscription WHERE pid IS NOT NULL', '0')

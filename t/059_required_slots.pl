@@ -33,13 +33,13 @@ sub reject
 {
 	my ($sql, $reason, $case) = @_;
 	my ($rc, undef, $err) = $pub->psql('postgres', $sql);
-	isnt($rc, 0, "$case rejected");
-	like($err, $reason, "$case identifies the problem");
+	isnt($rc, 0, $case ? "$case\@rejected rejected" : "reject $sql");
+	like($err, $reason, $case ? "$case\@diagnostic identifies the problem" : 'invalid list diagnostic');
 }
 
 for my $bad ('shop,shop', 'shop,', 'wrong-name', ' ', 'x' x 64)
 {
-	reject("$config = '$bad'", qr/invalid value for parameter/, 'invalid list');
+	reject("$config = '$bad'", qr/invalid value for parameter/);
 }
 my $no_match = qr/required logical replication slot "archive" has no matching stream/;
 reject("$both ALTER TABLE notes ADD COLUMN memo text", $no_match, 'ROUTE-14.unmatched');
@@ -47,7 +47,7 @@ $pub->safe_psql('postgres', "$both SET ROLE merchant; $add");
 for my $n ($b, $c)
 {
 	$pub->wait_for_catchup($n->name);
-	is($n->safe_psql('postgres', 'TABLE orders'), '1|5', 'ROUTE-14.owner both destinations ready');
+	is($n->safe_psql('postgres', 'TABLE orders'), '1|5', 'ROUTE-14.owner@rows-' . $n->name . ' destination ready');
 }
 
 # RELEASE preserves the check even after a session setting changes.
@@ -62,16 +62,19 @@ $pub->poll_query_until('postgres',
   or die 'archive slot still active';
 my ($state, $failed) = $session->query("COMMIT;\n\\echo :SQLSTATE");
 $session->quit;
-ok($failed, 'lost destination stops commit');
-$trial->query_safe("COMMIT");
+ok($failed, 'ROUTE-14.commit@rejected lost destination stops commit');
+is($trial->query_safe("COMMIT;\n\\echo :SQLSTATE"), '00000',
+	'ROUTE-14.rollback@commit a reverted change no longer requires its former destination');
 $trial->quit;
-pass('ROUTE-14.rollback a rolled back change does not require its former destination');
-is($state, '55000', 'ROUTE-14.commit slot must still be ready at commit');
-is($pub->safe_psql('postgres', 'SELECT qty FROM orders'), '5', 'rename rolled back');
+is($pub->safe_psql('postgres', q{
+SELECT count(*) FROM pg_attribute WHERE attrelid = 'orders'::regclass AND attname = 'discarded'}),
+	'0', 'ROUTE-14.rollback@column savepoint rollback discards the column before commit');
+is($state, '55000', 'ROUTE-14.commit@state slot must still be ready at commit');
+is($pub->safe_psql('postgres', 'SELECT qty FROM orders'), '5', 'ROUTE-14.commit@unchanged rename rolled back');
 reject("$both $rename", qr/slot "archive" is not ready/, 'ROUTE-14.inactive');
 $pub->safe_psql('postgres', q{SELECT pg_drop_replication_slot('archive')});
 reject("$both $rename", $no_match, 'ROUTE-14.missing');
-is($pub->safe_psql('postgres', $events), '1', 'no channel rows for aborted changes');
+is($pub->safe_psql('postgres', $events), '1', 'ROUTE-14.rollback@events no channel rows for aborted changes');
 
 # A savepoint rollback must discard its own requirement but retain outer work.
 $pub->safe_psql('postgres', q{SELECT pg_create_logical_replication_slot('offline', 'pgoutput')});
@@ -85,8 +88,8 @@ ROLLBACK TO trial;
 COMMIT});
 $pub->wait_for_catchup('shop');
 is($b->safe_psql('postgres', 'SELECT amount FROM orders'), '5',
-	'ROUTE-14.scoped unrelated inactive slot does not block an explicit route');
-is($pub->safe_psql('postgres', $events), '2', 'only the outer event committed');
+	'ROUTE-14.scoped@rows unrelated inactive slot does not block an explicit route');
+is($pub->safe_psql('postgres', $events), '2', 'ROUTE-14.scoped@events only the outer event committed');
 $c->stop;
 $b->stop;
 $pub->stop;

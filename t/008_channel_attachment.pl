@@ -33,7 +33,7 @@ CREATE SUBSCRIPTION sub_biz CONNECTION '$connstr'
 wait_ready($pub, $sub, 'sub_biz');
 
 is($sub->safe_psql('postgres', 'SELECT id FROM orders'), '0',
-	'native initial copy includes the historical order');
+	'JOIN-03.initial-copy@history native initial copy includes the historical order');
 
 my $mapping = q{
 SELECT srrelid::regclass, srsubstate FROM pg_subscription_rel
@@ -42,24 +42,27 @@ ORDER BY srrelid::regclass::text};
 my $id = 0;
 for my $action ('ADD', 'SET')
 {
+	my $key = lc $action;
+	my $attach_case = "START-05.$key-publication";
+	my $reject = "START-06.attach-without-refresh";
 	my $pubs = $action eq 'ADD' ? 'p_ddl' : 'p_biz, p_ddl';
 	my $attach = "ALTER SUBSCRIPTION sub_biz $action PUBLICATION $pubs";
 	my ($ret, $stdout, $stderr) =
 	  $sub->psql('postgres', "$attach WITH (refresh = false)");
-	isnt($ret, 0, "START-06.attach-without-refresh rejects $action without a refresh");
+	isnt($ret, 0, "$reject\@$key-reject rejects $action without a refresh");
 	like($stderr, qr/refresh.*p_ddl|p_ddl.*refresh/i,
-		"$action explains the refresh requirement");
+		"$reject\@$key-error explains the refresh requirement");
 	is($sub->safe_psql('postgres',
 			"SELECT subpublications FROM pg_subscription WHERE subname = 'sub_biz'"),
-		'{p_biz}', "$action rejection preserves the original publications");
+		'{p_biz}', "$reject\@$key-publications rejection preserves the original publications");
 	is($sub->safe_psql('postgres', $mapping), 'orders|r',
-		"$action rejection preserves the original table mapping");
+		"$reject\@$key-mapping rejection preserves the original table mapping");
 
 	$id++;
 	$pub->safe_psql('postgres', "INSERT INTO orders (id) VALUES ($id)");
 	$pub->wait_for_catchup('sub_biz');
 	is($sub->safe_psql('postgres', "SELECT id FROM orders WHERE id = $id"),
-		$id, "native replication still works after rejected $action");
+		$id, "$reject\@$key-next native replication still works after rejected $action");
 
 	# If this regresses, detach before retrying to avoid a duplicate ADD.
 	if ($ret == 0)
@@ -73,7 +76,7 @@ for my $action ('ADD', 'SET')
 	$sub->safe_psql('postgres', $attach);
 	wait_channel($pub, $sub, 'sub_biz');
 	is($sub->safe_psql('postgres', $mapping),
-		"ddlsync.ddl_channel|r\norders|r", "$action makes the channel READY");
+		"ddlsync.ddl_channel|r\norders|r", "$attach_case\@ready makes the channel READY");
 
 	my $column = "amount_$id";
 	$id++;
@@ -88,15 +91,14 @@ COMMIT;
 	$pub->wait_for_catchup('sub_biz');
 	is($sub->safe_psql('postgres',
 			"SELECT count(*) FROM ddlsync.managed_tables WHERE relid = 'orders'::regclass"),
-		'1', "$action delivers the registration");
-	my $case = lc($action) . '-publication';
+		'1', "$attach_case\@registered delivers the registration");
 	is($sub->safe_psql('postgres',
 			"SELECT count(*), count(*) FILTER (WHERE id = 0),
 			        max($column) FILTER (WHERE id = $id) FROM orders"),
-		($id + 1) . '|1|42', "START-05.$case keeps old rows and delivers the new column");
+		($id + 1) . '|1|42', "$attach_case\@rows keeps old rows and delivers the new column");
 
 	is($sub->safe_psql('postgres', "SELECT id, $column FROM orders ORDER BY id"),
-		"0|\n1|\n2|42", 'JOIN-03.initial-copy preserves copied and live rows once')
+		"0|\n1|\n2|42", 'JOIN-03.initial-copy@rows preserves copied and live rows once')
 	  if $action eq 'ADD';
 
 	$pub->safe_psql('postgres', "SELECT ddlsync.unregister_table('orders')");

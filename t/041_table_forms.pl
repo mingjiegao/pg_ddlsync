@@ -26,10 +26,10 @@ sub progress
 
 sub both
 {
-	my ($sql, $expected, $label) = @_;
+	my ($sql, $expected, $check, $label) = @_;
 	for my $node ($pub, $sub)
 	{
-		is($node->safe_psql('postgres', $sql), $expected, "$label on " . $node->name);
+		is($node->safe_psql('postgres', $sql), $expected, $check . "-" . $node->name . " $label");
 	}
 }
 
@@ -37,13 +37,12 @@ sub rejected
 {
 	my ($node, $sql, $error, $label) = @_;
 	my ($rc, undef, $err) = $node->psql('postgres', "BEGIN; $sql; ROLLBACK");
-	isnt($rc, 0, "$label refused on " . $node->name);
-	like($err, $error, "$label explains the refusal");
+	ok($rc && $err =~ $error, "$label-" . $node->name . " expected refusal") or diag($err);
 }
 
 # Enroll populated CTAS only after the initial copy. For WITH NO DATA the
 # target does not even have the tablespace used by the source query.
-both('SELECT * FROM history', '1|4.55', 'FORM-01.data native initial copy');
+both('SELECT * FROM history', '1|4.55', 'FORM-01.data@copy', 'native initial copy');
 publish(q{
 CREATE TABLE payments(id int PRIMARY KEY);
 SELECT ddlsync.register_table('payments');
@@ -58,20 +57,20 @@ SELECT ddlsync.register_table('prices');
 INSERT INTO prices VALUES (2, 4.55)});
 progress();
 both('SELECT * FROM history ORDER BY id', "1|4.55|3\n2|5.50|4",
-	'FORM-01.data evolve the copied table without duplicating rows');
+	'FORM-01.data@rows', 'evolve the copied table without duplicating rows');
 
 my $events = 'SELECT count(*) FROM ddlsync.ddl_channel';
 my $before = publish($events);
 publish(q{
 CREATE TABLE IF NOT EXISTS prices (wrong int);
 CREATE TABLE IF NOT EXISTS prices AS SELECT 3 AS wrong});
-is(publish($events), $before, 'FORM-01.retry neither CREATE emits an event');
+is(publish($events), $before, 'FORM-01.retry@events neither CREATE emits an event');
 progress();
 both(q{
 SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute
 WHERE attrelid='prices'::regclass AND attnum > 0 ORDER BY attnum;
 SELECT * FROM prices}, "id|integer\nprice|numeric(9,2)\n2|4.55",
-	'FORM-01.empty the renamed columns, precision and first write survive both retries');
+	'FORM-01.empty@rows', 'the renamed columns, precision and first write survive both retries');
 
 publish(q{
 CREATE TABLE template(
@@ -93,10 +92,10 @@ SELECT ddlsync.register_table('$table');
 INSERT INTO $table(id,qty) VALUES ($id,2)});
 	progress();
 	my $schema = "\\set table public.$table\n\\i tools/schema.sql";
-	is(target($schema), publish($schema), "FORM-02.$table columns, constraints and indexes match");
+	is(target($schema), publish($schema), "FORM-02.$table\@schema columns, constraints and indexes match");
 	both(qq{
 SELECT id, col_description('$table'::regclass,2) IS NOT DISTINCT FROM 'product', sku, qty, total
-FROM $table}, $expected, "FORM-02.$table copied comments, identity, defaults and generated values");
+FROM $table}, $expected, "FORM-02.$table\@rows", 'copied comments, identity, defaults and generated values');
 }
 is(target("SELECT to_regclass('template') IS NULL"), 't', 'the template stays local');
 
@@ -117,10 +116,10 @@ ORDER BY c.relname;
 SELECT attstorage, attcompression FROM pg_attribute
 WHERE attrelid='stock'::regclass AND attname IN ('code','note') ORDER BY attname};
 is(publish($physical), "prices|t|{fillfactor=75}|heap\nsku_code|t|{fillfactor=80}|btree\n"
-	. "stock|t|{fillfactor=70}|heap\ne|\nx|p", 'FORM-03.storage source settings retained');
+	. "stock|t|{fillfactor=70}|heap\ne|\nx|p", 'FORM-03.storage@physical-pub source settings retained');
 is(target($physical), "prices|f||heap\nsku_code|f||btree\nstock|f||heap\nx|\nx|",
-	'FORM-03.storage subscriber uses its own physical defaults');
-both('SELECT * FROM stock', '1|tea|in stock', 'FORM-03.storage row copied');
+	'FORM-03.storage@physical-sub subscriber uses its own physical defaults');
+both('SELECT * FROM stock', '1|tea|in stock', 'FORM-03.storage@rows', 'row copied');
 
 publish(q{
 CREATE TABLE sales(
@@ -147,26 +146,27 @@ SELECT ddlsync.register_table('stays');
 INSERT INTO stays SELECT * FROM bookings});
 progress();
 both(q{SELECT * FROM sales ORDER BY tenant}, "1|1||10|-1\n2|1||21|-2",
-	'FORM-04.keys update and delete by the composite key with unenforced CHECK');
+	'FORM-04.keys@rows', 'update and delete by the composite key with unenforced CHECK');
 both(q{SELECT conname, connoinherit, conenforced FROM pg_constraint
 WHERE conrelid='sales'::regclass AND conname IN ('required','local_check','optional')
 ORDER BY conname}, "local_check|t|t\noptional|f|f\nrequired|t|t",
-	'FORM-04.checks CHECK and NOT NULL preserve inheritance and enforcement');
+	'FORM-04.checks@flags', 'CHECK and NOT NULL preserve inheritance and enforcement');
 for my $table (qw(sales bookings stays))
 {
 	my $schema = "\\set table public.$table\n\\i tools/schema.sql";
-	is(target($schema), publish($schema), "$table preserves complete key definitions");
+	my $case = $table eq 'sales' ? 'keys' : 'period';
+	is(target($schema), publish($schema), "FORM-04.$case\@schema-$table complete key definitions");
 }
 for my $node ($pub, $sub)
 {
-	rejected($node, "INSERT INTO stock VALUES (2,'tea')", qr/duplicate key/, 'FORM-03.storage');
-	rejected($node, 'INSERT INTO sales VALUES (1,3,NULL,20,1)', qr/duplicate key/, 'FORM-04.keys');
-	rejected($node, "INSERT INTO sales VALUES (1,3,'tax',20,-1)", qr/duplicate key/, 'FORM-04.keys');
-	rejected($node, "INSERT INTO sales VALUES (1,3,'bad',0,1)", qr/check constraint/, 'FORM-04.checks');
+	rejected($node, "INSERT INTO stock VALUES (2,'tea')", qr/duplicate key/, 'FORM-03.storage@unique');
+	rejected($node, 'INSERT INTO sales VALUES (1,3,NULL,20,1)', qr/duplicate key/, 'FORM-04.keys@null');
+	rejected($node, "INSERT INTO sales VALUES (1,3,'tax',20,-1)", qr/duplicate key/, 'FORM-04.keys@tax');
+	rejected($node, "INSERT INTO sales VALUES (1,3,'bad',0,1)", qr/check constraint/, 'FORM-04.checks@violation');
 	for my $table (qw(bookings stays))
 	{
 		rejected($node, "INSERT INTO $table VALUES ('[1,2)','[2026-01-04,2026-01-12)')",
-			qr/conflicting key/, 'FORM-04.period');
+			qr/conflicting key/, "FORM-04.period\@$table");
 	}
 }
 
@@ -175,7 +175,7 @@ SELECT conname, obj_description(oid,'pg_constraint'), obj_description(conindid,'
 FROM pg_constraint WHERE conrelid='sales'::regclass AND conname IN
     ('sales_pkey','sales_tax_key','order_key') ORDER BY conname};
 both($comments, "sales_pkey|identity|lookup\nsales_tax_key|unique tax|tax lookup",
-	'NOTE-01.keys separate comments for each constraint and its backing index');
+	'NOTE-01.keys@comments', 'separate comments for each constraint and its backing index');
 publish(q{
 ALTER TABLE sales RENAME CONSTRAINT sales_pkey TO order_key;
 COMMENT ON INDEX order_key IS 'updated';
@@ -183,7 +183,7 @@ COMMENT ON CONSTRAINT sales_tax_key ON sales IS NULL;
 COMMENT ON INDEX sales_tax_key IS NULL});
 progress();
 both($comments, "order_key|identity|updated\nsales_tax_key||",
-	'NOTE-01.rename rename, replace and clear independent comments');
+	'NOTE-01.rename@comments', 'rename, replace and clear independent comments');
 
 # Leaves are ordinary relations too. They must not bypass the partition guard.
 publish(q{
@@ -208,38 +208,42 @@ for my $name (@unsupported)
 	(my $key = $name) =~ tr/_/-/;
 	my $reason = $name =~ /_fk$/ ? qr/constraint "bad".*not supported/
 	  : qr/ordinary permanent heap table/;
-	rejected($pub, "SELECT ddlsync.register_table('$name')", $reason, "FORM-05.$key");
+	rejected($pub, "SELECT ddlsync.register_table('$name')", $reason, "FORM-05.$key\@error");
 	is(publish("SELECT count(*) FROM ddlsync.managed_tables WHERE relid='$name'::regclass"),
-		'0', "FORM-05.$key no registration");
+		'0', "FORM-05.$key\@registry no registration");
+	is(publish($events), $before, "FORM-05.$key\@events rejected registration emits no event");
 }
 for my $case (['preserve','(id int) ON COMMIT PRESERVE ROWS'],
 	['delete','(id int) ON COMMIT DELETE ROWS'], ['drop','ON COMMIT DROP AS SELECT 1 AS id'])
 {
 	my ($key, $form) = @$case;
 	rejected($pub, "CREATE TEMP TABLE tmp $form; SELECT ddlsync.register_table('tmp')",
-		qr/pg_temp.*cannot be managed/, "FORM-05.$key");
+		qr/pg_temp.*cannot be managed/, "FORM-05.$key\@error");
+	is(publish($events), $before, "FORM-05.$key\@events rejected registration emits no event");
 }
-is(publish($events), $before, 'rejected registrations emit no events');
+
 progress();
-for my $name (@unsupported, 'tmp')
+for my $name (@unsupported)
 {
-	is(target("SELECT to_regclass('$name') IS NULL"), 't', "no $name on subscriber");
+	(my $key = $name) =~ tr/_/-/;
+	is(target("SELECT to_regclass('$name') IS NULL"), 't', "FORM-05.$key\@absent no table on subscriber");
 }
+is(target("SELECT to_regclass('tmp') IS NULL"), 't', 'no temporary table on subscriber');
 
 # Dropping a mix of ordinary and tracked tables is atomic in either order.
 publish('CREATE TABLE scratch(id int)');
 for my $case (['first', 'prices,scratch'], ['last', 'scratch,prices'])
 {
-	rejected($pub, "DROP TABLE $case->[1]", qr/unsupported DDL/, "FORM-06.$case->[0]");
-	is(publish("SELECT to_regclass('scratch')"), 'scratch', 'untracked table survives');
+	rejected($pub, "DROP TABLE $case->[1]", qr/unsupported DDL/, "FORM-06.$case->[0]\@error");
+	is(publish("SELECT to_regclass('scratch')"), 'scratch', "FORM-06.$case->[0]\@survives untracked table survives");
 }
 publish('CREATE VIEW local_view AS SELECT * FROM prices');
-rejected($pub, 'DROP TABLE prices RESTRICT', qr/other objects depend/, 'FORM-06.publisher');
-is(publish($events), $before, 'failed drops emit no events');
+rejected($pub, 'DROP TABLE prices RESTRICT', qr/other objects depend/, 'FORM-06.publisher@error');
+is(publish($events), $before, 'FORM-06.publisher@events failed drops emit no events');
 progress();
 my $state = q{SELECT p.* FROM prices p JOIN ddlsync.managed_tables
     ON relid='prices'::regclass};
-both($state, '2|4.55', 'failed drops preserve the registered table and its rows');
+both($state, '2|4.55', 'FORM-06.publisher@rows', 'failed drops preserve the registered table and its rows');
 
 # A dependency only on the other end blocks replay and the next transaction.
 target('CREATE VIEW local_view AS SELECT * FROM prices');
@@ -251,20 +255,20 @@ my $disabled = q{SELECT NOT subenabled FROM pg_subscription WHERE subname='forms
 $sub->poll_query_until('postgres',
 	"SELECT ($disabled) OR EXISTS (SELECT FROM payments WHERE id=$marker)")
   or die 'timed out waiting for the DROP';
-is(target($disabled), 't', 'FORM-06.subscriber dependent view stops apply');
+is(target($disabled), 't', 'FORM-06.subscriber@blocked dependent view stops apply');
 ok($sub->log_contains(qr/ERROR:.*prices.*other objects depend/, $offset),
-	'the subscriber reports the dependency on prices');
-is(target($state), '2|4.55', 'the failed replay also preserves registration and data');
-is(target("SELECT count(*) FROM payments WHERE id=$marker"), '0', 'later write waits');
+	'FORM-06.subscriber@error the subscriber reports the dependency on prices');
+is(target($state), '2|4.55', 'FORM-06.subscriber@unchanged the failed replay also preserves registration and data');
+is(target("SELECT count(*) FROM payments WHERE id=$marker"), '0', 'FORM-06.subscriber@queued later write waits');
 target('DROP VIEW local_view; ALTER SUBSCRIPTION forms ENABLE');
-check_payment($sub, 'forms', $marker);
+check_payment($sub, 'forms', $marker, 'FORM-06.subscriber@resumed queued payment arrives');
 both(q{SELECT to_regclass('prices') IS NULL, NOT EXISTS (
     SELECT FROM ddlsync.managed_tables m LEFT JOIN pg_class c ON c.oid=m.relid
-    WHERE c.oid IS NULL)}, 't|t', 'FORM-06.subscriber retry removes table and registry entry');
+    WHERE c.oid IS NULL)}, 't|t', 'FORM-06.subscriber@retry', 'retry removes table and registry entry');
 
 $before = publish($events);
 publish('DROP TABLE IF EXISTS prices');
-is(publish($events), $before, 'FORM-06.missing repeated DROP emits no event');
+is(publish($events), $before, 'FORM-06.missing@events repeated DROP emits no event');
 progress();
 $sub->stop;
 $pub->stop;

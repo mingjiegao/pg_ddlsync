@@ -67,6 +67,16 @@ sub plan_change
 	return ($action, $target, map { "ALTER TABLE $table $_" } @changes);
 }
 
+# Name the first observation for each distinct behavior on each node.
+# Further steps and optional seeds exercise it again with different data.
+my %observed;
+sub observation
+{
+	my ($key, $node, $description) = @_;
+	my $name = "MIG-01.$key\@$node";
+	return $observed{$name}++ ? $description : "$name $description";
+}
+
 # Seed 19 rolls back a rename. Seed 97 renames then reuses the old name.
 my $marker = 0;
 for my $seed (19, 97, split /,/, $ENV{PG_DDLSYNC_SEEDS} // '')
@@ -112,24 +122,30 @@ for my $seed (19, 97, split /,/, $ENV{PG_DDLSYNC_SEEDS} // '')
 		}
 		++$marker;
 		$a->query_safe("INSERT INTO payments VALUES ($marker)", verbose => 0);
-		check_payment($sub, 'sales', $marker, "MIG-01.progress $label");
+		check_payment($sub, 'sales', $marker, "payment $marker $label");
 		($cols, $rows) = snapshot($b, "pg_temp.$table");
-		for my $side (['publisher', $a], ['subscriber', $b])
+		for my $side (['pub', $a], ['sub', $b])
 		{
-			my $where = "$label on $side->[0]";
-			my ($schema, $actual) = snapshot($side->[1], "public.$table");
+			my ($node, $session) = @$side;
+			my $where = "$label on $node";
+			my ($schema, $actual) = snapshot($session, "public.$table");
 			my $change = $end eq 'rollback' ? 'rollback' : $action;
-			is($schema, $cols, "MIG-01.$change column order, types and defaults $where");
-			is($actual->{1}, $rows->{1}, "MIG-01.history original row $where");
-			is($actual->{2}, $rows->{2}, "MIG-01.update updated row $where");
-			is($actual->{$victim}, $rows->{$victim}, "MIG-01.delete previous key $where");
+			is($schema, $cols, observation($change, "$node-schema", "column order, types and defaults $where"));
+			is($actual->{1}, $rows->{1}, observation('history', $node, "original row $where"));
+			is($actual->{2}, $rows->{2}, observation('update', $node, "updated row $where"));
+			is($actual->{$victim}, $rows->{$victim}, observation('delete', $node, "previous key $where"));
 			is_deeply([@$actual{$before, $after}], [@$rows{$before, $after}],
-				"MIG-01.insert rows inserted before and after DDL $where");
-			is_deeply($actual, $rows, "MIG-01.$end all rows $where");
+				observation('insert', $node, "rows inserted before and after DDL $where"));
+			is_deeply($actual, $rows, observation($end, "$node-rows", "all rows $where"));
 		}
 		$victim = $before unless $end eq 'rollback';
 	}
 }
+
+# The primary key plus these bounds prove there is one payment per step.
+my $payments = 'SELECT count(*), min(id), max(id) FROM payments';
+is($a->query_safe($payments), "$marker|1|$marker", 'MIG-01.progress@pub all payments committed');
+is($b->query_safe($payments), "$marker|1|$marker", 'MIG-01.progress@sub all payments arrived');
 
 $_->quit for ($a, $b);
 $_->stop for ($sub, $pub);

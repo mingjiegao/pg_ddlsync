@@ -63,7 +63,7 @@ for my $op (qw(register unregister))
 		$holder->query_safe("BEGIN; SELECT ddlsync.$function('$table')");
 		$ddl->query_until(qr/starting/,
 			"\\echo starting\nCOMMENT ON TABLE $table IS 'changed';\n");
-		$pub->poll_query_until('postgres', $blocked)
+		ok($pub->poll_query_until('postgres', $blocked), "$case\@wait comment waits for enrollment")
 		  or die "$case comment did not wait for enrollment";
 		$holder->query_safe($end);
 		$ddl->query_safe('SELECT 1');
@@ -71,12 +71,12 @@ for my $op (qw(register unregister))
 		$pub->safe_psql('postgres', "INSERT INTO orders_rc (id) VALUES ($id)");
 		$pub->wait_for_catchup('sub_locks');
 		is($sub->safe_psql('postgres', 'SELECT max(id) FROM orders_rc'), $id,
-			"$case next unrelated write arrives");
+			"$case\@progress next unrelated write arrives");
 		my $comment = "SELECT obj_description('$table'::regclass, 'pg_class')";
-		is($pub->safe_psql('postgres', $comment), 'changed', "$case comment finishes");
+		is($pub->safe_psql('postgres', $comment), 'changed', "$case\@publisher comment finishes");
 		my $managed = ($op eq 'register') == ($end eq 'commit');
 		is($sub->safe_psql('postgres', $comment), $managed ? 'changed' : '',
-			"$case final enrollment determines replay");
+			"$case\@subscriber final enrollment determines replay");
 	}
 }
 
@@ -90,12 +90,12 @@ for my $end (qw(commit abort))
 	my $changes = qq{SELECT attrelid::regclass FROM pg_attribute
 WHERE attname = '$column' ORDER BY attrelid::regclass::text};
 	is($sub->safe_psql('postgres', $changes), 'orders_rr',
-		"CON-03.$end-orders other migration finishes first");
+		"CON-03.$end-orders\@concurrent other migration finishes first");
 	$holder->query_safe($end);
 	$pub->wait_for_catchup('sub_locks');
 	is($sub->safe_psql('postgres', $changes),
 		$end eq 'commit' ? "orders_rc\norders_rr" : 'orders_rr',
-		"CON-03.$end-orders independent changes persist");
+		"CON-03.$end-orders\@outcome independent changes persist");
 }
 
 # An older snapshot must not leave a stale registry row on unregistration.

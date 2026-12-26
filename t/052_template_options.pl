@@ -31,7 +31,7 @@ for my $option (@features, 'all')
 	for my $include (1, 0)
 	{
 		my $mode = $include ? 'INCLUDING' : 'INCLUDING ALL EXCLUDING';
-		my $case = "FORM-08.$option $mode $option";
+		my $case = "FORM-08.$option\@" . ($include ? 'include' : 'exclude');
 		my $table = "copy_${option}_$include";
 		my %has = map { $_ => ($option eq $_ || $option eq 'all' ? $include : !$include) }
 		  @features;
@@ -60,8 +60,8 @@ SELECT id, qty, sku, total FROM $table};
 			# Physical column settings and planner statistics stay local.
 			delete @has{qw(compression statistics storage)} if $session == $b;
 			my $flags = join('|', map { $has{$_} ? 't' : 'f' } @features);
-			my $node = $session == $a ? 'publisher' : 'subscriber';
-			is($session->query_safe($check, verbose => 0), "$flags\n$row", "$case on $node");
+			my $node = $session == $a ? 'pub' : 'sub';
+			is($session->query_safe($check, verbose => 0), "$flags\n$row", "$case-$node $mode $option");
 		}
 	}
 }
@@ -84,36 +84,44 @@ END $$;
 });
 my $inventory = q{SELECT count(*), (SELECT count(*) FROM ddlsync.managed_tables)
 FROM ddlsync.ddl_channel};
-my $before = $a->query_safe($inventory);
+my $next_id = 1;
 my @actions = ('NO ACTION', 'RESTRICT', 'CASCADE', 'SET NULL', 'SET DEFAULT',
 	'SET NULL (sku)', 'SET DEFAULT (sku)');
 for my $match (qw(simple full partial))
 {
+	my $before = $a->query_safe($inventory);
 	for my $delete (@actions)
 	{
 		for my $update (@actions)
 		{
 			my $options = "MATCH $match ON DELETE $delete ON UPDATE $update";
+			my $check = lc "delete-$delete-update-$update";
+			$check =~ s/ \(sku\)/-sku/g;
+			$check =~ tr/ /-/;
 			my $reason = $match eq 'partial' ? qr/MATCH PARTIAL not yet implemented/
 			  : $update =~ /\(/ ? qr/column list .* only supported for ON DELETE/
 			  : qr/constraint "link".*not supported by pg_ddlsync/;
 			like($a->query_safe("SELECT pg_temp.try_fk('$options')", verbose => 0),
-				$reason, "FORM-09.$match $options");
+				$reason, "FORM-09.$match\@$check $options");
 		}
 	}
-}
-is($a->query_safe($inventory), $before, 'no extra event or registration after FK attempts');
-$a->query_safe(q{
-ALTER TABLE payments ADD COLUMN amount int DEFAULT 4;
-INSERT INTO payments VALUES (2, 8);
-});
-$pub->wait_for_catchup('forms');
-is($_->query_safe(q{
+	is($a->query_safe($inventory), $before, "FORM-09.$match\@rollback no extra event or registration");
+
+	# Prove the next backfill and write after each set of rejected actions.
+	my $column = "amount_$match";
+	$next_id++;
+	$a->query_safe(qq{
+ALTER TABLE payments ADD COLUMN $column int DEFAULT 4;
+INSERT INTO payments (id, $column) VALUES ($next_id, 8)});
+	$pub->wait_for_catchup('forms');
+	my $probe = qq{
 SELECT to_regclass('items') IS NULL, count(*) FROM pg_attribute
 WHERE attrelid = 'payments'::regclass AND attname = 'tentative';
-SELECT * FROM payments ORDER BY id}),
-	"t|0\n1|4\n2|8", 'no partial table or column, next migration and payment arrive')
-  for ($a, $b);
+SELECT id,$column FROM payments ORDER BY id};
+	my $rows = join("\n", map { "$_|4" } 1 .. $next_id - 1);
+	is($a->query_safe($probe), "t|0\n$rows\n$next_id|8", "FORM-09.$match\@retry-pub no partial DDL");
+	is($b->query_safe($probe), "t|0\n$rows\n$next_id|8", "FORM-09.$match\@retry-sub backfill and write arrive");
+}
 
 $_->quit for ($a, $b);
 $_->stop for ($sub, $pub);

@@ -21,12 +21,12 @@ my $orders = q{CREATE TABLE orders (
 source($orders);
 target($orders);
 my $schema = report('orders');
-isnt(target($schema), source($schema), 'DEP-02.enum-array preflight detects reversed order');
-like(target($schema), qr/"labels", .*done.*draft/, 'report names the labels in local order');
+isnt(target($schema), source($schema), 'DEP-02.enum-array@report preflight detects reversed order');
+like(target($schema), qr/"labels", .*done.*draft/, 'DEP-02.enum-array@labels report names the labels in local order');
 my $write = q{INSERT INTO orders VALUES (1,'{draft,done}')};
 my $value = 'SELECT advanced FROM orders';
-is(source("BEGIN; $write; $value; ROLLBACK"), 't', 'source comparison');
-is(target("BEGIN; $write; $value; ROLLBACK"), 'f', 'same expression has a different result');
+is(source("BEGIN; $write; $value; ROLLBACK"), 't', 'DEP-02.enum-array@pub source comparison');
+is(target("BEGIN; $write; $value; ROLLBACK"), 'f', 'DEP-02.enum-array@sub same expression has a different result');
 
 # Check both reuse and auto-create. The queued registration must be retryable.
 subscribe($a, $b, 'sales', undef, 'WITH (disable_on_error = true, copy_data = false)');
@@ -38,24 +38,24 @@ for my $case ('existing', 'bootstrap')
 SELECT NOT subenabled FROM pg_subscription WHERE subname='sales'})
 	  or die 'expected registration to stop';
 	like(slurp_file($b->logfile, $offset), qr/enum definitions do not match publisher/,
-		"DEP-02.$case registration stops before storing a divergent row");
-	is(target('SELECT count(*) FROM ddlsync.managed_tables'), '0', 'no registration');
+		"DEP-02.$case\@error registration stops before storing a divergent row");
+	is(target('SELECT count(*) FROM ddlsync.managed_tables'), '0', "DEP-02.$case\@registry no registration");
 	if ($case eq 'existing')
 	{
-		is(target('SELECT count(*) FROM orders'), '0', 'write rolled back');
+		is(target('SELECT count(*) FROM orders'), '0', 'DEP-02.existing@rollback write rolled back');
 		target('DROP TABLE orders');
 	}
 	else
 	{
-		is(target(q{SELECT to_regclass('orders')}), '', 'bootstrap rolled back');
+		is(target(q{SELECT to_regclass('orders')}), '', 'DEP-02.bootstrap@rollback bootstrap rolled back');
 		target("DROP TYPE stage; $labels");
 	}
 	$offset = -s $b->logfile;
 	target('ALTER SUBSCRIPTION sales ENABLE');
 }
 $a->wait_for_catchup('sales');
-is(target($value), 't', 'repaired transaction applies once');
-is(target($schema), source($schema), 'repaired definitions match');
+is(target($value), 't', 'DEP-02.bootstrap@retry repaired transaction applies once');
+is(target($schema), source($schema), 'DEP-02.bootstrap@report repaired definitions match');
 
 # Shared domain and composite dependencies must appear once per table.
 my $nested = q{
@@ -75,10 +75,10 @@ ALTER DOMAIN cost SET DEFAULT 7;
 ALTER TYPE item ADD ATTRIBUTE memo text;
 CREATE OR REPLACE FUNCTION allowed(int) RETURNS boolean LANGUAGE SQL IMMUTABLE RETURN $1 >= 1});
 my $diff = target($quotes);
-like($diff, qr/"type public.cost", "domain default", "7"/, 'DEP-02.domain nested default');
-like($diff, qr/"type public.item", "fields", .*memo/, 'DEP-02.composite nested layout');
+like($diff, qr/"type public.cost", "domain default", "7"/, 'DEP-02.domain@report nested default');
+like($diff, qr/"type public.item", "fields", .*memo/, 'DEP-02.composite@report nested layout');
 like($diff, qr/"function public.allowed\(integer\)", "definition", .*>= 1/,
-	'DEP-02.function dependency of nested domain CHECK');
+	'DEP-02.function@report dependency of nested domain CHECK');
 $b->stop;
 $a->stop;
 done_testing();

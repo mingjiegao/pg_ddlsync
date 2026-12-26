@@ -48,15 +48,15 @@ like($actual, qr/"column fee", "default", .*0\.12345678912345/,
 	'full floating point precision');
 
 $right->safe_psql('postgres', "UPDATE invoice SET label='stale' WHERE id=1");
-is($right->safe_psql('postgres', $report), $expected, 'matching schema despite data drift');
+is($right->safe_psql('postgres', $report), $expected, 'OPS-02.stale-old-row@schema matching schema despite data drift');
 my $labels = 'SELECT id, label FROM invoice ORDER BY id';
-is($left->safe_psql('postgres', $labels), "1|old\n2|new", 'expected rows');
+is($left->safe_psql('postgres', $labels), "1|old\n2|new", 'OPS-02.stale-old-row@expected expected rows');
 is($right->safe_psql('postgres', $labels), "1|stale\n2|new",
-	'OPS-02.stale-old-row a matching new row does not prove earlier values');
+	'OPS-02.stale-old-row@actual a matching new row does not prove earlier values');
 $right->safe_psql('postgres', 'DROP INDEX by_label');
-like($expected, qr/index public.by_label/, 'original index appears in inventory');
+like($expected, qr/index public.by_label/, 'OPS-02.missing-index@original original index appears in inventory');
 unlike($right->safe_psql('postgres', $report), qr/index public.by_label/,
-	'OPS-02.missing-index comparison reveals missing index');
+	'OPS-02.missing-index@missing comparison reveals missing index');
 
 $right->safe_psql('postgres', q{
 ALTER TABLE invoice ALTER COLUMN due SET DEFAULT DATE '2025-02-01';
@@ -65,17 +65,17 @@ ALTER TABLE invoice ALTER COLUMN total SET EXPRESSION AS (qty * 90);
 $actual = $right->safe_psql('postgres', $report);
 isnt($actual, $expected, 'definition drift changes the report');
 like($actual, qr/"public.invoice", "column due", "default", .*2025-02-01/,
-	'OPS-02.wrong-default date mismatch is located by table, column and property');
+	'OPS-02.wrong-default@value date mismatch is located by table, column and property');
 like($actual, qr/"public.invoice", "column total", "generated stored", .*90/,
-	'OPS-02.different-formula generated expression mismatch is visible');
+	'OPS-02.different-formula@formula generated expression mismatch is visible');
 
 $right->safe_psql('postgres', q{SELECT ddlsync.unregister_table('invoice')});
 my $single = "\\set table public.invoice\n$report";
 like($right->safe_psql('postgres', $single), qr/"not registered"/,
-	'OPS-02.missing-registration named target can be present but unregistered');
+	'OPS-02.missing-registration@unregistered named target can be present but unregistered');
 $right->safe_psql('postgres', 'DROP TABLE invoice');
 like($right->safe_psql('postgres', $single), qr/"public.invoice", "table", "registration", "missing table"/,
-	'named target can be absent');
+	'OPS-02.missing-registration@absent named target can be absent');
 
 $right->stop;
 $left->stop;

@@ -34,9 +34,9 @@ SELECT ddlsync.register_table('$table');
 ALTER TABLE $table ADD COLUMN qty int DEFAULT 4;
 INSERT INTO $table VALUES (2, 7)});
 	$pub->wait_for_catchup('enroll');
-	is($sub->safe_psql('postgres', $identity), $original, "$id reuses the existing table");
+	is($sub->safe_psql('postgres', $identity), $original, "$id\@identity reuses the existing table");
 	is($sub->safe_psql('postgres', "SELECT * FROM $table ORDER BY id"),
-		$table eq 'preseeded' ? "1|4\n2|7" : '2|7', "$id preserves history and new writes");
+		$table eq 'preseeded' ? "1|4\n2|7" : '2|7', "$id\@rows preserves history and new writes");
 }
 
 # Verify one mismatched field at a time. An unrelated payment queued after
@@ -139,9 +139,13 @@ INSERT INTO app.sold VALUES (2)});
 	is($sub->safe_psql('postgres', qq{
 SELECT to_regclass('app.$table') IS NULL, (SELECT id FROM app.sold),
        (SELECT id FROM other.$table)}), 't|2|9',
-		"JOIN-09.$variant only the intended table is renamed");
+		"JOIN-09.$variant\@rename only the intended table is renamed");
+	my $registered = q{SELECT count(*) FROM ddlsync.managed_tables WHERE relid='app.sold'::regclass};
+	is($sub->safe_psql('postgres', $registered), '1', "JOIN-09.$variant\@registered rename keeps registration");
 	$pub->safe_psql('postgres', 'DROP TABLE app.sold');
 	$pub->wait_for_catchup('enroll');
+	is($sub->safe_psql('postgres', "SELECT to_regclass('app.sold') IS NULL, id FROM other.$table"),
+		't|9', "JOIN-09.$variant\@drop drop leaves the other schema untouched");
 	$_->safe_psql('postgres', "DROP TABLE other.$table") for ($pub, $sub);
 }
 
@@ -156,19 +160,19 @@ like($err, qr/could not create unique index/, 'duplicate codes prevent the concu
 $pub->safe_psql('postgres', 'TRUNCATE products; ALTER PUBLICATION p_biz ADD TABLE products');
 is($pub->safe_psql('postgres', q{
 SELECT indisvalid FROM pg_index WHERE indexrelid='code_key'::regclass}),
-	'f', 'the invalid index survives on the empty table');
+	'f', 'JOIN-13.invalid-index@invalid the invalid index survives on the empty table');
 my $register = "SELECT ddlsync.register_table('products')";
 ($rc, undef, $err) = $pub->psql('postgres', $register);
 ok($rc && $err =~ /invalid index "code_key" on table "public.products"/,
-	'JOIN-13.invalid-index registration names the invalid index') or BAIL_OUT($err);
+	'JOIN-13.invalid-index@error registration names the invalid index') or BAIL_OUT($err);
 is($pub->safe_psql('postgres', q{
 SELECT (SELECT count(*) FROM ddlsync.managed_tables WHERE relid='products'::regclass),
        (SELECT count(*) FROM ddlsync.ddl_channel WHERE table_name='products')}),
-	'0|0', 'no registration or channel event survives');
+	'0|0', 'JOIN-13.invalid-index@unchanged no registration or channel event survives');
 $pub->safe_psql('postgres', "DROP INDEX code_key; $register; INSERT INTO products VALUES (1,7),(2,7)");
 $pub->wait_for_catchup('enroll');
 is($sub->safe_psql('postgres', 'SELECT * FROM products ORDER BY id'), "1|7\n2|7",
-	'after cleanup both rows with the same code arrive');
+	'JOIN-13.invalid-index@retry after cleanup both rows with the same code arrive');
 
 $sub->stop;
 $pub->stop;

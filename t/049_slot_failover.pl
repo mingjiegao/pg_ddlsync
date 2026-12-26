@@ -28,7 +28,7 @@ sub preflight
 }
 $pub->wait_for_replay_catchup($standby);
 like(preflight(publish($flush), publish($confirmed), $identity), qr/^missing slot\|/,
-	'REC-15.unsynced physical replay alone cannot replace a missing slot');
+	'REC-15.unsynced@preflight physical replay alone cannot replace a missing slot');
 $standby->append_conf('postgresql.conf', 'sync_replication_slots = on');
 $standby->reload;
 my $slot = q{SELECT confirmed_flush_lsn FROM pg_replication_slots
@@ -53,9 +53,9 @@ $standby->poll_query_until('postgres', $slot, $position)
   or die 'failover slot did not reach the acknowledged position';
 
 like(preflight(publish($flush), $position, 'different'), qr/^different publisher\|/,
-	'preflight checks the publisher identity');
+	'REC-15.position@identity preflight checks the publisher identity');
 like(preflight(publish($flush), '0/1', $identity), qr/^slot position mismatch\|/,
-	'REC-15.position a slot name alone is insufficient');
+	'REC-15.position@preflight a slot name alone is insufficient');
 
 replica('SELECT pg_wal_replay_pause()');
 $standby->poll_query_until('postgres', "SELECT pg_get_wal_replay_pause_state() = 'paused'")
@@ -71,43 +71,43 @@ COMMIT;
 INSERT INTO payments VALUES (2)});
 my $target = publish($flush);
 like(preflight($target, $position, $identity), qr/^replay behind\|/,
-	'REC-15.lag the slot is current but the migration has not replayed');
+	'REC-15.lag@preflight the slot is current but the migration has not replayed');
 replica('SELECT pg_wal_replay_resume()');
 $pub->wait_for_replay_catchup($standby);
 like(preflight($target, $position, $identity), qr/^positions match\|/,
-	'REC-15.ready the confirmed position and committed WAL are present');
+	'REC-15.ready@preflight the confirmed position and committed WAL are present');
 my $rows = 'SELECT * FROM orders ORDER BY id; SELECT * FROM payments ORDER BY id';
-is(target($rows), "1|4\n1", 'subscriber is still missing both transactions');
-is(replica($rows), "1|5|10\n2|6|20\n1\n2", 'standby replayed the full backlog');
+is(target($rows), "1|4\n1", 'REC-11.failover@pending subscriber is still missing both transactions');
+is(replica($rows), "1|5|10\n2|6|20\n1\n2", 'REC-15.ready@rows standby replayed the full backlog');
 $pub->stop('immediate');
 $standby->promote;
-is(replica($slot), $position, 'REC-11.failover promotion preserved the unconsumed slot');
-is(replica('SELECT ddlsync.local_node_id()'), $identity, 'publisher identity survived');
+is(replica($slot), $position, 'REC-11.failover@slot promotion preserved the unconsumed slot');
+is(replica('SELECT ddlsync.local_node_id()'), $identity, 'REC-11.failover@identity publisher identity survived');
 my $registry = 'SELECT relid::text FROM ddlsync.managed_tables ORDER BY 1';
-is(replica($registry), "orders\npayments", 'promoted publisher retained both registrations');
+is(replica($registry), "orders\npayments", 'REC-11.failover@registry promoted publisher retained both registrations');
 
 # Reconnect the existing subscription without creating a slot or copying rows.
 my $new_conn = $standby->connstr . ' dbname=postgres';
 target("ALTER SUBSCRIPTION sales CONNECTION '$new_conn'");
 target('ALTER SUBSCRIPTION sales ENABLE');
 check_payment($sub, 'sales', 2);
-is(target($rows), "1|5|10\n2|6|20\n1\n2", 'REC-11.failover pending migration and writes arrived once');
+is(target($rows), "1|5|10\n2|6|20\n1\n2", 'REC-11.failover@backlog pending migration and writes arrived once');
 $standby->wait_for_catchup('sales');
-is(replica("SELECT ddlsync.check_downstream('orders')"), 't', 'new writer sees a ready stream');
+is(replica("SELECT ddlsync.check_downstream('orders')"), 't', 'REC-11.failover@stream new writer sees a ready stream');
 replica(q{
 ALTER TABLE orders RENAME COLUMN price TO amount;
 INSERT INTO orders (id, qty) VALUES (3, 7);
 INSERT INTO payments VALUES (3)});
 check_payment($sub, 'sales', 3);
 is(target('SELECT id, qty, amount FROM orders ORDER BY id'), "1|5|10\n2|6|20\n3|7|10",
-	'REC-11.failover fresh DDL and writes use the migrated definition');
+	'REC-11.failover@next fresh DDL and writes use the migrated definition');
 is(target(q{SELECT column_default FROM information_schema.columns
 WHERE table_schema = 'public' AND table_name = 'orders' AND column_name = 'amount'}),
-	'10', 'the renamed column retains its default on the subscriber');
-is(target($registry), "orders\npayments", 'target retained both registrations');
-is(target($rows), replica($rows), 'all orders and payments agree after promotion');
+	'10', 'REC-11.failover@default the renamed column retains its default on the subscriber');
+is(target($registry), "orders\npayments", 'REC-11.failover@target-registry target retained both registrations');
+is(target($rows), replica($rows), 'REC-11.failover@rows all orders and payments agree after promotion');
 is(target(q{SELECT apply_error_count, sync_table_error_count, confl_update_missing
-FROM pg_stat_subscription_stats WHERE subname = 'sales'}), '0|0|0', 'no replay errors or missing updates');
+FROM pg_stat_subscription_stats WHERE subname = 'sales'}), '0|0|0', 'REC-11.failover@errors no replay errors or missing updates');
 
 $sub->stop;
 $standby->stop;

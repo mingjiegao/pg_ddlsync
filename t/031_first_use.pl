@@ -11,33 +11,34 @@ $pub->init(allows_streaming => 'logical');
 $pub->start;
 my $loaded = q{
 SELECT count(*) FROM pg_get_loaded_modules() WHERE module_name = 'pg_ddlsync'};
-is($pub->safe_psql('postgres', $loaded), '0', 'START-02.preload missing at startup');
+is($pub->safe_psql('postgres', $loaded), '0', 'START-02.preload@before missing at startup');
 $pub->append_conf('postgresql.conf', q{
 shared_preload_libraries = 'pg_ddlsync'
 wal_level = replica
 });
 $pub->restart;
-is($pub->safe_psql('postgres', $loaded), '1', 'restart loaded the extension');
+is($pub->safe_psql('postgres', $loaded), '1', 'START-02.preload@after restart loaded the extension');
 is($pub->safe_psql('postgres', 'SHOW wal_level'), 'replica',
-	'START-02.logical-wal publisher needs logical WAL');
+	'START-02.logical-wal@before publisher needs logical WAL');
 $pub->append_conf('postgresql.conf', "wal_level = logical\ntrack_activities = off");
 $pub->restart;
-is($pub->safe_psql('postgres', 'SHOW wal_level'), 'logical', 'logical WAL enabled');
+is($pub->safe_psql('postgres', 'SHOW wal_level'), 'logical', 'START-02.logical-wal@after logical WAL enabled');
 is($pub->safe_psql('postgres', 'SHOW track_activities'), 'off',
-	'START-02.activity-tracking sender activity would be unavailable');
+	'START-02.activity-tracking@before sender activity would be unavailable');
 $pub->append_conf('postgresql.conf', 'track_activities = on');
 $pub->reload;
-$pub->poll_query_until('postgres', 'SHOW track_activities', 'on')
+ok($pub->poll_query_until('postgres', 'SHOW track_activities', 'on'),
+	'START-02.activity-tracking@after sender activity tracking enabled')
   or die 'could not enable activity tracking';
 $pub->safe_psql('postgres', q{
 CREATE EXTENSION pg_ddlsync;
 CREATE PUBLICATION p_biz FOR ALL TABLES});
 my $sender = q{SELECT count(*) FROM pg_stat_replication
 WHERE application_name = 'sub_demo' AND state = 'streaming'};
-is($pub->safe_psql('postgres', $sender), '0', 'START-02.sender subscription not connected');
+is($pub->safe_psql('postgres', $sender), '0', 'START-02.sender@before subscription not connected');
 my $sub = node('sub');
 subscribe($pub, $sub, 'sub_demo');
-is($pub->safe_psql('postgres', $sender), '1', 'subscription is streaming');
+is($pub->safe_psql('postgres', $sender), '1', 'START-02.sender@after subscription is streaming');
 
 # Use the subscriber-side check from the quick start. The renamed
 # relation must exist before PostgreSQL plans the SELECT against it.
@@ -61,8 +62,8 @@ COMMIT;};
 my $early = $verify;
 $early =~ s/30s/200ms/;
 my ($timeout, undef, $reason) = $sub->psql('postgres', $early);
-isnt($timeout, 0, 'the verification wait is bounded');
-like($reason, qr/statement timeout/, 'a missing table waits without a premature SELECT');
+isnt($timeout, 0, 'START-01.base@timeout the verification wait is bounded');
+like($reason, qr/statement timeout/, 'START-01.base@diagnostic a missing table waits without a premature SELECT');
 
 # Start before the schema exists so the first lookup always misses.
 my $reader = $sub->background_psql('postgres');
@@ -91,13 +92,13 @@ ALTER TABLE app.orders RENAME COLUMN amount TO price;
 ALTER TABLE app.orders RENAME TO vip_orders});
 is($reader->query_safe(''),
 	"1|keyboard|100|10\n2|monitor|300|50",
-	'START-01.base the quick start preserves both orders through both renames');
+	'START-01.base@rows the quick start preserves both orders through both renames');
 $reader->quit;
 is($sub->safe_psql('postgres', q{
 SELECT relid::text, pg_get_serial_sequence('app.vip_orders', 'id')
 FROM ddlsync.managed_tables}),
 	'app.vip_orders|app.orders_id_seq',
-	'JOIN-01.schema-missing bootstrap creates the schema, registration and owned sequence');
+	'JOIN-01.schema-missing@sequence bootstrap creates the schema, registration and owned sequence');
 for my $peer ($pub, $sub)
 {
 	is($peer->safe_psql('postgres', q{
@@ -107,7 +108,7 @@ SELECT (SELECT count(*) FROM pg_indexes
        (SELECT count(*) FROM pg_trigger
         WHERE tgrelid = 'app.vip_orders'::regclass AND NOT tgisinternal),
        (SELECT count(*) FROM pg_event_trigger)}),
-		'1|0|0', 'item index exists without table or event triggers');
+		'1|0|0', 'START-01.base@index-' . $peer->name . ' item index exists without triggers');
 }
 
 $pub->safe_psql('postgres', q{
@@ -116,7 +117,7 @@ SELECT ddlsync.register_table('app.payments');
 INSERT INTO app.payments VALUES (1)});
 $pub->wait_for_catchup('sub_demo');
 is($sub->safe_psql('postgres', 'SELECT * FROM app.payments'), '1',
-	'JOIN-01.schema-exists the next table and payment reach the same schema');
+	'JOIN-01.schema-exists@rows the next table and payment reach the same schema');
 
 # Reconnect to the same quiescent publisher to isolate the effect of
 # retiring the old subscription. The dump/restore test changes publishers.
@@ -140,13 +141,13 @@ my $replace = qq{
 CREATE SUBSCRIPTION resumed CONNECTION '$conn'
     PUBLICATION p_ddl, p_biz WITH (copy_data = false)};
 my ($rc, undef, $err) = $sub->psql('postgres', $replace);
-isnt($rc, 0, 'START-06.disabled-channel a disabled subscription still occupies the channel');
-like($err, qr/only one incoming pg_ddlsync subscription/, 'the error identifies the conflict');
+isnt($rc, 0, 'START-06.disabled-channel@reject a disabled subscription still occupies the channel');
+like($err, qr/only one incoming pg_ddlsync subscription/, 'START-06.disabled-channel@error the error identifies the conflict');
 is($sub->safe_psql('postgres', $inventory), $before,
-	'the failed replacement preserves the old slot and origin inventory');
+	'START-06.disabled-channel@unchanged the failed replacement preserves the old slot and origin inventory');
 my $data = 'SELECT * FROM app.vip_orders ORDER BY id; SELECT * FROM app.payments';
 is($sub->safe_psql('postgres', $data), $pub->safe_psql('postgres', $data),
-	'the two tables agree before skipping the second copy');
+	'START-06.disabled-channel@rows the two tables agree before skipping the second copy');
 $sub->safe_psql('postgres', 'DROP SUBSCRIPTION sub_demo');
 $sub->safe_psql('postgres', $replace);
 wait_ready($pub, $sub, 'resumed');
@@ -155,7 +156,7 @@ ALTER TABLE app.payments ADD COLUMN qty int DEFAULT 3;
 INSERT INTO app.payments VALUES (2, 4)});
 $pub->wait_for_catchup('resumed');
 is($sub->safe_psql('postgres', 'SELECT * FROM app.payments ORDER BY id'),
-	"1|3\n2|4", 'after retirement the same CREATE permits backfill and new rows');
+	"1|3\n2|4", 'START-06.disabled-channel@retry after retirement the same CREATE permits backfill and new rows');
 $sub->stop;
 $pub->stop;
 done_testing();

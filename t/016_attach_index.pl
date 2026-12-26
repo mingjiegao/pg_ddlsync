@@ -50,19 +50,19 @@ is($pub->safe_psql('postgres', $events), '3', 'each attachment emits one USING I
   or BAIL_OUT('the subscriber cannot replay a second CREATE for the same index');
 $pub->wait_for_catchup('sub_attach');
 is($sub->safe_psql('postgres', $index_oids), $before,
-	'all three existing subscriber indexes retain their OIDs');
+	'MIX-04.unique@oids all three existing subscriber indexes retain their OIDs');
 is($sub->safe_psql('postgres', q{SELECT obj_description('store."New Key"'::regclass)}),
-	'preserve this index', 'renamed primary index keeps its comment');
+	'preserve this index', 'MIX-04.primary-key@comment renamed primary index keeps its comment');
 is($sub->safe_psql('postgres', q{
 SELECT conname, conindid::regclass, pg_get_constraintdef(oid)
 FROM pg_constraint WHERE conrelid = 'store.items'::regclass AND contype = 'p'}),
 	'New Key|store."New Key"|PRIMARY KEY (id)',
-	'MIX-04.primary-key preserves the intended column and renames the index');
+	'MIX-04.primary-key@key preserves the intended column and renames the index');
 is($sub->safe_psql('postgres', q{
 SELECT conname, conindid::regclass, pg_get_constraintdef(oid)
 FROM pg_constraint WHERE conrelid = 'store.items'::regclass AND contype = 'u'
 ORDER BY conname}), "code_uq|store.code_uq|UNIQUE (code)\nlbl|store.lbl|UNIQUE (label)",
-	'MIX-04.unique keeps both attached names and key columns');
+	'MIX-04.unique@key keeps both attached names and key columns');
 my $schema = '\i tools/schema.sql';
 is($sub->safe_psql('postgres', $schema), $pub->safe_psql('postgres', $schema),
 	'named, unnamed and renamed constraints match including primary key nullability');
@@ -80,7 +80,7 @@ ALTER TABLE store.items ADD CONSTRAINT renamed UNIQUE USING INDEX code_idx,
 });
 $pub->wait_for_catchup('sub_attach');
 is($sub->safe_psql('postgres', $schema), $pub->safe_psql('postgres', $schema),
-	'multiple attachments can reuse an index name in command order');
+	'MIX-04.unique@reuse multiple attachments can reuse an index name in command order');
 
 $pub->safe_psql('postgres', q{
 SET ROLE migration;
@@ -88,7 +88,7 @@ ALTER TABLE store.items DROP CONSTRAINT renamed, DROP CONSTRAINT code_idx;
 INSERT INTO store.items VALUES (1, 'A', 'blue', 'tag3');
 });
 $pub->wait_for_catchup('sub_attach');
-is($sub->safe_psql('postgres', $index_oids), '', 'dropping constraints leaves no stale index');
+is($sub->safe_psql('postgres', $index_oids), '', 'MIX-04.unique@drop dropping constraints leaves no stale index');
 is($sub->safe_psql('postgres', q{SELECT tag FROM store.items ORDER BY tag}),
 	"tag1\ntag2\ntag3", 'both original and duplicate values arrived after cleanup');
 

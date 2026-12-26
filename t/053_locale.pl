@@ -27,16 +27,16 @@ SELECT FROM pg_stat_subscription WHERE subname='regional' AND pid IS NOT NULL)})
 
 sub blocked
 {
-	my ($id, $sql, $error) = @_;
+	my ($id, $sql, $error, $label) = @_;
 	my $offset = -s $sub->logfile;
 	publish("$sql; INSERT INTO payments VALUES ($id)");
 	$sub->poll_query_until('postgres', qq{
 SELECT NOT subenabled OR EXISTS (SELECT FROM payments WHERE id=$id)
 FROM pg_subscription WHERE subname='regional'})
 	  or die "timed out waiting for payment $id";
-	is(target('SELECT subenabled FROM pg_subscription'), 'f', 'subscription disabled');
-	ok($sub->log_contains($error, $offset), 'apply identifies the invalid input');
-	is(target("SELECT count(*) FROM payments WHERE id=$id"), 0, 'payment is queued');
+	is(target('SELECT subenabled FROM pg_subscription'), 'f', "$label-disabled subscription disabled");
+	ok($sub->log_contains($error, $offset), "$label-error apply identifies the invalid input");
+	is(target("SELECT count(*) FROM payments WHERE id=$id"), 0, "$label-pending payment is queued");
 }
 
 my $us = "ALTER DATABASE postgres SET lc_monetary = 'en_US.UTF-8'";
@@ -61,15 +61,15 @@ check_payment($sub, 'regional', 0);
 
 subtest 'LOCALE-01.money' => sub {
 	plan skip_all => 'requires en_US.UTF-8 and de_DE.UTF-8' unless $money;
-	isnt(target('SHOW lc_monetary'), publish('SHOW lc_monetary'), 'different monetary formats');
+	isnt(target('SHOW lc_monetary'), publish('SHOW lc_monetary'), 'LOCALE-01.money@locales different monetary formats');
 	blocked(1, q{
 CREATE TABLE prices(id int PRIMARY KEY, amount money);
 SELECT ddlsync.register_table('prices');
-INSERT INTO prices VALUES (1,1234.56::money)}, qr/invalid input syntax for type money/);
-	is(target('SELECT count(*) FROM prices'), 0, 'no misinterpreted amount was committed');
+INSERT INTO prices VALUES (1,1234.56::money)}, qr/invalid input syntax for type money/, 'LOCALE-01.money@apply');
+	is(target('SELECT count(*) FROM prices'), 0, 'LOCALE-01.money@rollback no misinterpreted amount was committed');
 	target($us);
 	resume_apply();
-	check_payment($sub, 'regional', 1);
+	check_payment($sub, 'regional', 1, 'LOCALE-01.money@retry');
 	# Only the DDL session uses a decimal comma. An en_US reader can
 	# silently interpret the Argentine dollar amount "$ 12,34" as 1234.
 	my $locale = 'es_AR.UTF-8';
@@ -77,13 +77,13 @@ INSERT INTO prices VALUES (1,1234.56::money)}, qr/invalid input syntax for type 
 	is(publish(qq{
 SET lc_monetary = '$locale';
 ALTER TABLE prices ADD COLUMN fee money DEFAULT '12,34';
-SHOW lc_monetary}), $locale, 'restore the DDL session monetary format');
+SHOW lc_monetary}), $locale, 'LOCALE-01.money@restore restore the DDL session monetary format');
 	publish(q{
 INSERT INTO prices VALUES (2,(-9.87)::money);
 INSERT INTO payments VALUES (2)});
 	check_payment($sub, 'regional', 2);
 	is($_->safe_psql('postgres', 'SELECT id,amount::numeric,fee::numeric FROM prices ORDER BY id'),
-		"1|1234.56|12.34\n2|-9.87|12.34", 'MIX-08.money historical and new amounts on ' . $_->name)
+		"1|1234.56|12.34\n2|-9.87|12.34", 'MIX-08.money@' . $_->name . ' historical and new amounts')
 	  for ($pub, $sub);
 };
 
@@ -103,13 +103,13 @@ INSERT INTO choices VALUES (1,'APPLE');
 INSERT INTO payments VALUES (3)});
 	check_payment($sub, 'regional', 3);
 	my $report = "\\set table public.labels\n\\i tools/schema.sql";
-	isnt(target($report), publish($report), 'comparison reveals different collation providers');
+	isnt(target($report), publish($report), 'LOCALE-02.collation@report comparison reveals different collation providers');
 	# Only the generation expression references customer_sort on this table.
 	my $choices = "\\set table public.choices\n\\i tools/schema.sql";
 	my $stored = 'SELECT id,hit FROM choices ORDER BY id';
-	is(publish($stored), '1|t', 'ICU matches the case variant');
-	is(target($stored), '1|f', 'libc stores a different result');
-	isnt(target($choices), publish($choices), 'LOCALE-02.expression report exposes the expression collation mismatch');
+	is(publish($stored), '1|t', 'LOCALE-02.expression@pub ICU matches the case variant');
+	is(target($stored), '1|f', 'LOCALE-02.expression@sub libc stores a different result');
+	isnt(target($choices), publish($choices), 'LOCALE-02.expression@report report exposes the expression collation mismatch');
 	my $order = "SELECT string_agg(name,',' ORDER BY name) FROM labels";
 	my $probe = q{
 BEGIN;
@@ -117,10 +117,10 @@ WITH added AS (
   INSERT INTO labels VALUES (4,'APPLE') ON CONFLICT DO NOTHING RETURNING id)
 SELECT count(*) FROM added;
 ROLLBACK};
-	is(publish($order), 'apple,Zebra', 'ICU sorts by letters');
-	is(target($order), 'Zebra,apple', 'libc C sorts by bytes');
-	is(publish($probe), 0, 'ICU rejects the duplicate');
-	is(target($probe), 1, 'libc C permits a different case');
+	is(publish($order), 'apple,Zebra', 'LOCALE-02.collation@order-pub ICU sorts by letters');
+	is(target($order), 'Zebra,apple', 'LOCALE-02.collation@order-sub libc C sorts by bytes');
+	is(publish($probe), 0, 'LOCALE-02.collation@unique-pub ICU rejects the duplicate');
+	is(target($probe), 1, 'LOCALE-02.collation@unique-sub libc C permits a different case');
 
 	# Quiesce the writer for repair. Simulate an outdated recorded version
 	# without requiring a second ICU installation.
@@ -137,12 +137,12 @@ COMMIT});
 	my $current = q{
 SELECT collversion=pg_collation_actual_version(oid)
 FROM pg_collation WHERE oid='customer_sort'::regcollation};
-	is(target($current), 'f', 'recorded and installed ICU versions disagree');
-	isnt(target($report), publish($report), 'comparison includes the recorded version');
+	is(target($current), 'f', 'LOCALE-02.collation@stale recorded and installed ICU versions disagree');
+	isnt(target($report), publish($report), 'LOCALE-02.collation@version comparison includes the recorded version');
 	target('REINDEX TABLE labels; ALTER COLLATION customer_sort REFRESH VERSION');
-	is(target($current), 't', 'version current after rebuilding the index');
-	is(target($report), publish($report), 'collation definitions agree after repair');
-	is(target($choices), publish($choices), 'expression collations agree after repair');
+	is(target($current), 't', 'LOCALE-02.collation@rebuild version current after rebuilding the index');
+	is(target($report), publish($report), 'LOCALE-02.collation@repair collation definitions agree after repair');
+	is(target($choices), publish($choices), 'LOCALE-02.expression@repair expression collations agree after repair');
 	publish(q{
 ALTER TABLE labels ADD COLUMN active boolean DEFAULT true;
 INSERT INTO labels VALUES (3,'banana',false);
@@ -152,9 +152,9 @@ INSERT INTO payments VALUES (4)});
 	for my $node ($pub, $sub)
 	{
 		is($node->safe_psql('postgres', 'SELECT id,name,active FROM labels ORDER BY name'),
-			"2|apple|t\n3|banana|f\n1|Zebra|t", 'matching backfill and ordering on old and new rows');
-		is($node->safe_psql('postgres', $probe), 0, 'matching uniqueness after repair');
-		is($node->safe_psql('postgres', $stored), "1|t\n2|t", 'rewritten and new stored values agree');
+			"2|apple|t\n3|banana|f\n1|Zebra|t", 'LOCALE-02.collation@rows-' . $node->name . ' matching backfill and ordering on old and new rows');
+		is($node->safe_psql('postgres', $probe), 0, 'LOCALE-02.collation@unique-after-' . $node->name . ' matching uniqueness after repair');
+		is($node->safe_psql('postgres', $stored), "1|t\n2|t", 'LOCALE-02.expression@rows-' . $node->name . ' rewritten and new stored values agree');
 	}
 };
 
@@ -185,20 +185,20 @@ INSERT INTO payments VALUES (5)});
 		my ($a, $b) = (publish($report), target($report));
 		if ($table eq 'aligned')
 		{
-			is($a, $b, 'matching range collations agree');
+			is($a, $b, 'LOCALE-03.range@aligned matching range collations agree');
 			next;
 		}
-		like($a, qr/"range collation", "public\.band_sort"/, "$table names the range collation");
-		like($a, qr/collation public\.band_sort.*provider\\": \\"i\\".*recorded/, "$table includes ICU and version");
-		isnt($a, $b, "$table exposes the provider mismatch");
+		like($a, qr/"range collation", "public\.band_sort"/, "LOCALE-03.range\@$table-name names the range collation");
+		like($a, qr/collation public\.band_sort.*provider\\": \\"i\\".*recorded/, "LOCALE-03.range\@$table-provider includes ICU and version");
+		isnt($a, $b, "LOCALE-03.range\@$table-report exposes the provider mismatch");
 	}
 	my $value = 'SELECT hit FROM intervals';
-	is(publish($value), 't', 'ICU includes B in the range');
-	is(target($value), 'f', 'byte ordering excludes B from the same range');
+	is(publish($value), 't', 'LOCALE-03.range@pub ICU includes B in the range');
+	is(target($value), 'f', 'LOCALE-03.range@sub byte ordering excludes B from the same range');
 };
 
 subtest 'LOCALE-04.interval' => sub {
-	is(target('SHOW IntervalStyle'), 'iso_8601', 'subscriber uses ISO intervals');
+	is(target('SHOW IntervalStyle'), 'iso_8601', 'LOCALE-04.interval@style subscriber uses ISO intervals');
 	publish(q{
 CREATE TABLE periods(id int PRIMARY KEY);
 SELECT ddlsync.register_table('periods');
@@ -208,8 +208,8 @@ INSERT INTO periods VALUES (1)});
   ADD COLUMN y interval year to month DEFAULT '-1-2',
   ADD COLUMN u interval DEFAULT 'infinity'};
 	is(publish("BEGIN; $add; SHOW IntervalStyle; ROLLBACK; SHOW IntervalStyle"),
-		"sql_standard\nsql_standard", 'source style survives DDL and rollback');
-	is(publish("$add; SHOW IntervalStyle"), 'sql_standard', 'source style survives commit');
+		"sql_standard\nsql_standard", 'LOCALE-04.interval@rollback source style survives DDL and rollback');
+	is(publish("$add; SHOW IntervalStyle"), 'sql_standard', 'LOCALE-04.interval@commit source style survives commit');
 	publish(q{
 INSERT INTO periods(id) VALUES (2);
 ALTER TABLE periods ALTER v SET DEFAULT '-2 +01:02:03.4567', ALTER u SET DEFAULT '-infinity';
@@ -219,12 +219,12 @@ INSERT INTO payments VALUES (6)});
 	check_payment($sub, 'regional', 6);
 	my $values = q{SELECT id, interval_send(v), interval_send(y), interval_send(u)
 FROM periods ORDER BY id};
-	is(target($values), publish($values), 'mixed signs, rounding and infinities match byte for byte');
+	is(target($values), publish($values), 'LOCALE-04.interval@rows mixed signs, rounding and infinities match byte for byte');
 	my $defs = q{SET IntervalStyle = 'postgres';
 SELECT attname, format_type(atttypid, atttypmod), pg_get_expr(adbin, adrelid)
 FROM pg_attrdef JOIN pg_attribute ON attrelid=adrelid AND attnum=adnum
 WHERE adrelid='periods'::regclass ORDER BY attnum};
-	is(target($defs), publish($defs), 'interval field ranges, precision and defaults match');
+	is(target($defs), publish($defs), 'LOCALE-04.interval@catalog interval field ranges, precision and defaults match');
 };
 
 subtest 'LOCALE-05.xml' => sub {
@@ -246,12 +246,13 @@ INSERT INTO payments VALUES (7)});
 		target('ALTER SUBSCRIPTION regional DISABLE');
 		target('ALTER DATABASE postgres SET xmloption = document');
 		resume_apply();
-		blocked($id, $sql, qr/invalid XML document/);
-		is(target($count), 0, "$table change rolled back");
+		my $label = $table eq 'native_xml' ? 'LOCALE-05.xml@native' : 'LOCALE-05.xml@alter';
+		blocked($id, $sql, qr/invalid XML document/, $label);
+		is(target($count), 0, "$label-rollback $table change rolled back");
 		target('ALTER DATABASE postgres SET xmloption = content');
 		resume_apply();
-		check_payment($sub, 'regional', $id);
-		is(target("SELECT id,v::text FROM $table"), '1|<a/><b/>', "$table fragment after retry");
+		check_payment($sub, 'regional', $id, "$label-retry");
+		is(target("SELECT id,v::text FROM $table"), '1|<a/><b/>', "$label-rows $table fragment after retry");
 	}
 };
 

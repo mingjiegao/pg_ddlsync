@@ -55,7 +55,7 @@ JOIN pg_attribute a ON a.attrelid=m.relid AND a.attname='fee' AND a.attnotnull
 JOIN pg_attrdef d ON d.adrelid=m.relid AND d.adnum=a.attnum
 WHERE pg_get_expr(d.adbin,d.adrelid) = i::text
   AND (SELECT count(*) FROM pg_index k WHERE k.indrelid=m.relid AND k.indisvalid) = 3
-}), "$tables\n$tables", "LOAD-05.$name registrations, defaults and valid indexes");
+}), "$tables\n$tables", "LOAD-05.$name\@metadata registrations, defaults and valid indexes");
 	is($node->safe_psql('postgres', qq{
 SELECT format(\$sql\$
     SELECT 'wide_%1\$s' FROM wide_%1\$s
@@ -63,13 +63,13 @@ SELECT format(\$sql\$
         $fields AND ((id=1 AND fee=%1\$s) OR (id=2 AND fee=0))) <> 2
 \$sql\$, i) FROM generate_series(1,$tables) i
 \\gexec
-}), '', "LOAD-05.$name historical values and new writes across all columns");
+}), '', "LOAD-05.$name\@rows historical values and new writes across all columns");
 	diag("$name database bytes " . $node->safe_psql('postgres',
 		'SELECT pg_database_size(current_database())'));
 }
 is($sub->safe_psql('postgres', q{
 SELECT apply_error_count, sync_table_error_count
-FROM pg_stat_subscription_stats WHERE subname = 'scale'}), '0|0', 'LOAD-05.errors no replay errors');
+FROM pg_stat_subscription_stats WHERE subname = 'scale'}), '0|0', 'LOAD-05.errors@stats no replay errors');
 $sub->stop;
 $pub->stop;
 done_testing();

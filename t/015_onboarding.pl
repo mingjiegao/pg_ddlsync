@@ -18,12 +18,12 @@ my $b = node('b', "$table; CREATE PUBLICATION p_down FOR ALL TABLES");
 my $c = node('c', $table);
 subscribe($a, $b, 'ab');
 my $check = q{SELECT ddlsync.check_downstream('orders')};
-is($b->safe_psql('postgres', $check), 'f', 'ROUTE-09.terminal no outgoing stream on a terminal node');
+is($b->safe_psql('postgres', $check), 'f', 'ROUTE-09.terminal@coverage no outgoing stream on a terminal node');
 subscribe($b, $c, 'bc', 'p_down', 'WITH (streaming = off)');
 is($a->safe_psql('postgres', $check), 't', 'first hop is covered');
 my ($ret, $out, $err) = $b->psql('postgres', $check);
-isnt($ret, 0, 'ROUTE-09.missing-ddl second hop reports missing channel');
-like($err, qr/"bc".*"p_down".*"p_ddl"/, 'error identifies slot and publication');
+isnt($ret, 0, 'ROUTE-09.missing-ddl@rejected second hop reports missing channel');
+like($err, qr/"bc".*"p_down".*"p_ddl"/, 'ROUTE-09.missing-ddl@diagnostic error identifies slot and publication');
 
 $a->safe_psql('postgres', q{
 SELECT ddlsync.register_table('orders');
@@ -33,10 +33,10 @@ $a->wait_for_catchup('ab');
 $b->wait_for_catchup('bc', 'replay', $b->lsn('insert'));
 my $registered = q{SELECT count(*) FROM ddlsync.managed_tables
     WHERE relid = 'orders'::regclass};
-is($c->safe_psql('postgres', $registered), '0', 'a missed registration needs a refresh');
+is($c->safe_psql('postgres', $registered), '0', 'ROUTE-09.missing-ddl@registry a missed registration needs a refresh');
 $c->safe_psql('postgres', 'ALTER SUBSCRIPTION bc ADD PUBLICATION p_ddl');
 wait_channel($b, $c, 'bc');
-is($b->safe_psql('postgres', $check), 't', 'ROUTE-09.covered-relay corrected second hop is covered');
+is($b->safe_psql('postgres', $check), 't', 'ROUTE-09.covered-relay@coverage corrected second hop is covered');
 my $refresh = q{SELECT ddlsync.refresh_table('orders')};
 $a->safe_psql('postgres', $refresh);
 $a->safe_psql('postgres', q{
@@ -45,12 +45,12 @@ INSERT INTO orders VALUES (2);
 });
 $a->wait_for_catchup('ab');
 $b->wait_for_catchup('bc', 'replay', $b->lsn('insert'));
-is($c->safe_psql('postgres', $registered), '1', 'refresh is forwarded by a registered relay');
+is($c->safe_psql('postgres', $registered), '1', 'ROUTE-09.covered-relay@registry refresh is forwarded by a registered relay');
 is($c->safe_psql('postgres', q{SELECT to_regclass('orders_idx'), count(*) FROM orders}),
-	'orders_idx|2', 'index and data reached the last node');
+	'orders_idx|2', 'ROUTE-09.covered-relay@rows index and data reached the last node');
 is($b->safe_psql('postgres', q{SELECT ddl_sql LIKE '%CREATE TABLE%'
 FROM ddlsync.ddl_channel WHERE op_type = 'register_table' AND ddl_sql LIKE 'EMPTY=0%'}),
-	'f', 'populated table forwards just the signature');
+	'f', 'ROUTE-03.populated-ready@payload populated table forwards just the signature');
 
 # A new fan-out target joins after the table has rows. Force one schema
 # mismatch and retry the original event after correcting the extra column.
@@ -63,11 +63,12 @@ $a->safe_psql('postgres', $refresh);
 $d->poll_query_until('postgres',
 	q{SELECT NOT subenabled FROM pg_subscription WHERE subname = 'ad'})
   or die 'expected the new subscriber to reject the incompatible table';
-is($d->safe_psql('postgres', $registered), '0', 'no enrollment of incompatible table');
+is($d->safe_psql('postgres', $registered), '0',
+	'ROUTE-03.populated-ready@blocked no enrollment of incompatible table');
 $a->safe_psql('postgres', 'INSERT INTO orders VALUES (3)');
 $a->wait_for_catchup('ab');
 is($b->safe_psql('postgres', 'SELECT count(*) FROM orders'), '3',
-	'the existing subscriber continues to apply rows');
+	'ROUTE-03.populated-ready@unaffected the existing subscriber continues to apply rows');
 $d->safe_psql('postgres', 'ALTER TABLE orders DROP COLUMN extra');
 $d->safe_psql('postgres', 'ALTER SUBSCRIPTION ad ENABLE');
 $a->wait_for_catchup('ad');
@@ -82,13 +83,16 @@ $a->wait_for_catchup('ab');
 $b->wait_for_catchup('bc', 'replay', $b->lsn('insert'));
 for my $n ($b, $c, $d)
 {
+	my $name = $n->name;
 	is($n->safe_psql('postgres', "SELECT to_regclass('after_refresh')"), 'after_refresh',
-		'ROUTE-03.populated-ready the next index reaches each node');
-	is($n->safe_psql('postgres', $registered), '1', 'exactly one registration after refresh');
+		"ROUTE-03.populated-ready\@index-$name the next index reaches $name");
+	is($n->safe_psql('postgres', $registered), '1',
+		"ROUTE-03.populated-ready\@registry-$name exactly one registration after refresh");
 	is($n->safe_psql('postgres', 'SELECT id, amount FROM orders ORDER BY id'),
-		"1|10\n2|10\n3|10\n4|40", 'initial copy and new rows applied exactly once');
+		"1|10\n2|10\n3|10\n4|40", "ROUTE-03.populated-ready\@rows-$name initial copy and new rows applied exactly once");
 }
-is($b->safe_psql('postgres', $stamp), $old, 'refresh keeps the original registration time');
+is($b->safe_psql('postgres', $stamp), $old,
+	'ROUTE-03.populated-ready@timestamps refresh keeps the original registration time');
 
 # A transit node with a pre-existing table still needs bootstrap SQL for C.
 my $empty = 'CREATE TABLE empty_orders (id int PRIMARY KEY)';
@@ -97,7 +101,7 @@ $a->safe_psql('postgres', "$empty; SELECT ddlsync.register_table('empty_orders')
 $a->wait_for_catchup('ab');
 $b->wait_for_catchup('bc', 'replay', $b->lsn('insert'));
 is($c->safe_psql('postgres', "SELECT to_regclass('empty_orders')"), 'empty_orders',
-	'empty table can still be created on the last hop');
+	'ROUTE-03.empty-missing@bootstrap empty table can still be created on the last hop');
 # A new terminal joins the cascade after an earlier migration.
 $a->safe_psql('postgres', 'ALTER TABLE empty_orders ADD COLUMN qty int DEFAULT 7');
 $a->wait_for_catchup('ab');
@@ -123,10 +127,13 @@ $a->wait_for_catchup('ab');
 $a->wait_for_catchup('ad');
 $b->wait_for_catchup($_, 'replay', $b->lsn('insert')) for qw(bc be);
 is_deeply([map { $_->safe_psql('postgres', $empty_stamp) } @existing], \@before,
-	'ROUTE-03.empty-missing repeated refresh preserves existing registrations');
+	'ROUTE-03.empty-missing@timestamps repeated refresh preserves existing registrations');
+is($late->safe_psql('postgres', q{
+SELECT relid, srsubstate FROM ddlsync.managed_tables JOIN pg_subscription_rel ON srrelid = relid}),
+	'empty_orders|r', 'ROUTE-03.new-last-hop@registry repeated refresh creates one READY mapping');
 is($late->safe_psql('postgres', q{
 SELECT to_regclass('later'), id, qty FROM empty_orders}),
-	'later|1|7', 'ROUTE-03.new-last-hop empty target receives prior definition, new index and row');
+	'later|1|7', 'ROUTE-03.new-last-hop@rows empty target receives prior definition, new index and row');
 $late->stop;
 $d->stop;
 $c->stop;

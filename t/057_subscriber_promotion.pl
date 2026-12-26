@@ -45,12 +45,12 @@ $sub->wait_for_replay_catchup($standby);
 $sub->stop('fast');
 $standby->promote;
 sub target { return $standby->safe_psql('postgres', shift); }
-is(target($origin), $position, 'REC-13.subscriber promotion preserved origin progress');
-is(target('SELECT relid FROM ddlsync.managed_tables'), 'orders', 'registration survived');
+is(target($origin), $position, 'REC-13.subscriber@origin promotion preserved origin progress');
+is(target('SELECT relid FROM ddlsync.managed_tables'), 'orders', 'REC-13.subscriber@registry registration survived');
 is(target(q{SELECT srrelid::regclass, srsubstate FROM pg_subscription_rel
 ORDER BY srrelid::regclass::text}), "ddlsync.ddl_channel|r\norders|r",
-	'channel and table remain READY');
-is(target('SELECT * FROM orders'), '1', 'pending migration has not yet run');
+	'REC-13.subscriber@mapping channel and table remain READY');
+is(target('SELECT * FROM orders'), '1', 'REC-13.subscriber@pending pending migration has not yet run');
 my $check = qq{\\set node_id '$node'
 \\set subid $subid
 \\set slot $slot
@@ -60,21 +60,21 @@ my $check = qq{\\set node_id '$node'
 my $wrong_slot = $check;
 $wrong_slot =~ s/set slot sales/set slot other/;
 my ($rc, undef, $err) = $standby->psql('postgres', $wrong_slot);
-isnt($rc, 0, 'positions for a different slot cannot authorize resumption');
-like($err, qr/different subscription or slot/, 'slot mismatch is identified');
+isnt($rc, 0, 'REC-17.ready@wrong-slot positions for a different slot cannot authorize resumption');
+like($err, qr/different subscription or slot/, 'REC-17.ready@diagnostic slot mismatch is identified');
 like(target($check), qr/subscriber positions and mappings match/,
-	'REC-17.ready the promoted subscriber can resume its original stream');
+	'REC-17.ready@preflight the promoted subscriber can resume its original stream');
 target('ALTER SUBSCRIPTION sales ENABLE');
 $pub->wait_for_catchup('sales');
-is(target('SELECT * FROM orders ORDER BY id'), "1|5\n2|42", 'queued transaction arrived once');
+is(target('SELECT * FROM orders ORDER BY id'), "1|5\n2|42", 'REC-13.subscriber@backlog queued transaction arrived once');
 $pub->safe_psql('postgres', q{
 ALTER TABLE orders RENAME COLUMN qty TO amount;
 INSERT INTO orders VALUES (3, 7)});
 $pub->wait_for_catchup('sales');
 is(target('SELECT id, amount FROM orders ORDER BY id'), "1|5\n2|42\n3|7",
-	'new migration follows the queued transaction');
+	'REC-13.subscriber@next new migration follows the queued transaction');
 is(target(q{SELECT apply_error_count, sync_table_error_count
-FROM pg_stat_subscription_stats WHERE subname = 'sales'}), '0|0', 'no replication errors');
+FROM pg_stat_subscription_stats WHERE subname = 'sales'}), '0|0', 'REC-13.subscriber@errors no replication errors');
 
 $standby->stop;
 $pub->stop;

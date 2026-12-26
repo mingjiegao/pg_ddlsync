@@ -2292,6 +2292,65 @@ prepare_replay_alter(Oid relid, AlterTableStmt *alter)
 		list_free(expand_type_dependencies(types, 0, NULL));
 }
 
+/*
+ * A subscriber-only domain rule can be reached solely through an expression,
+ * even when the publisher has no enum signature to send. Use the dependencies
+ * recorded by PostgreSQL for the new objects, including implicit casts.
+ */
+static void
+check_replay_expressions(Oid relid, Node *stmt)
+{
+	List	   *types = NIL;
+
+	if (IsA(stmt, IndexStmt))
+	{
+		const char *name = castNode(IndexStmt, stmt)->idxname;
+
+		/* The publisher deparses indexes and constraints with explicit names. */
+		if (name)
+		{
+			Oid			indexoid = get_relname_relid(name, get_rel_namespace(relid));
+
+			types = queue_expression_types(types, RelationRelationId, indexoid);
+		}
+	}
+	else if (IsA(stmt, AlterTableStmt))
+	{
+		foreach_node(AlterTableCmd, cmd, castNode(AlterTableStmt, stmt)->cmds)
+		{
+			const char *name = cmd->name;
+
+			if (cmd->subtype == AT_AddConstraint || cmd->subtype == AT_ValidateConstraint)
+			{
+				if (cmd->subtype == AT_AddConstraint)
+				{
+					Constraint *con = castNode(Constraint, cmd->def);
+
+					if (con->contype != CONSTR_CHECK)
+						continue;
+					name = con->conname;
+				}
+				if (name)
+					types = queue_expression_types(types, ConstraintRelationId,
+												   get_relation_constraint_oid(relid, name, false));
+			}
+			else if (cmd->subtype == AT_AddColumn || cmd->subtype == AT_SetExpression ||
+					 (cmd->subtype == AT_ColumnDefault && cmd->def))
+			{
+				Oid			def;
+
+				if (cmd->subtype == AT_AddColumn)
+					name = castNode(ColumnDef, cmd->def)->colname;
+				def = GetAttrDefaultOid(relid, get_attnum(relid, name));
+				if (OidIsValid(def))
+					types = queue_expression_types(types, AttrDefaultRelationId, def);
+			}
+		}
+	}
+	if (types)
+		list_free(expand_type_dependencies(types, 0, NULL));
+}
+
 static void
 run_replay_ddl(RawStmt *raw, const char *sql)
 {
@@ -2516,6 +2575,7 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 		if (IsA(raw->stmt, AlterTableStmt))
 			prepare_replay_alter(relid, castNode(AlterTableStmt, raw->stmt));
 		run_replay_ddl(raw, event->sql);
+		check_replay_expressions(relid, raw->stmt);
 
 		if (event->op == DDL_DROP_TABLE)
 			registry_remove_relid(relid);

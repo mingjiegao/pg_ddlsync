@@ -16,10 +16,11 @@ open my $matrix, '>', 'TEST_MATRIX.md' or die $!;
 print $matrix <<'MATRIX';
 | ID | Priority | Action | Run | Checks | Expected result |
 | SAMPLE-01 | P0 | Change | base | pub, sub | Both nodes agree. |
-| ID | Priority | Action | Run | Expected result |
-| SAMPLE-02 | P2 | Load | base | Writes arrive. |
+| SAMPLE-02 | P2 | Load | base | rows | Writes arrive. |
 | ID | Priority | Action | live | undo | Checks | Expected result |
 | SAMPLE-03 | P2 | Alter | S | — | data | Existing rows agree. |
+| ID | Priority | Action | Run | Checks | Expected result |
+| SAMPLE-04 | P2 | Repair | pause, resume | rows<br>pause @blocked<br>resume @next | Resume once. |
 MATRIX
 close $matrix;
 
@@ -50,8 +51,21 @@ check("$sub\nok 3 - SAMPLE-01.base\@sub", qr/Duplicate observations/, 'duplicate
 check("$sub\nok 3 - SAMPLE-01.base\@other", qr/Unknown IDs/, 'unexpected check');
 $ENV{PG_DDLSYNC_LOAD} = 1;
 check($sub, qr/Missing IDs: SAMPLE-02\.base/, 'load coverage enabled');
-my $load = "$sub\nok 3 - SAMPLE-02.base";
+my $load = "$sub\nok 3 - SAMPLE-02.base\@rows";
 check($load, qr/Missing observations: SAMPLE-03\.live\@data/, 'missing grid observation');
-check("$load\nok 4 - SAMPLE-03.live\@data", undef, 'applicable grid stage covered');
+$load .= "\nok 4 - SAMPLE-03.live\@data\nok 5 - SAMPLE-04.pause\@rows\nok 6 - SAMPLE-04.resume\@rows";
+check($load, qr/Missing observations: SAMPLE-04\.pause\@blocked SAMPLE-04\.resume\@next/,
+	'common checks do not replace case-specific observations');
+$load .= "\nok 7 - SAMPLE-04.pause\@blocked\nok 8 - SAMPLE-04.resume\@next";
+check($load, undef, 'grid and case-specific observations covered');
+check("$load\nok 9 - SAMPLE-04.pause\@next", qr/Unknown IDs/, 'only valid for resume');
+check("$load\n# Subtest: SAMPLE-04.pause\@rows", qr/subtest name/, 'a subtest is not an assertion');
+check("$load\nok 9 - see SAMPLE-04.pause\@rows", qr/must start/, 'no incidental evidence in description');
+
+# No future case may fall back to ID-only coverage.
+open my $more, '>>', 'TEST_MATRIX.md' or die $!;
+print $more "| SAMPLE-05 | P1 | Test | a, b | a \@rows | Missing b. |\n";
+close $more;
+check($load, qr/missing checks for b/, 'incomplete matrix row');
 chdir $root or die $!;
 done_testing();

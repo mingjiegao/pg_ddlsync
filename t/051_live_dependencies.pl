@@ -50,17 +50,17 @@ INSERT INTO payments VALUES ($marker)});
 	$sub->wait_for_log(qr/ERROR:  relation "public\.$seq" does not exist/, $offset);
 	is(target(qq{
 SELECT to_regclass('$copy') IS NULL, NOT EXISTS (SELECT FROM payments WHERE id = $marker)}),
-		't|t', "$case no partial table or subsequent payment");
+		't|t', "$case\@blocked no partial table or subsequent payment");
 
-	is(target($registry), $before, "$case failed registration left the inventory intact");
+	is(target($registry), $before, "$case\@registry failed registration left the inventory intact");
 	target("CREATE SEQUENCE $seq AS integer");
 	target('ALTER SUBSCRIPTION sales ENABLE');
-	check_payment($sub, 'sales', $marker);
+	check_payment($sub, 'sales', $marker, "$case\@resumed queued payment arrives once");
 	is(target(qq{
 SELECT pg_get_expr(adbin, adrelid), pg_get_serial_sequence('$copy', 'id') IS NULL
 FROM pg_attrdef WHERE adrelid = '$copy'::regclass;
 SELECT * FROM $copy}), "nextval('$seq'::regclass)|t\n2|queued",
-		"$case the copy references the shared sequence and receives the queued key");
+		"$case\@recovered the copy references the shared sequence and receives the queued key");
 
 	publish(qq{
 ALTER TABLE $copy ADD COLUMN qty int DEFAULT 1;
@@ -68,7 +68,7 @@ INSERT INTO $template (label) VALUES ('third');
 INSERT INTO $copy (label, qty) VALUES ('fresh', 2)});
 	progress();
 	is(target("SELECT * FROM $copy ORDER BY id; SELECT is_called FROM $seq"),
-		"2|queued|1\n4|fresh|2\nf", "$case interleaved writes keep publisher keys and local counters");
+		"2|queued|1\n4|fresh|2\nf", "$case\@writes interleaved writes keep publisher keys and local counters");
 }
 
 # No primary key can mask a lost replica identity when the index is rebuilt.
@@ -84,25 +84,25 @@ my $identity = q{
 SELECT indexrelid::regclass, pg_get_indexdef(indexrelid, 1, true), atttypid::regtype
 FROM pg_index JOIN pg_attribute ON attrelid = indrelid AND attnum = indkey[0]
 WHERE indrelid = 'products'::regclass AND indisreplident AND indisvalid};
-is(target($identity), 'by_sku|sku|integer', 'INDEX-05.replica-key initial identity');
+is(target($identity), 'by_sku|sku|integer', 'INDEX-05.replica-key@initial initial identity');
 publish(q{
 ALTER TABLE products RENAME COLUMN sku TO code;
 ALTER INDEX by_sku RENAME TO by_code});
 progress();
-is(target($identity), 'by_code|code|integer', 'INDEX-05.replica-key identity follows both renames');
+is(target($identity), 'by_code|code|integer', 'INDEX-05.replica-key@rename identity follows both renames');
 my $products = 'SELECT code, label FROM products ORDER BY code';
-is(target($products), "1|tea\n2|coffee", 'INDEX-05.replica-key original rows are intact');
+is(target($products), "1|tea\n2|coffee", 'INDEX-05.replica-key@history original rows are intact');
 publish(q{
 BEGIN;
 ALTER TABLE products ALTER COLUMN code TYPE bigint;
 UPDATE products SET code = 3333333333, label = 'mint' WHERE code = 1;
 COMMIT});
 progress();
-is(target($identity), 'by_code|code|bigint', 'INDEX-05.replica-key renamed identity survived widening');
-is(target($products), "2|coffee\n3333333333|mint", 'INDEX-05.replica-key update found the old key');
+is(target($identity), 'by_code|code|bigint', 'INDEX-05.replica-key@widen renamed identity survived widening');
+is(target($products), "2|coffee\n3333333333|mint", 'INDEX-05.replica-key@update update found the old key');
 publish('DELETE FROM products WHERE code = 3333333333');
 progress();
-is(target($products), '2|coffee', 'INDEX-05.replica-key delete found only the new key');
+is(target($products), '2|coffee', 'INDEX-05.replica-key@delete delete found only the new key');
 
 publish(q{
 CREATE TABLE jobs (id int PRIMARY KEY, team text, ready boolean);
@@ -120,11 +120,11 @@ SET enable_seqscan = off;
 SET enable_bitmapscan = off;
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) $lookup;
 $lookup});
-	like($result, qr/Index Scan using ready_jobs on jobs/, 'INDEX-06.predicate scanned the partial index');
-	like($result, qr/\n\{$job\}\z/, "INDEX-06.predicate only job $job qualifies");
+	like($result, qr/Index Scan using ready_jobs on jobs/, "INDEX-06.predicate\@scan-$job scanned the partial index");
+	like($result, qr/\n\{$job\}\z/, "INDEX-06.predicate\@result-$job only job $job qualifies");
 }
 is(target('SELECT * FROM jobs ORDER BY id'), "1|red|f\n2|red|t\n3|blue|t",
-	'INDEX-06.predicate the other team is unchanged');
+	'INDEX-06.predicate@rows the other team is unchanged');
 my $schema = '\i tools/schema.sql';
 is(target($schema), publish($schema), 'all registrations, keys, defaults and index definitions match');
 

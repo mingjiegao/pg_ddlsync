@@ -73,10 +73,12 @@ for my $change (
 	my ($ret, $stdout, $stderr) =
 	  $pub->psql('postgres', "ALTER TABLE events $change");
 	isnt($ret, 0, "reject $change on a populated table");
-	like($stderr, qr/pg_ddlsync.*non-empty/i, 'report the historical row risk');
-	if (my $case = $risk{$change})
+	my $label = $risk{$change};
+	like($stderr, qr/pg_ddlsync.*non-empty/i, $label ? "$label\@error" : 'report the historical row risk');
+	if ($label)
 	{
-		is($pub->safe_psql('postgres', $row), $original_row, "$case preserves existing rows");
+		is($pub->safe_psql('postgres', $row), $original_row, "$label\@rows");
+		is($pub->safe_psql('postgres', $columns), $original_columns, "$label\@columns");
 	}
 }
 is($pub->safe_psql('postgres', $channel_count), $before,
@@ -142,12 +144,12 @@ for my $case (
 {
 	my ($key, $sql) = @$case;
 	my ($rc, undef, $err) = $pub->psql('postgres', "\\set VERBOSITY verbose\n$sql");
-	ok($rc && $err =~ /0A000:.*node-local.*OID/, "VALUE-01.$key identifies a nonportable expression")
+	ok($rc && $err =~ /0A000:.*node-local.*OID/, "VALUE-01.$key\@error identifies a nonportable expression")
 	  or diag($err);
+	is($pub->safe_psql('postgres', $channel_count), $before, "VALUE-01.$key\@events");
 }
-is($pub->safe_psql('postgres', $channel_count), $before, 'no local OID rewrite emits an event');
 is($pub->safe_psql('postgres', q{SELECT count(*) FROM ddlsync.managed_tables
-WHERE relid='bad_source'::regclass}), '0', 'failed registration leaves no entry');
+WHERE relid='bad_source'::regclass}), '0', 'VALUE-01.register@registry failed registration leaves no entry');
 $pub->safe_psql('postgres', q{
 ALTER TABLE refs ADD COLUMN qty int DEFAULT 3;
 ALTER TABLE refs ADD COLUMN same_ref bool GENERATED ALWAYS AS (src = 'refs'::regclass) STORED;
@@ -158,7 +160,7 @@ for my $node ($pub, $sub)
 {
 	is($node->safe_psql('postgres', 'SELECT * FROM refs ORDER BY id'),
 		"1|refs|refs|f|refs|3|t\n2|pg_class|pg_class|t|refs|3|f",
-		'VALUE-01.portable object names and generated values on ' . $node->name);
+		'VALUE-01.portable@' . $node->name . ' object names and generated values');
 }
 
 $pub->safe_psql('postgres', q{
@@ -170,7 +172,7 @@ $pub->wait_for_catchup('sub_rows');
 for my $node ($pub, $sub)
 {
 	is($node->safe_psql('postgres', 'SELECT id,differs,matches FROM refs ORDER BY id'),
-		"1|f|t\n2|t|f\n3|t|f", 'VALUE-01.null-safe reference comparisons on ' . $node->name);
+		"1|f|t\n2|t|f\n3|t|f", 'VALUE-01.null-safe@' . $node->name . ' reference comparisons');
 }
 
 # The same pair of relation names sorts in opposite OID order.
@@ -192,10 +194,12 @@ for my $case (['index', 'edges'], ['constraint', 'sorted'], ['rank', 'ranked'])
 {
 	my ($key, $table) = @$case;
 	my ($rc, undef, $err) = $pub->psql('postgres', "SELECT ddlsync.register_table('$table')");
-	ok($rc && $err =~ /node-local OID/, "VALUE-02.$key rejects the existing definition")
+	ok($rc && $err =~ /node-local OID/, "VALUE-02.$key\@error rejects the existing definition")
 	  or BAIL_OUT("unexpected registration result for $table: $err");
+	is($pub->safe_psql('postgres', qq{SELECT count(*) FROM ddlsync.managed_tables
+WHERE relid='$table'::regclass}), '0', "VALUE-02.$key\@registry");
+	is($pub->safe_psql('postgres', $channel_count), $before, "VALUE-02.$key\@events");
 }
-is($pub->safe_psql('postgres', $channel_count), $before, 'no nonportable bootstrap event');
 $pub->safe_psql('postgres', q{
 DROP INDEX by_tag;
 SELECT ddlsync.register_table('edges');
@@ -211,10 +215,11 @@ for my $case (
 	['numbers', q{ALTER TABLE edges ADD CHECK (a = ANY('{1,2}'::oid[])) NOT VALID}],
 	['check', 'ALTER TABLE edges ADD CONSTRAINT ordered CHECK (a::oid < b::oid)'])
 {
-	my ($rc, undef, $err) = $pub->psql('postgres', $case->[1]);
-	ok($rc && $err =~ /node-local OID/, "VALUE-02.$case->[0] rejects node-local OIDs") or diag($err);
+	my ($key, $sql) = @$case;
+	my ($rc, undef, $err) = $pub->psql('postgres', $sql);
+	ok($rc && $err =~ /node-local OID/, "VALUE-02.$key\@error rejects node-local OIDs") or diag($err);
+	is($pub->safe_psql('postgres', $channel_count), $before, "VALUE-02.$key\@events");
 }
-is($pub->safe_psql('postgres', $channel_count), $before, 'rejected rules emit no events');
 $pub->safe_psql('postgres', q{
 CREATE UNIQUE INDEX by_tag ON edges(tag) WHERE a = b;
 ALTER TABLE edges ADD CONSTRAINT ordered CHECK (a <> b);
@@ -223,15 +228,15 @@ SELECT ddlsync.refresh_table('edges');
 INSERT INTO edges VALUES (2,'alpha','beta',7),(3,'pg_class','beta',8)});
 $pub->wait_for_catchup('sub_rows');
 is($sub->safe_psql('postgres', 'SELECT * FROM edges ORDER BY id'),
-	"1|alpha|beta|7|t\n2|alpha|beta|7|t\n3|pg_class|beta|8|f", 'VALUE-02.portable equality uses local references');
+	"1|alpha|beta|7|t\n2|alpha|beta|7|t\n3|pg_class|beta|8|f", 'VALUE-02.portable@rows equality uses local references');
 is($sub->safe_psql('postgres', q{SELECT to_regclass('allowed_edge') IS NOT NULL}),
-	't', 'VALUE-02.membership IN, ANY and NULLIF null tests survive refresh');
+	't', 'VALUE-02.membership@index IN, ANY and NULLIF null tests survive refresh');
 
 for my $case (['permitted', 'alpha', 'pg_class'], ['different', 'beta', 'beta'])
 {
 	my ($name, $a, $b) = @$case;
 	my ($rc, undef, $err) = $pub->psql('postgres', "INSERT INTO edges VALUES (4,'$a','$b',9)");
-	ok($rc && $err =~ /check constraint "$name"/, "VALUE-02.membership enforces $name") or diag($err);
+	ok($rc && $err =~ /check constraint "$name"/, "VALUE-02.membership\@$name enforces $name") or diag($err);
 }
 
 $sub->stop;

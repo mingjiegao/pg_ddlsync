@@ -24,12 +24,12 @@ $pub->wait_for_catchup('route_sub');
 sub reject
 {
 	my ($sql, $slot, $variant) = @_;
-	my $id = $variant ? "ROUTE-04.$variant" : 'publisher';
+	my $tag = sub { $variant ? "ROUTE-04.$variant\@$_[0] " : '' };
 	my ($ret, $out, $err) = $pub->psql('postgres', $sql);
-	isnt($ret, 0, "$id reject $sql") or BAIL_OUT('lost the last route');
+	isnt($ret, 0, $tag->('rejected') . "reject $sql") or BAIL_OUT('lost the last route');
 	like($err, qr/registered table "app.sales".*ddlsync.unregister_table/s,
-		'the error identifies the table and explains how to detach it');
-	like($err, qr/slot "\Q$slot\E"/, 'the error names the affected slot')
+		$tag->('diagnostic') . 'the error identifies the table and explains how to detach it');
+	like($err, qr/slot "\Q$slot\E"/, $tag->('slot') . 'the error names the affected slot')
 	  if defined $slot;
 }
 
@@ -93,12 +93,13 @@ for my $level ('READ COMMITTED', 'REPEATABLE READ')
 	$holder->query_safe('BEGIN; ALTER PUBLICATION p_schema DROP TABLES IN SCHEMA app');
 	$waiting->query_until(qr/starting/, "\\echo starting\n"
 		. "ALTER PUBLICATION p_all SET ALL TABLES EXCEPT (TABLE app.sales);\n");
-	$pub->poll_query_until('postgres',
-		"SELECT $holder_pid = ANY(pg_blocking_pids($waiting_pid))")
+	ok($pub->poll_query_until('postgres',
+		"SELECT $holder_pid = ANY(pg_blocking_pids($waiting_pid))"),
+		"CON-04.$variant\@wait second publication change waits for the first")
 	  or die 'concurrent publication removals did not serialize';
 	$holder->query_safe('COMMIT');
 	is(scalar $waiting->query(q{\echo :SQLSTATE}), '55000',
-		"CON-04.$variant the second removal fails after the first commits");
+		"CON-04.$variant\@rejected the second removal fails after the first commits");
 	$waiting->quit;
 	$order++;
 	my $value = 9 + $order;
@@ -110,7 +111,7 @@ INSERT INTO app.sales (id) VALUES ($order);
 	is($sub->safe_psql('postgres', qq{
 SELECT pg_get_expr(adbin, adrelid), qty FROM pg_attrdef, app.sales
 WHERE adrelid = 'app.sales'::regclass AND id = $order}),
-		"$value|$value", "CON-04.$variant the remaining route delivers DDL and data");
+		"$value|$value", "CON-04.$variant\@rows the remaining route delivers DDL and data");
 }
 $holder->quit;
 
@@ -135,12 +136,13 @@ $pub->wait_for_catchup('route_sub');
 $pub->wait_for_catchup('side_sub');
 for my $node ($sub, $side)
 {
+	my $name = $node->name;
 	is($node->safe_psql('postgres', $check), '42|42',
-		'both the default and the new row still arrive');
+		"ROUTE-05.publisher-removal\@rows-$name both the default and the new row still arrive");
 	is($node->safe_psql('postgres', q{
 SELECT to_regclass('app.old_index'), array_agg(qty ORDER BY id) FROM app.sales}),
 		'app.old_index|{9,10,11,42}',
-		'ROUTE-05.publisher-removal definitions and rows before and after the switch');
+		"ROUTE-05.publisher-removal\@columns-$name definitions and rows before and after the switch");
 }
 
 # Release a nested change, then roll back its parent. The next DDL must use
@@ -168,12 +170,12 @@ SELECT ddl_sql LIKE '%original%', pub_names @> ARRAY['p_side'],
        'p_all' = ANY(pub_names), 'p_schema' = ANY(pub_names)
 FROM ddlsync.ddl_channel WHERE table_name='sales' AND ddl_sql LIKE '%ADD COLUMN%'
 ORDER BY 1 DESC}), "t|t|t|f\nf|t|f|t",
-	'ROUTE-17.rollback only committed events use their respective publications');
+	'ROUTE-17.rollback@events only committed events use their respective publications');
 $pub->wait_for_catchup($_) for qw(route_sub side_sub);
 for my $node ($sub, $side)
 {
 	is($node->safe_psql('postgres', 'SELECT * FROM app.sales WHERE id IN (0,4) ORDER BY id'),
-		"0|9|5|7\n4|42|5|7", 'ROUTE-17.switch original and new rows match on ' . $node->name);
+		"0|9|5|7\n4|42|5|7", "ROUTE-17.switch\@rows-" . $node->name . " original and new rows match");
 }
 
 $pub->safe_psql('postgres', q{SELECT ddlsync.unregister_table('app.sales')});
