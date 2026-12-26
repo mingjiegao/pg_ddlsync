@@ -2,6 +2,16 @@
 
 Run the following commands from a PostgreSQL 19 source tree built with TAP support, with the extension in `contrib/pg_ddlsync`. Each test builds its own local databases. Keep the standard [test matrix](../TEST_MATRIX.md) run separate, because a focused `make check` replaces the TAP logs.
 
+## Reproducible migration sequences
+
+`t/078_migration_sequences.pl` runs 16 steps each for seeds 19 and 97. Each step uses the columns of a native PostgreSQL temporary table to choose legal DDL, including reuse of dropped column names. The test runs the same transaction on the publisher. After a marker reaches the subscriber it compares both schemas and all rows with the temporary table, including after rollback and rollback to a savepoint.
+
+The TAP log records the seed, step and SQL in execution order. Append a failing seed or try additional sequences with the following command.
+
+```sh
+PG_DDLSYNC_SEEDS=1,7,42 make -C contrib/pg_ddlsync check PROVE_TESTS=t/078_migration_sequences.pl
+```
+
 ## Cross-table retry and concurrent cleanup
 
 ```sh
