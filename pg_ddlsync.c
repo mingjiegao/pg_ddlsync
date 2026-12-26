@@ -1365,10 +1365,26 @@ expand_enum_types(List *types, int start, List **enums)
 		type = (Form_pg_type) GETSTRUCT(tup);
 		if (type->typtype == TYPTYPE_DOMAIN)
 		{
+			Relation	catalog = table_open(ConstraintRelationId, AccessShareLock);
+			ScanKeyData key;
+			SysScanDesc scan;
+			HeapTuple	row;
+
 			types = list_append_unique_oid(types, type->typbasetype);
-			/* A domain owns the dependencies of its inherited default. */
+			/* Domain defaults belong to pg_type, but each CHECK owns its dependencies. */
 			if (!heap_attisnull(tup, Anum_pg_type_typdefaultbin, NULL))
 				types = queue_expression_types(types, TypeRelationId, oid);
+			ScanKeyInit(&key, Anum_pg_constraint_contypid, BTEqualStrategyNumber,
+						F_OIDEQ, ObjectIdGetDatum(oid));
+			scan = systable_beginscan(catalog, ConstraintTypidIndexId, true, NULL, 1, &key);
+			while (HeapTupleIsValid(row = systable_getnext(scan)))
+			{
+				Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(row);
+
+				if (con->contype == CONSTRAINT_CHECK)
+					types = queue_expression_types(types, ConstraintRelationId, con->oid);
+			}
+			end_catalog_scan(scan);
 		}
 		else if (IsTrueArrayType(type))
 			types = list_append_unique_oid(types, type->typelem);
