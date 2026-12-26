@@ -18,6 +18,8 @@ print $matrix <<'MATRIX';
 | SAMPLE-01 | P0 | Change | base | pub, sub | Both nodes agree. |
 | ID | Priority | Action | Run | Expected result |
 | SAMPLE-02 | P2 | Load | base | Writes arrive. |
+| ID | Priority | Action | live | undo | Checks | Expected result |
+| SAMPLE-03 | P2 | Alter | S | — | data | Existing rows agree. |
 MATRIX
 close $matrix;
 
@@ -48,5 +50,8 @@ check("$sub\nok 3 - SAMPLE-01.base\@sub", qr/Duplicate observations/, 'duplicate
 check("$sub\nok 3 - SAMPLE-01.base\@other", qr/Unknown IDs/, 'unexpected check');
 $ENV{PG_DDLSYNC_LOAD} = 1;
 check($sub, qr/Missing IDs: SAMPLE-02\.base/, 'load coverage enabled');
+my $load = "$sub\nok 3 - SAMPLE-02.base";
+check($load, qr/Missing observations: SAMPLE-03\.live\@data/, 'missing grid observation');
+check("$load\nok 4 - SAMPLE-03.live\@data", undef, 'applicable grid stage covered');
 chdir $root or die $!;
 done_testing();

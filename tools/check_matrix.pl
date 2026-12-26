@@ -16,14 +16,18 @@ while (<$matrix>)
 {
 	next unless /^\|\s*(?:ID|[A-Z]+-\d+)\s*\|/;
 	my (undef, $row, $level, undef, @cells) = split /\s*\|\s*/;
+	pop @cells;  # Expected result
 	if ($row eq 'ID')
 	{
-		$has_checks = $cells[0] eq 'Run' && $cells[1] eq 'Checks';
-		@stages = $cells[0] eq 'Run' ? () : @cells[0 .. $#cells - 1];
+		$has_checks = $cells[-1] eq 'Checks';
+		pop @cells if $has_checks;
+		@stages = $cells[0] eq 'Run' ? () : @cells;
 		next;
 	}
 	die "Duplicate matrix row $row\n" if $rows{$row}++;
 	die "Invalid priority for $row\n" unless $level =~ /^P[012]$/;
+	my $required = $has_checks ? pop @cells : '—';
+	die "$row: wrong number of columns\n" unless @cells == (@stages || 1);
 	my @keys;
 	if (@stages)
 	{
@@ -44,10 +48,10 @@ while (<$matrix>)
 		my $id = "$row.$key";
 		die "Duplicate case $id\n" if exists $priority{$id};
 		$priority{$id} = $level;
-		if ($has_checks && $cells[1] ne '—')
+		if ($required ne '—')
 		{
-			die "Missing checks for $row\n" unless length $cells[1];
-			for my $check (split /,\s*/, $cells[1])
+			die "Missing checks for $row\n" unless length $required;
+			for my $check (split /,\s*/, $required)
 			{
 				die "Invalid check for $row: $check\n" unless $check =~ /^[a-z][a-z0-9-]*$/;
 				my $name = "$id\@$check";

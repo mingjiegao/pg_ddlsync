@@ -89,42 +89,44 @@ Read **across** a row to see how existing data changes the contract. Read **down
 
 Apply backfill checks to `live`. For `undo` verify the original rows. For `new` and `empty`, seed a row after creation or migration before probing updates or deletes. After a table drop, check absence and use a different table for the progress marker. Isolate deliberately invalid writes in separate transactions or savepoints so they cannot undo a valid migration.
 
-| ID | Priority | User action | new | empty | live | undo | What the user must be able to verify |
-| --- | --- | --- | :---: | :---: | :---: | :---: | --- |
-| COL-01 | P0 | Add a nullable text column | S | S | S | U | Old rows read NULL. New rows distinguish NULL, empty text and explicit text. |
-| COL-02 | P0 | Add `discount integer NOT NULL DEFAULT 10` | S | S | S | U | Old and omitted values are 10. An explicit 50 stays 50. NULL is rejected. |
-| COL-03 | P0 | Add `created_at timestamptz DEFAULT now()` | S | S | R | — | With no backfill, each new order has the timestamp assigned on A. |
-| COL-04 | P0 | Add nullable `created_at` → set `DEFAULT now()` for future writes | — | S | S | U | An old row stays NULL. A later omitted value gets A's timestamp. |
-| COL-05 | P0 | Change `qty` from integer to bigint | — | S | S | U | Old quantity stays 4. A new quantity of 3000000000 round-trips. |
-| COL-06 | P1 | Change the collation of a text column to a shared nondefault collation | — | S | S | U | Compare the named collation and ordering of the same sample strings. |
-| COL-07 | P0 | Drop `note` | — | S | S | U | The field disappears. Remaining values stay with the correct keys. Update a remaining field. |
-| COL-08 | P0 | Rename `qty` to `units` | — | S | S | U | New name works, old name is gone and subsequent writes use `units`. |
-| COL-09 | P1 | Set a column default to 9 → change it to 42 → drop it | — | S | S | U | Check the default after each step. Earlier values stay fixed. Later omitted values give 9, 42, then NULL. |
-| COL-10 | P1 | Replace a non-NULL default with `SET DEFAULT NULL` | — | S | S | U | Existing values remain. An omitted value produces NULL. |
-| GEN-01 | P0 | Add a stored generated total `qty * 2` | S | S | S | U | An old quantity of 4 gives 8. Updating it to 5 gives 10. |
-| GEN-02 | P1 | Add a virtual generated total `qty * 2` | S | S | S | U | Check virtual mode and read the recalculated value after updating `qty`. |
-| GEN-03 | P0 | Replace a stored expression `qty * 2` with `qty * 3` | — | S | S | U | The existing total changes from 8 to 12. Future writes use the new formula. |
-| GEN-04 | P1 | Drop a stored generation expression | — | S | S | U | Existing results remain. The application can now supply the value. |
-| ID-01 | P0 | Define a `serial` key | S | — | — | — | The owned sequence and default exist. Two generated keys arrive unchanged. |
-| ID-02 | P0 | Define an identity key starting at 10 with increment 5 | S | — | — | — | Compare identity mode, options and assigned keys 10 and 15. |
-| ID-03 | P1 | Add identity to an existing non-null integer column → change its increment → drop identity | — | S | S | U | Start above existing keys. Check each definition, generated keys and the return to explicit values. |
-| ID-04 | P0 | Narrow multiple identity columns when subscriber counters differ from the publisher | — | — | S | — | Reset only counters outside the new type bounds and retain assigned keys and valid local counters. |
-| KEY-01 | P0 | Add a named NOT NULL constraint | S | S | S | U | Check the name and nullability. An attempted NULL fails. |
-| KEY-02 | P0 | Add a named CHECK requiring positive `qty` | S | S | S | U | Valid rows remain. A negative quantity fails with the named check. |
-| KEY-03 | P0 | Add a UNIQUE constraint on a business key | S | S | S | U | Duplicate keys fail. Distinct keys work. |
-| KEY-04 | P0 | Define a primary key on a table without one | S | S | S | U | The key identifies the intended columns. Updates and deletes find the correct row. |
-| KEY-05 | P1 | Add a CHECK as `NOT VALID` → repair existing violations → validate | — | — | S | U | New violations fail immediately. Validation succeeds only after the old offending row is fixed. |
-| KEY-06 | P1 | Rename a constraint → drop it | — | S | S | U | The new name works. The previously forbidden write succeeds after removal. |
-| IDX-01 | P0 | Create a non-unique index on `qty` | S | S | S | U | Match columns and ordering. Both old and new rows can be queried. |
-| IDX-02 | P1 | Create a partial expression index | S | S | S | U | Match expression and predicate, including rows inside and outside the predicate. |
-| IDX-03 | P1 | Rename an index → drop it | — | S | S | U | Only the new name exists after rename. Neither name remains after drop. |
-| IDX-04 | P0 | Use an eligible unique index as replica identity | S | S | S | U | Check the selected key. Update that key and delete by the new value. |
-| OBJ-01 | P0 | Rename `orders` to `vip_orders` | — | S | S | U | The old name disappears. The next change and insert follow the new name. |
-| OBJ-02 | P0 | Drop a single registered table | — | S | S | U | The table and registration disappear on each recipient. A same-name replacement starts unregistered. |
-| OBJ-03 | P1 | Add a comment containing quotes and non-ASCII text | S | S | S | U | Read back the exact text on the intended object. |
-| LOCAL-01 | P1 | Set a table storage option such as `fillfactor` | — | L | L | U | B retains its chosen storage settings. A subsequent column addition still arrives. |
-| LIMIT-01 | P0 | Add an identity column in one `ADD COLUMN` | — | R | R | — | No partial column remains. Contrast creating the table with identity in ID-02. |
-| LIMIT-02 | P0 | Change type with an explicit `USING` expression | — | R | R | — | Preserve the old values and type even if this particular expression would be lossless. |
+For each final DDL step, verify a separate payment, the expected registration state, matching definitions and existing rows (or table absence). ID-04 checks the independent sequence counters, restart behavior and resulting rows directly.
+
+| ID | Priority | User action | new | empty | live | undo | Checks | What the user must be able to verify |
+| --- | --- | --- | :---: | :---: | :---: | :---: | --- | --- |
+| COL-01 | P0 | Add a nullable text column | S | S | S | U | progress, registration, definition, data | Old rows read NULL. New rows distinguish NULL, empty text and explicit text. |
+| COL-02 | P0 | Add `discount integer NOT NULL DEFAULT 10` | S | S | S | U | progress, registration, definition, data | Old and omitted values are 10. An explicit 50 stays 50. NULL is rejected. |
+| COL-03 | P0 | Add `created_at timestamptz DEFAULT now()` | S | S | R | — | progress, registration, definition, data | With no backfill, each new order has the timestamp assigned on A. |
+| COL-04 | P0 | Add nullable `created_at` → set `DEFAULT now()` for future writes | — | S | S | U | progress, registration, definition, data | An old row stays NULL. A later omitted value gets A's timestamp. |
+| COL-05 | P0 | Change `qty` from integer to bigint | — | S | S | U | progress, registration, definition, data | Old quantity stays 4. A new quantity of 3000000000 round-trips. |
+| COL-06 | P1 | Change the collation of a text column to a shared nondefault collation | — | S | S | U | progress, registration, definition, data | Compare the named collation and ordering of the same sample strings. |
+| COL-07 | P0 | Drop `note` | — | S | S | U | progress, registration, definition, data | The field disappears. Remaining values stay with the correct keys. Update a remaining field. |
+| COL-08 | P0 | Rename `qty` to `units` | — | S | S | U | progress, registration, definition, data | New name works, old name is gone and subsequent writes use `units`. |
+| COL-09 | P1 | Set a column default to 9 → change it to 42 → drop it | — | S | S | U | progress, registration, definition, data | Check the default after each step. Earlier values stay fixed. Later omitted values give 9, 42, then NULL. |
+| COL-10 | P1 | Replace a non-NULL default with `SET DEFAULT NULL` | — | S | S | U | progress, registration, definition, data | Existing values remain. An omitted value produces NULL. |
+| GEN-01 | P0 | Add a stored generated total `qty * 2` | S | S | S | U | progress, registration, definition, data | An old quantity of 4 gives 8. Updating it to 5 gives 10. |
+| GEN-02 | P1 | Add a virtual generated total `qty * 2` | S | S | S | U | progress, registration, definition, data | Check virtual mode and read the recalculated value after updating `qty`. |
+| GEN-03 | P0 | Replace a stored expression `qty * 2` with `qty * 3` | — | S | S | U | progress, registration, definition, data | The existing total changes from 8 to 12. Future writes use the new formula. |
+| GEN-04 | P1 | Drop a stored generation expression | — | S | S | U | progress, registration, definition, data | Existing results remain. The application can now supply the value. |
+| ID-01 | P0 | Define a `serial` key | S | — | — | — | progress, registration, definition, data | The owned sequence and default exist. Two generated keys arrive unchanged. |
+| ID-02 | P0 | Define an identity key starting at 10 with increment 5 | S | — | — | — | progress, registration, definition, data | Compare identity mode, options and assigned keys 10 and 15. |
+| ID-03 | P1 | Add identity to an existing non-null integer column → change its increment → drop identity | — | S | S | U | progress, registration, definition, data | Start above existing keys. Check each definition, generated keys and the return to explicit values. |
+| ID-04 | P0 | Narrow multiple identity columns when subscriber counters differ from the publisher | — | — | S | — | independent, restart, rows | Reset only counters outside the new type bounds and retain assigned keys and valid local counters. |
+| KEY-01 | P0 | Add a named NOT NULL constraint | S | S | S | U | progress, registration, definition, data | Check the name and nullability. An attempted NULL fails. |
+| KEY-02 | P0 | Add a named CHECK requiring positive `qty` | S | S | S | U | progress, registration, definition, data | Valid rows remain. A negative quantity fails with the named check. |
+| KEY-03 | P0 | Add a UNIQUE constraint on a business key | S | S | S | U | progress, registration, definition, data | Duplicate keys fail. Distinct keys work. |
+| KEY-04 | P0 | Define a primary key on a table without one | S | S | S | U | progress, registration, definition, data | The key identifies the intended columns. Updates and deletes find the correct row. |
+| KEY-05 | P1 | Add a CHECK as `NOT VALID` → repair existing violations → validate | — | — | S | U | progress, registration, definition, data | New violations fail immediately. Validation succeeds only after the old offending row is fixed. |
+| KEY-06 | P1 | Rename a constraint → drop it | — | S | S | U | progress, registration, definition, data | The new name works. The previously forbidden write succeeds after removal. |
+| IDX-01 | P0 | Create a non-unique index on `qty` | S | S | S | U | progress, registration, definition, data | Match columns and ordering. Both old and new rows can be queried. |
+| IDX-02 | P1 | Create a partial expression index | S | S | S | U | progress, registration, definition, data | Match expression and predicate, including rows inside and outside the predicate. |
+| IDX-03 | P1 | Rename an index → drop it | — | S | S | U | progress, registration, definition, data | Only the new name exists after rename. Neither name remains after drop. |
+| IDX-04 | P0 | Use an eligible unique index as replica identity | S | S | S | U | progress, registration, definition, data | Check the selected key. Update that key and delete by the new value. |
+| OBJ-01 | P0 | Rename `orders` to `vip_orders` | — | S | S | U | progress, registration, definition, data | The old name disappears. The next change and insert follow the new name. |
+| OBJ-02 | P0 | Drop a single registered table | — | S | S | U | progress, registration, definition, data | The table and registration disappear on each recipient. A same-name replacement starts unregistered. |
+| OBJ-03 | P1 | Add a comment containing quotes and non-ASCII text | S | S | S | U | progress, registration, definition, data | Read back the exact text on the intended object. |
+| LOCAL-01 | P1 | Set a table storage option such as `fillfactor` | — | L | L | U | progress, registration, definition, data | B retains its chosen storage settings. A subsequent column addition still arrives. |
+| LIMIT-01 | P0 | Add an identity column in one `ADD COLUMN` | — | R | R | — | progress, registration, definition, data | No partial column remains. Contrast creating the table with identity in ID-02. |
+| LIMIT-02 | P0 | Change type with an explicit `USING` expression | — | R | R | — | progress, registration, definition, data | Preserve the old values and type even if this particular expression would be lossless. |
 
 ### Additional migration scenarios
 
