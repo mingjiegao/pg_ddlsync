@@ -28,6 +28,7 @@
 #include "catalog/pg_attrdef.h"
 #include "catalog/pg_constraint.h"
 #include "catalog/pg_depend.h"
+#include "catalog/pg_enum.h"
 #include "catalog/pg_extension.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_namespace_d.h"
@@ -86,6 +87,7 @@
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 #include "utils/timestamp.h"
+#include "utils/typcache.h"
 #include "utils/uuid.h"
 #include "utils/varlena.h"
 
@@ -995,6 +997,80 @@ format_column_def(Relation rel, Form_pg_attribute att, StringInfo buf)
 }
 
 /*
+ * Traverse live columns in declaration order, including arrays of domains
+ * and composite fields. Use a work list so repeated types are visited once.
+ */
+static List *
+queue_column_types(List *types, TupleDesc desc)
+{
+	for (int i = 0; i < desc->natts; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(desc, i);
+
+		if (!att->attisdropped)
+			types = list_append_unique_oid(types, att->atttypid);
+	}
+	return types;
+}
+
+/* Lengths, names and label order must survive pgoutput transcoding. */
+static void
+append_enum_signature(StringInfo sig, TupleDesc desc)
+{
+	List	   *types = queue_column_types(NIL, desc);
+
+	for (int i = 0; i < list_length(types); i++)
+	{
+		Oid			oid = list_nth_oid(types, i);
+		HeapTuple	tup = SearchSysCache1(TYPEOID, ObjectIdGetDatum(oid));
+		Form_pg_type type;
+
+		if (!HeapTupleIsValid(tup))
+			elog(ERROR, "cache lookup failed for type %u", oid);
+		type = (Form_pg_type) GETSTRUCT(tup);
+		if (type->typtype == TYPTYPE_DOMAIN)
+			types = list_append_unique_oid(types, type->typbasetype);
+		else if (IsTrueArrayType(type))
+			types = list_append_unique_oid(types, type->typelem);
+		else if (type->typtype == TYPTYPE_COMPOSITE)
+		{
+			TupleDesc	fields = lookup_rowtype_tupdesc(oid, -1);
+
+			types = queue_column_types(types, fields);
+			ReleaseTupleDesc(fields);
+		}
+		else if (type->typtype == TYPTYPE_ENUM)
+		{
+			const char *schema = get_namespace_name(type->typnamespace);
+			const char *name = NameStr(type->typname);
+			Relation	catalog = table_open(EnumRelationId, AccessShareLock);
+			Relation	idx = index_open(EnumTypIdSortOrderIndexId, AccessShareLock);
+			ScanKeyData key;
+			SysScanDesc scan;
+			HeapTuple	row;
+
+			appendStringInfo(sig, "E%d:%s%d:%s", pg_mbstrlen(schema), schema,
+							 pg_mbstrlen(name), name);
+			/* As in enum_range(), use a single ordered catalog scan. */
+			ScanKeyInit(&key, Anum_pg_enum_enumtypid, BTEqualStrategyNumber,
+						F_OIDEQ, ObjectIdGetDatum(oid));
+			scan = systable_beginscan_ordered(catalog, idx, NULL, 1, &key);
+			while (HeapTupleIsValid(row = systable_getnext_ordered(scan, ForwardScanDirection)))
+			{
+				const char *label = NameStr(((Form_pg_enum) GETSTRUCT(row))->enumlabel);
+
+				appendStringInfo(sig, "%d:%s", pg_mbstrlen(label), label);
+			}
+			systable_endscan_ordered(scan);
+			index_close(idx, AccessShareLock);
+			table_close(catalog, AccessShareLock);
+		}
+		ReleaseSysCache(tup);
+	}
+	list_free(types);
+}
+
+/*
  * The signature starts with the column layout. Append generated expressions
  * in live column order, length-prefixed because SQL may contain delimiters.
  * During replay compare each field as we build it to identify the first
@@ -1052,8 +1128,16 @@ build_column_signature(Relation rel, const char *expected, bool byte_lengths)
 					 errhint("Match the subscriber expression to the publisher and retry the registration transaction.")));
 	}
 
-	if (expected && expected[sig.len] != '\0')
-		goto layout_mismatch;
+	/* Identical generated SQL can depend on different enum sort orders. */
+	i = sig.len;
+	append_enum_signature(&sig, desc);
+	if (expected && strcmp(expected + i, sig.data + i) != 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("subscriber table \"%s.%s\" enum definitions do not match publisher",
+						get_namespace_name(RelationGetNamespace(rel)),
+						RelationGetRelationName(rel)),
+				 errhint("Compare enum labels and their order, including nested types. Use matching pg_ddlsync builds.")));
 	return sig.data;
 
 layout_mismatch:
@@ -1828,7 +1912,13 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 				elog(ERROR, "auto-created table \"%s.%s\" not found",
 					 event->schema, event->table);
 
-			LockRelationOid(relid, AccessShareLock);
+			/* Bootstrap SQL resolves type names to the subscriber's own types. */
+			{
+				Relation	created = table_open(relid, AccessShareLock);
+
+				(void) build_column_signature(created, col_sig, byte_lengths);
+				table_close(created, NoLock);
+			}
 			needs_mapping = true;
 		}
 		else

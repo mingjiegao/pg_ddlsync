@@ -135,7 +135,9 @@ Each line identifies the table, object, property and value. Matching reports pro
 +["public.invoice", "column total", "generated stored", "(qty * 90)"]
 ```
 
-The report includes domain bases, defaults and constraints, enum labels in order, composite fields, collation settings and versions, and definitions of user functions referenced directly by defaults, generated expressions, indexes or constraints. Review function text before sharing a report. Compare nested dependencies, external libraries and sequence positions separately.
+The report includes domain bases, defaults and constraints, enum labels in order, composite fields, collation settings and versions, and definitions of user functions referenced directly by defaults, generated expressions, indexes or constraints. Review function text before sharing a report. The report follows array elements, domain bases and composite fields recursively. It lists directly referenced functions, including those used by nested domain constraints. Compare indirect function calls, external libraries and sequence positions separately.
+
+For example, compare the enum order before relying on a stored column computed from `history[2] > history[1]`. If the enum order previously differed, compare the stored result by primary key on both nodes. Align types and reconcile affected rows before resuming writes. Registration and refresh can detect an enum mismatch but do not rewrite old rows.
 
 Align types, functions and collations before deploying a migration. When a function changes, check stored results and dependent indexes too. Correcting a function alone leaves old generated values in place. After a failed write, reconcile the target definition and enable the subscription to retry the entire transaction.
 
