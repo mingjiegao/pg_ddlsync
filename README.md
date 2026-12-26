@@ -36,7 +36,9 @@ In PostgreSQL, a **table access method (Table AM)** is a table's storage engine.
 
 ## Installation
 
-Distribution 1.0.0 installs SQL extension version `1.0`. On each server, install the PostgreSQL 19 development files and put that installation's `pg_config` on your `PATH`. From the extension directory, run the following commands with an account that can write to the PostgreSQL installation.
+Distribution 1.1.0 installs SQL extension version `1.0`. **Upgrading from 1.0.0** requires a [coordinated restart](./docs/validation.md#upgrade-rehearsal). Pause writes and migrations, then drain registration, refresh and DDL events on every hop. Install 1.1.0 on all nodes and restart them before resuming replication. Older builds cannot process the new `check_enums` event. No `ALTER EXTENSION UPDATE` is needed.
+
+On each server, install the PostgreSQL 19 development files and put that installation's `pg_config` on your `PATH`. From the extension directory, run the following commands with an account that can write to the PostgreSQL installation.
 
 ```sh
 pg_config --version  # Expect PostgreSQL 19
@@ -198,7 +200,7 @@ Changing a filter affects future delivery. [Reconcile missed changes](docs/opera
 
 Keep `publish_generated_columns = 'none'` (the default) so each node computes stored generated columns locally. pg_ddlsync rejects incompatible publications during registration, managed table changes and publication changes.
 
-Registration supports different database encodings when PostgreSQL can convert all identifiers, expressions and values between the nodes. Use the same build of pg_ddlsync on every node. Before replacing an earlier build, pause migrations and drain registration, refresh and DDL events on every hop. Older builds cannot process the new `check_enums` event.
+Registration supports different database encodings when PostgreSQL can convert all identifiers, expressions and values between the nodes. Use the [same build of pg_ddlsync](#installation) on every node.
 
 Registration and refresh compare column collation overrides and enum label order. The check follows arrays, domains, composite fields, ranges and multiranges. It includes direct type references and function return types in column and domain defaults and generated expressions. Existing tables need the same enum dependencies even when their local defaults differ. An incompatible enum stops the entire registration transaction even if the subscriber creates the table automatically.
 
@@ -261,8 +263,8 @@ The extension uses ISO dates and full floating-point precision when it generates
 
 | Category | Behavior | Covered Operations |
 | :--- | :--- | :--- |
-| **Set B: Synchronized** | Deparsed from `pg_catalog` into canonical SQL and replayed on subscribers | `ALTER TABLE` (`ADD/DROP COLUMN`, `ALTER TYPE [COLLATE]`, `SET/DROP DEFAULT`, `SET/DROP NOT NULL`, `SET/DROP EXPRESSION`, `ADD/SET/DROP IDENTITY`, `ADD/VALIDATE/DROP CONSTRAINT` for `PRIMARY KEY` / `UNIQUE` / `CHECK` / named `NOT NULL`, `REPLICA IDENTITY`, multi-subcommand `ALTER TABLE`), `CREATE/ALTER RENAME/DROP INDEX`, `RENAME TABLE/COLUMN/CONSTRAINT`, `COMMENT ON TABLE/COLUMN/INDEX/CONSTRAINT`, single-table `DROP TABLE`, `unregister_table()` |
-| **Set A: Pass-Through** | Allowed locally on publisher with zero channel overhead | `ALTER TABLE SET/RESET (...)` (`fillfactor`, `autovacuum_*`), `ALTER COLUMN SET STATISTICS/STORAGE/COMPRESSION/OPTIONS`, `OWNER TO`, `GRANT/REVOKE`, publisher triggers/rules/RLS, `CLUSTER`, `REINDEX`, `VACUUM` |
+| **Set B: Synchronized** | Deparsed from `pg_catalog` into canonical SQL and replayed on subscribers | `ALTER TABLE` (`ADD/DROP COLUMN`, `ALTER TYPE [COLLATE]`, `SET/DROP DEFAULT`, `SET/DROP NOT NULL`, `SET/DROP EXPRESSION`, `ADD/SET/DROP IDENTITY`, `ADD/VALIDATE/DROP CONSTRAINT` for `PRIMARY KEY` / `UNIQUE` / `CHECK` / named `NOT NULL`, `REPLICA IDENTITY`, multi-subcommand `ALTER TABLE`), `CREATE/ALTER RENAME/DROP INDEX`, `RENAME TABLE/COLUMN/CONSTRAINT`, `COMMENT ON TABLE/COLUMN/INDEX/CONSTRAINT` (user columns only), single-table `DROP TABLE`, `unregister_table()` |
+| **Set A: Pass-Through** | Allowed locally on publisher with zero channel overhead | `ALTER TABLE SET/RESET (...)` (`fillfactor`, `autovacuum_*`), `ALTER COLUMN SET STATISTICS/STORAGE/COMPRESSION/OPTIONS`, `OWNER TO`, `GRANT/REVOKE`, publisher triggers/rules/RLS, comments on system columns such as `ctid` and `xmin`, `CLUSTER`, `REINDEX`, `VACUUM` |
 | **Set C: Guarded** | Rejected during registration or migration | Unpublished tables, unready slots, typed/partitioned/inherited/unlogged/temp/foreign/zero-column tables, arrays with zero or multiple declared dimensions, foreign keys/exclusion/deferrable constraints (including inline keys), publication row/column filters, `SET SCHEMA`, `SET UNLOGGED`, `ALTER COLUMN TYPE ... USING`, `ADD COLUMN` with `serial`/`IDENTITY`, publisher `CREATE/DROP INDEX CONCURRENTLY`, `DROP ... CASCADE`, `DROP OWNED BY`, and unapproved subscriber local DDL |
 
 ---

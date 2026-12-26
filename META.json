@@ -2,7 +2,7 @@
   "name": "pg_ddlsync",
   "abstract": "Trigger-free DDL replication for PostgreSQL 19",
   "description": "Replicate supported table and index changes in transaction order with row changes over native logical replication. A custom table access method replays DDL from the channel table.",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "release_status": "stable",
   "maintainer": "pg_ddlsync contributors",
   "license": "postgresql",
@@ -17,7 +17,7 @@
     "pg_ddlsync": {
       "file": "pg_ddlsync--1.0.sql",
       "docfile": "README.md",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "abstract": "Trigger-free DDL replication for PostgreSQL 19"
     }
   },
