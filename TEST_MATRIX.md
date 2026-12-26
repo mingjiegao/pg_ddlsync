@@ -108,6 +108,7 @@ Apply backfill checks to `live`. For `undo` verify the original rows. For `new` 
 | ID-01 | P0 | Define a `serial` key | S | — | — | — | The owned sequence and default exist. Two generated keys arrive unchanged. |
 | ID-02 | P0 | Define an identity key starting at 10 with increment 5 | S | — | — | — | Compare identity mode, options and assigned keys 10 and 15. |
 | ID-03 | P1 | Add identity to an existing non-null integer column → change its increment → drop identity | — | S | S | U | Start above existing keys. Check each definition, generated keys and the return to explicit values. |
+| ID-04 | P0 | Narrow multiple identity columns when subscriber counters differ from the publisher | — | — | S | — | Reset only counters outside the new type bounds and retain assigned keys and valid local counters. |
 | KEY-01 | P0 | Add a named NOT NULL constraint | S | S | S | U | Check the name and nullability. An attempted NULL fails. |
 | KEY-02 | P0 | Add a named CHECK requiring positive `qty` | S | S | S | U | Valid rows remain. A negative quantity fails with the named check. |
 | KEY-03 | P0 | Add a UNIQUE constraint on a business key | S | S | S | U | Duplicate keys fail. Distinct keys work. |

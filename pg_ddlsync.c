@@ -58,6 +58,7 @@
 #include "optimizer/optimizer.h"
 #include "parser/parse_coerce.h"
 #include "parser/parse_collate.h"
+#include "parser/parse_type.h"
 #include "parser/parser.h"
 #include "replication/slot.h"
 #include "replication/walsender.h"
@@ -1856,12 +1857,13 @@ format_comment_sql(const char *kind_sql, const char *comment)
  * Replicated rows don't advance the subscriber's identity sequence.  A new
  * bound can therefore reject its local counter even when the publisher did
  * not need RESTART.  In that case alone, restart at the resulting START.
- * Change only the local parse tree so each downstream makes its own check.
+ * Keep the forwarded event unchanged so each downstream checks its counter.
  */
 static void
 adjust_identity_bounds(Oid relid, AlterTableCmd *cmd)
 {
-	List	   *options = castNode(List, cmd->def);
+	bool		altertype = cmd->subtype == AT_AlterColumnType;
+	List	   *options = altertype ? NIL : castNode(List, cmd->def);
 	DefElem    *minval = find_defelem(options, "minvalue");
 	DefElem    *maxval = find_defelem(options, "maxvalue");
 	AttrNumber	attnum;
@@ -1872,14 +1874,15 @@ adjust_identity_bounds(Oid relid, AlterTableCmd *cmd)
 	bool		isnull;
 	int64		last;
 
-	if ((!minval && !maxval) || find_defelem(options, "restart"))
+	if (!altertype && ((!minval && !maxval) || find_defelem(options, "restart")))
 		return;
 
 	attnum = get_attnum(relid, cmd->name);
 	if (attnum <= 0)
 		return;
 	rel = table_open(relid, NoLock);
-	seqid = getIdentitySequence(rel, attnum, true);
+	seqid = TupleDescAttr(RelationGetDescr(rel), attnum - 1)->attidentity
+		? getIdentitySequence(rel, attnum, true) : InvalidOid;
 	table_close(rel, NoLock);
 	if (!OidIsValid(seqid))
 		return;
@@ -1891,8 +1894,22 @@ adjust_identity_bounds(Oid relid, AlterTableCmd *cmd)
 	if (isnull)
 		return;
 	last = DatumGetInt64(value);
-	if ((minval && minval->arg && last < defGetInt64(minval)) ||
-		(maxval && maxval->arg && last > defGetInt64(maxval)))
+	if (altertype)
+	{
+		ColumnDef  *def = castNode(ColumnDef, cmd->def);
+		Oid			typid = typenameTypeId(NULL, def->typeName);
+
+		if ((typid == INT2OID && (last < PG_INT16_MIN || last > PG_INT16_MAX)) ||
+			(typid == INT4OID && (last < PG_INT32_MIN || last > PG_INT32_MAX)))
+		{
+			/* Core alters the sequence type before any SET IDENTITY runs. */
+			LockRelationOid(seqid, AccessExclusiveLock);
+			ResetSequence(seqid);
+			CommandCounterIncrement();
+		}
+	}
+	else if ((minval && minval->arg && last < defGetInt64(minval)) ||
+			 (maxval && maxval->arg && last > defGetInt64(maxval)))
 		cmd->def = (Node *) lappend(options, makeDefElem("restart", NULL, -1));
 }
 
@@ -2123,7 +2140,7 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 		{
 			foreach_node(AlterTableCmd, cmd, castNode(AlterTableStmt, raw->stmt)->cmds)
 			{
-				if (cmd->subtype == AT_SetIdentity)
+				if (cmd->subtype == AT_SetIdentity || cmd->subtype == AT_AlterColumnType)
 					adjust_identity_bounds(relid, cmd);
 			}
 		}
