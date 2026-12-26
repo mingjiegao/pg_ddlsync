@@ -1381,6 +1381,7 @@ expand_enum_types(List *types, int start, List **enums)
 			{
 				Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(row);
 
+				check_constraint_expression(row);
 				if (con->contype == CONSTRAINT_CHECK)
 					types = queue_expression_types(types, ConstraintRelationId, con->oid);
 			}

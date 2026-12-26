@@ -270,7 +270,7 @@ Register a standalone heap table. A table created with `CREATE TABLE ... OF` has
 
 Registration and refresh reject invalid publisher indexes. A failed concurrent build can leave one behind. Rebuild it or remove it before retrying. Replaying its definition would create a valid index on the subscriber and could enforce uniqueness there alone.
 
-Object references can have opposite OID order on different nodes. Stored generated columns, backfills on populated tables, enforced `CHECK` constraints, index expressions and partial index predicates reject ordering by those IDs, including `LEAST`, `GREATEST`, `array_sort` and comparisons such as `ARRAY[a] < ARRAY[b]`. Use stable keys for ordering.
+Object references can have opposite OID order on different nodes. Stored generated columns, backfills on populated tables, enforced table and domain `CHECK` constraints, index expressions and partial index predicates reject ordering by those IDs, including `LEAST`, `GREATEST`, `array_sort` and comparisons such as `ARRAY[a] < ARRAY[b]`. Use stable keys for ordering.
 
 References of the same type support equality, inequality, `IN`, `= ANY` and `NULLIF(a, b) IS NOT NULL`. PostgreSQL may print `::oid` on both references in an equality test. Comparing against numeric IDs or storing the numeric result of `NULLIF(a, b)` is rejected. For a `CHECK` or index that compares against an array literal, the schema report may show `::oid[]` on one node and `::oid` on each element on another. PostgreSQL can print the same reference comparison both ways.
 
