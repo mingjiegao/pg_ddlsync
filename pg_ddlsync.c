@@ -2560,11 +2560,9 @@ stream_is_unfiltered(const ReadyStream *stream, List *table_pubs)
 
 /* A diagnostic may have no downstream route. Registration requires a match. */
 static bool
-check_replication_streams(List *table_pubs, bool require_match,
-						  List *required, List **observed)
+check_stream_routes(ReadyStream *streams, int count, List *table_pubs,
+					bool require_match, List *required, List **observed)
 {
-	int			count;
-	ReadyStream *streams = ready_replication_streams(&count, required);
 	List	   *matched = NIL;
 	bool		covered = false;
 	bool		complete = true;
@@ -2591,7 +2589,9 @@ check_replication_streams(List *table_pubs, bool require_match,
 							NameStr(streams[i].slot), pub, DDLSYNC_PUBLICATION),
 					 errhint("Set streaming = off and add p_ddl to the same subscription. Wait for replication to resume and retry.")));
 		covered = true;
-		if (required || observed)
+		if (required)
+			matched = lappend(matched, NameStr(streams[i].slot));
+		else if (observed)
 			matched = lappend(matched, pstrdup(NameStr(streams[i].slot)));
 
 		/* Intentional filters are allowed at registration. */
@@ -2599,7 +2599,6 @@ check_replication_streams(List *table_pubs, bool require_match,
 			complete = false;
 	}
 
-	pfree(streams);
 	foreach_ptr(char, name, required)
 	{
 		if (!str_list_member(matched, name))
@@ -2610,12 +2609,27 @@ check_replication_streams(List *table_pubs, bool require_match,
 	}
 	if (observed)
 		*observed = required ? required : matched;
+	if (required)
+		list_free(matched);
 	if (require_match && !covered)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("no active pgoutput stream subscribes to a publication for this table"),
 				 errhint("Subscribe to p_ddl and a publication containing this table in the same subscription, then retry registration.")));
 	return covered && complete;
+}
+
+static bool
+check_replication_streams(List *table_pubs, bool require_match,
+						  List *required, List **observed)
+{
+	int			count;
+	ReadyStream *streams = ready_replication_streams(&count, required);
+	bool		covered = check_stream_routes(streams, count, table_pubs,
+											 require_match, required, observed);
+
+	pfree(streams);
+	return covered;
 }
 
 /* Run on any hop, including a subscriber, without changing its registry. */
@@ -3925,6 +3939,7 @@ typedef struct MigrationRoute
 	SubTransactionId subid;
 	List	   *pubs;
 	List	   *slots;
+	bool		explicit_slots;
 	struct MigrationRoute *next;
 } MigrationRoute;
 
@@ -3948,7 +3963,7 @@ same_names(List *left, List *right)
 
 /* The statement context and SET LOCAL values can disappear before COMMIT. */
 static void
-remember_route(List *pubs, List *slots)
+remember_route(List *pubs, List *slots, bool explicit_slots)
 {
 	SubTransactionId subid = GetCurrentSubTransactionId();
 	MemoryContext old;
@@ -3956,12 +3971,14 @@ remember_route(List *pubs, List *slots)
 
 	/* Consecutive changes to one route need only one commit-time check. */
 	if (pending_routes && pending_routes->subid == subid &&
+		explicit_slots == pending_routes->explicit_slots &&
 		same_names(pubs, pending_routes->pubs) &&
 		same_names(slots, pending_routes->slots))
 		return;
 	old = MemoryContextSwitchTo(TopTransactionContext);
 	route = palloc0_object(MigrationRoute);
 	route->subid = subid;
+	route->explicit_slots = explicit_slots;
 	foreach_ptr(char, pub, pubs)
 		route->pubs = lappend(route->pubs, pstrdup(pub));
 	foreach_ptr(char, slot, slots)
@@ -3993,10 +4010,44 @@ migration_subxact(SubXactEvent event, SubTransactionId subid,
 static void
 migration_xact(XactEvent event, void *arg)
 {
-	if (event == XACT_EVENT_PRE_COMMIT || event == XACT_EVENT_PRE_PREPARE)
+	if (!pending_routes)
+		return;
+
+	/* COMMIT PREPARED may run in another backend without our route list. */
+	if (event == XACT_EVENT_PRE_PREPARE)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot prepare a transaction containing guarded pg_ddlsync DDL"),
+				 errhint("Commit the migration directly so its replication routes can be checked.")));
+
+	if (event == XACT_EVENT_PRE_COMMIT)
 	{
+		List	   *required = NIL;
+		int			count;
+		ReadyStream *streams;
+
+		/*
+		 * Check all routes against one snapshot. Any unscoped migration
+		 * requires every current slot to be ready. Its previously matched
+		 * slots must also still exist and cover the original publications.
+		 */
 		for (MigrationRoute *r = pending_routes; r; r = r->next)
-			check_replication_streams(r->pubs, true, r->slots, NULL);
+		{
+			if (!r->explicit_slots)
+			{
+				required = NIL;
+				break;
+			}
+			foreach_ptr(char, slot, r->slots)
+			{
+				if (!str_list_member(required, slot))
+					required = lappend(required, slot);
+			}
+		}
+		streams = ready_replication_streams(&count, required);
+		for (MigrationRoute *r = pending_routes; r; r = r->next)
+			check_stream_routes(streams, count, r->pubs, true, r->slots, NULL);
+		pfree(streams);
 	}
 	else if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_ABORT ||
 			 event == XACT_EVENT_PREPARE)
@@ -4017,7 +4068,7 @@ migration_publications(Oid relid)
 		if (!SplitGUCList(pstrdup(ddlsync_required_ddl_slots), ',', &required))
 			elog(ERROR, "invalid pg_ddlsync.required_ddl_slots");
 		check_replication_streams(pubs, true, required, &observed);
-		remember_route(pubs, observed);
+		remember_route(pubs, observed, required != NIL);
 	}
 	return pubs;
 }

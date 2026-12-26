@@ -48,7 +48,11 @@ COMMIT;
 
 A nonempty list enables the guard independently. Every listed slot must stream the channel and a business publication covering each changed table. Choose a separate list for a table with different destinations. Unlisted inactive slots may remain offline. Active streams still undergo publication checks. This setting does not change the registration or diagnostic functions.
 
-The publisher checks the destinations again before commit. Resetting a setting does not remove checks already scheduled in the transaction. Rolling back a savepoint removes its checks. A stream can still stop after the final check. These checks do not establish WAL continuity for a recreated slot or guarantee delivery. Ordinary DML, incoming replay and intentional publication filters are unaffected.
+The publisher rechecks each statement's original scope before commit. Unscoped checks still require all current slots to be ready and every previously matched stream to remain present. A later explicit list or RESET cannot narrow an earlier check. Rolling back to a savepoint removes only the checks for reverted changes. Releasing the savepoint keeps them.
+
+Use ordinary COMMIT for guarded migrations. PREPARE TRANSACTION fails with SQLSTATE `0A000` while such changes remain, because COMMIT PREPARED may run in a different session. This restriction leaves transactions with only DML, unguarded migrations or rolled-back migration checks unaffected.
+
+A stream can still stop after the final check. These checks do not establish WAL continuity for a recreated slot or guarantee delivery. Ordinary DML, incoming replay and intentional publication filters are unaffected.
 
 ### Check a physical standby before promotion
 
