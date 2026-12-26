@@ -1,0 +1,124 @@
+name: Publish to PGXN
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pgxn-${{ github.event.release.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: ${{ !github.event.release.draft && !github.event.release.prerelease }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Validate the released source archive
+        id: package
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "Expected a stable vMAJOR.MINOR.PATCH release tag" >&2
+            exit 1
+          }
+          version="${TAG#v}"
+          archive="pg_ddlsync-$version.zip"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/wals5/pg_ddlsync/archive/refs/tags/$TAG.zip" \
+            --output "$archive"
+
+          python3 - "$archive" "$version" <<'PY'
+          import hashlib, json, os, re, sys, zipfile
+
+          archive, version = sys.argv[1:]
+          root = f"pg_ddlsync-{version}/"
+          with zipfile.ZipFile(archive) as z:
+              assert z.testzip() is None, "Corrupt ZIP"
+              assert z.comment.decode() == os.environ["GITHUB_SHA"], "Archive does not match the release commit"
+              meta = json.loads(z.read(root + "META.json"))
+              assert meta["name"] == "pg_ddlsync"
+              assert meta["version"] == version and meta["release_status"] == "stable"
+              assert meta["license"] == "postgresql"
+              extension = meta["provides"]["pg_ddlsync"]
+              assert extension["version"] == version
+              control = z.read(root + "pg_ddlsync.control").decode()
+              sql_version = re.search(r"(?m)^default_version\s*=\s*'([^']+)'", control).group(1)
+              assert extension["file"] == f"pg_ddlsync--{sql_version}.sql"
+              for name in (extension["file"], extension["docfile"], "README.md", "LICENSE"):
+                  assert root + name in z.namelist(), f"Missing {name}"
+
+          with open(archive, "rb") as f:
+              digest = hashlib.file_digest(f, "sha256").hexdigest()
+          with open(os.environ["GITHUB_EVENT_PATH"]) as f:
+              body = json.load(f)["release"].get("body") or ""
+          match = re.search(r"SHA-256 at release time was\s+`([a-fA-F0-9]{64})`", body)
+          if match:
+              assert digest == match.group(1).lower(), "Release SHA-256 mismatch"
+          print(f"Verified {archive}: {digest}")
+          PY
+
+          published="https://master.pgxn.org/dist/pg_ddlsync/$version/$archive"
+          status="$(curl --silent --show-error --location --retry 3 \
+            --output existing.zip --write-out '%{http_code}' "$published")"
+          case "$status" in
+            200)
+              cmp -s "$archive" existing.zip || {
+                echo "PGXN already contains different bytes for $version" >&2
+                exit 1
+              }
+              echo "Release is already published; nothing to do."
+              echo "publish=false" >> "$GITHUB_OUTPUT"
+              ;;
+            404)
+              echo "publish=true" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "Unable to verify existing PGXN release (HTTP $status)" >&2
+              exit 1
+              ;;
+          esac
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+          echo "published=$published" >> "$GITHUB_OUTPUT"
+
+      - name: Upload to PGXN Manager
+        if: steps.package.outputs.publish == 'true'
+        env:
+          PGXN_USERNAME: wals5
+          PGXN_PASSWORD: ${{ secrets.PGXN_PASSWORD }}
+          ARCHIVE: ${{ steps.package.outputs.archive }}
+          PUBLISHED_URL: ${{ steps.package.outputs.published }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${PGXN_PASSWORD:?Set the PGXN_PASSWORD repository secret}"
+          # PGXN Manager's authenticated multipart upload endpoint.
+          # Do not retry a POST: the release may already have been accepted.
+          status="$(curl --silent --show-error --max-time 120 \
+            --user "$PGXN_USERNAME:$PGXN_PASSWORD" \
+            --form 'submit=Release It!' --form "archive=@$ARCHIVE" \
+            --header 'X-Requested-With: XMLHttpRequest' \
+            --output pgxn-response.txt --write-out '%{http_code}' \
+            https://manager.pgxn.org/upload)"
+          if [[ "$status" != 200 ]]; then
+            echo "PGXN upload returned HTTP $status" >&2
+            exit 1
+          fi
+          # Independently check the exact bytes distributed by PGXN.
+          for attempt in 1 2 3 4 5; do
+            if curl --fail --silent --show-error --location \
+              --max-time 30 "$PUBLISHED_URL" --output published.zip; then
+              cmp "$ARCHIVE" published.zip
+              echo "PGXN publication verified: $PUBLISHED_URL"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "Upload returned HTTP 200 but the distributed archive is not available yet" >&2
+          exit 1
