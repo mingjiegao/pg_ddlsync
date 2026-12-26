@@ -57,6 +57,11 @@ is($b->safe_psql('postgres', $state), "integer|10|f\n$rows",
 	'TX-13.retry resets only the invalid counter and applies each write once');
 is($c->safe_psql('postgres', $state), "integer|88|t\n$rows",
 	'TX-13.cascade preserves the downstream counter through replay');
+for my $node ($a, $b)
+{
+	is($node->safe_psql('postgres', 'SELECT DISTINCT protocol_version FROM ddlsync.ddl_channel'),
+		'2', 'TX-13.protocol current DDL format on ' . $node->name);
+}
 my $committed = $a->safe_psql('postgres', $events);
 unlike($committed, qr/DROP IDENTITY|RESTART/, 'neither the savepoint drop nor local restart was published');
 is($b->safe_psql('postgres', $events), $committed, 'relay forwarded exactly the committed definitions');

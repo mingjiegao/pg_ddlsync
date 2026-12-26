@@ -113,7 +113,8 @@ PG_FUNCTION_INFO_V1(ddlsync_check_downstream);
 #define DDLSYNC_CHANNEL			"ddl_channel"
 #define DDLSYNC_REGISTRY		"managed_tables"
 #define DDLSYNC_PUBLICATION		"p_ddl"
-#define DDLSYNC_PROTOCOL		1
+/* Version 2 renders monetary constants in the C locale. */
+#define DDLSYNC_PROTOCOL		2
 #define DDLSYNC_SEARCH_PATH		"pg_catalog"
 
 typedef enum DDLOperation
@@ -2384,6 +2385,7 @@ channel_insert(Relation rel, TupleTableSlot *slot, CommandId cid,
 {
 	DDLEvent	event = {0};
 	ArrayType  *publications;
+	int16		version;
 	int			nestlevel;
 	char	   *op;
 
@@ -2396,10 +2398,13 @@ channel_insert(Relation rel, TupleTableSlot *slot, CommandId cid,
 				 errmsg("ddlsync.ddl_channel accepts only incremental logical replication inserts")));
 
 	check_channel(rel);
-	if (DatumGetInt16(read_field(slot, CHANNEL_VERSION)) != DDLSYNC_PROTOCOL)
+	version = DatumGetInt16(read_field(slot, CHANNEL_VERSION));
+	if (version != DDLSYNC_PROTOCOL)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("unsupported pg_ddlsync protocol version")));
+				 errmsg("unsupported pg_ddlsync protocol version %d", version),
+				 errdetail("This build expects protocol version %d.", DDLSYNC_PROTOCOL),
+				 errhint("Drain pending DDL with matching binaries on every hop before upgrading.")));
 
 	publications = DatumGetArrayTypeP(read_field(slot, CHANNEL_PUBLICATIONS));
 	slot->tts_tableOid = RelationGetRelid(rel);

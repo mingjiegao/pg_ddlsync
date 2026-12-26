@@ -782,7 +782,7 @@ $log_offset = -s $node_sub->logfile;
 $node_pub->safe_psql(
 	'postgres', qq{
 INSERT INTO ddlsync.ddl_channel VALUES
-    (1, '$sub_node_id', gen_random_uuid(),
+    (2, '$sub_node_id', gen_random_uuid(),
      'register_table', 'app', 'items', ARRAY['p_biz'],
      '', clock_timestamp());
 });
@@ -808,7 +808,7 @@ $log_offset = -s $node_sub->logfile;
 $node_pub->safe_psql(
 	'postgres', q{
 INSERT INTO ddlsync.ddl_channel VALUES
-    (1, 'forged-origin', gen_random_uuid(),
+    (2, 'forged-origin', gen_random_uuid(),
      'register_table', 'app', 'items', ARRAY['p_biz', NULL],
      '', clock_timestamp());
 });
