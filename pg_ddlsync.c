@@ -84,6 +84,7 @@
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
+#include "utils/pg_locale.h"
 #include "utils/rel.h"
 #include "utils/ruleutils.h"
 #include "utils/snapmgr.h"
@@ -733,8 +734,8 @@ push_ddlsync_search_path(void)
 
 /*
  * ruleutils prints typed constants using the session's output functions.
- * Use the same portable formats as logical replication for both deparsing
- * and replay. The caller restores all settings at this GUC nest level.
+ * Use fixed formats for both DDL deparsing and replay. The caller restores
+ * all settings at this GUC nest level before processing ordinary row data.
  */
 static int
 push_ddlsync_sql_settings(void)
@@ -751,6 +752,11 @@ push_ddlsync_sql_settings(void)
 								 GUC_ACTION_SAVE, true, 0, false);
 	if (extra_float_digits < 3)
 		(void) set_config_option("extra_float_digits", "3",
+								 PGC_USERSET, PGC_S_SESSION,
+								 GUC_ACTION_SAVE, true, 0, false);
+	/* For money constants a decimal comma can look like a grouping mark. */
+	if (strcmp(locale_monetary, "C") != 0)
+		(void) set_config_option("lc_monetary", "C",
 								 PGC_USERSET, PGC_S_SESSION,
 								 GUC_ACTION_SAVE, true, 0, false);
 	return nestlevel;

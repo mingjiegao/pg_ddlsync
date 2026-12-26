@@ -284,7 +284,7 @@ Stored generated columns cannot depend on `tableoid`. Logical apply can compute 
 
 To use a time-dependent default for future inserts only, add a nullable column first and then use `ALTER COLUMN ... SET DEFAULT now()`. On an empty table you can specify the default directly.
 
-The extension uses ISO dates and full floating-point precision when it generates and replays DDL. This preserves constant defaults during table creation and backfill even if the migration session uses a different `DateStyle` or a low `extra_float_digits` setting. If an earlier migration used those settings, compare rows that existed before the migration on both nodes. New inserts can match even when older values differ.
+The extension uses ISO dates, full floating-point precision and the C monetary format when it generates and replays DDL. This preserves constant defaults during table creation and backfill even if the migration session uses a different `DateStyle`, `lc_monetary` or a low `extra_float_digits` setting. If an earlier migration used those settings, compare rows that existed before the migration on both nodes. New inserts can match even when older values differ.
 
 | Category | Behavior | Covered Operations |
 | :--- | :--- | :--- |

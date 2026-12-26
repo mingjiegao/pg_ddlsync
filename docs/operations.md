@@ -241,6 +241,8 @@ For example, compare the enum order before relying on a stored column computed f
 
 For a column addition, type change, SET DEFAULT or SET EXPRESSION, a table with enum dependencies emits one `check_enums` event after the ALTER subcommands. Each subscriber verifies the final definition before forwarding this event. On a mismatch, correct the definitions and retry the original transaction. Skipping it would also lose any data changes in that transaction.
 
+For `money` defaults, drain pending DDL on all hops before upgrading. Older events can contain locale-specific amounts. Compare historical amounts under the same monetary locale, especially after migrations using decimal commas. Native text replication of rows still requires matching `lc_monetary` settings.
+
 Align types, functions and collations before deploying a migration. When a function changes, check stored results and dependent indexes too. Correcting a function alone leaves old generated values in place. After a failed write, reconcile the target definition and enable the subscription to retry the entire transaction.
 
 Check data separately on both nodes. Pick the same keys for a row that existed before the migration and one inserted afterwards. For example, with IDs 1 and 2, compare both dates, the exact `float8` bytes and the calculated totals.
