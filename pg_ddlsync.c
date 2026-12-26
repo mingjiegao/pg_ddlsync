@@ -1350,9 +1350,35 @@ compare_enum_types(const ListCell *a, const ListCell *b)
 				  ((EnumType *) lfirst(b))->sortkey);
 }
 
-/* Expand only new roots, retaining the visited types across both passes. */
 static List *
-expand_enum_types(List *types, int start, List **enums)
+queue_domain_checks(List *types, Oid domain)
+{
+	Relation	catalog = table_open(ConstraintRelationId, AccessShareLock);
+	ScanKeyData key;
+	SysScanDesc scan;
+	HeapTuple	row;
+
+	ScanKeyInit(&key, Anum_pg_constraint_contypid, BTEqualStrategyNumber,
+				F_OIDEQ, ObjectIdGetDatum(domain));
+	scan = systable_beginscan(catalog, ConstraintTypidIndexId, true, NULL, 1, &key);
+	while (HeapTupleIsValid(row = systable_getnext(scan)))
+	{
+		Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(row);
+
+		check_constraint_expression(row);
+		if (con->contype == CONSTRAINT_CHECK)
+			types = queue_expression_types(types, ConstraintRelationId, con->oid);
+	}
+	end_catalog_scan(scan);
+	return types;
+}
+
+/*
+ * Expand only new roots, retaining the visited types across both passes.
+ * With no output list, check local domain rules without building a signature.
+ */
+static List *
+expand_type_dependencies(List *types, int start, List **enums)
 {
 	for (int i = start; i < list_length(types); i++)
 	{
@@ -1365,27 +1391,11 @@ expand_enum_types(List *types, int start, List **enums)
 		type = (Form_pg_type) GETSTRUCT(tup);
 		if (type->typtype == TYPTYPE_DOMAIN)
 		{
-			Relation	catalog = table_open(ConstraintRelationId, AccessShareLock);
-			ScanKeyData key;
-			SysScanDesc scan;
-			HeapTuple	row;
-
 			types = list_append_unique_oid(types, type->typbasetype);
 			/* Domain defaults belong to pg_type, but each CHECK owns its dependencies. */
 			if (!heap_attisnull(tup, Anum_pg_type_typdefaultbin, NULL))
 				types = queue_expression_types(types, TypeRelationId, oid);
-			ScanKeyInit(&key, Anum_pg_constraint_contypid, BTEqualStrategyNumber,
-						F_OIDEQ, ObjectIdGetDatum(oid));
-			scan = systable_beginscan(catalog, ConstraintTypidIndexId, true, NULL, 1, &key);
-			while (HeapTupleIsValid(row = systable_getnext(scan)))
-			{
-				Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(row);
-
-				check_constraint_expression(row);
-				if (con->contype == CONSTRAINT_CHECK)
-					types = queue_expression_types(types, ConstraintRelationId, con->oid);
-			}
-			end_catalog_scan(scan);
+			types = queue_domain_checks(types, oid);
 		}
 		else if (IsTrueArrayType(type))
 			types = list_append_unique_oid(types, type->typelem);
@@ -1400,7 +1410,7 @@ expand_enum_types(List *types, int start, List **enums)
 			types = queue_column_types(types, fields);
 			ReleaseTupleDesc(fields);
 		}
-		else if (type->typtype == TYPTYPE_ENUM)
+		else if (enums && type->typtype == TYPTYPE_ENUM)
 		{
 			const char *schema = get_namespace_name(type->typnamespace);
 			const char *name = NameStr(type->typname);
@@ -1444,7 +1454,7 @@ table_enums(Relation rel)
 	 * subscriber may introduce extra enums of their own. Visit these last
 	 * so a shared type always keeps its column dependency.
 	 */
-	types = expand_enum_types(types, 0, &enums);
+	types = expand_type_dependencies(types, 0, &enums);
 	ncolumn_types = list_length(types);
 
 	if (desc->constr)
@@ -1459,7 +1469,7 @@ table_enums(Relation rel)
 	}
 	foreach_oid(idxoid, RelationGetIndexList(rel))
 		types = queue_expression_types(types, RelationRelationId, idxoid);
-	types = expand_enum_types(types, ncolumn_types, &enums);
+	types = expand_type_dependencies(types, ncolumn_types, &enums);
 	list_free(types);
 
 	/* pg_depend scan order, local OIDs and server encodings can all differ. */
@@ -2206,7 +2216,7 @@ format_comment_sql(const char *kind_sql, const char *comment)
  * Keep the forwarded event unchanged so each downstream checks its counter.
  */
 static void
-adjust_identity_bounds(Oid relid, AlterTableCmd *cmd)
+adjust_identity_bounds(Oid relid, AlterTableCmd *cmd, Oid typid)
 {
 	bool		altertype = cmd->subtype == AT_AlterColumnType;
 	List	   *options = altertype ? NIL : castNode(List, cmd->def);
@@ -2242,9 +2252,6 @@ adjust_identity_bounds(Oid relid, AlterTableCmd *cmd)
 	last = DatumGetInt64(value);
 	if (altertype)
 	{
-		ColumnDef  *def = castNode(ColumnDef, cmd->def);
-		Oid			typid = typenameTypeId(NULL, def->typeName);
-
 		if ((typid == INT2OID && (last < PG_INT16_MIN || last > PG_INT16_MAX)) ||
 			(typid == INT4OID && (last < PG_INT32_MIN || last > PG_INT32_MAX)))
 		{
@@ -2257,6 +2264,32 @@ adjust_identity_bounds(Oid relid, AlterTableCmd *cmd)
 	else if ((minval && minval->arg && last < defGetInt64(minval)) ||
 			 (maxval && maxval->arg && last > defGetInt64(maxval)))
 		cmd->def = (Node *) lappend(options, makeDefElem("restart", NULL, -1));
+}
+
+static void
+prepare_replay_alter(Oid relid, AlterTableStmt *alter)
+{
+	List	   *types = NIL;
+
+	foreach_node(AlterTableCmd, cmd, alter->cmds)
+	{
+		Oid			typid = InvalidOid;
+
+		if (cmd->subtype == AT_AddColumn || cmd->subtype == AT_AlterColumnType)
+		{
+			ColumnDef  *def = castNode(ColumnDef, cmd->def);
+
+			typid = typenameTypeId(NULL, def->typeName);
+			if (typid >= FirstUnpinnedObjectId)
+				types = list_append_unique_oid(types, typid);
+		}
+		if (cmd->subtype == AT_SetIdentity || cmd->subtype == AT_AlterColumnType)
+			adjust_identity_bounds(relid, cmd, typid);
+	}
+
+	/* An ALTER with no publisher enums has no following check event. */
+	if (types)
+		list_free(expand_type_dependencies(types, 0, NULL));
 }
 
 static void
@@ -2481,13 +2514,7 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 		relid = lock_replay_target(registry, event, replay_heap_lockmode(raw->stmt));
 		forward_pubs = relation_pubnames(relid, false);
 		if (IsA(raw->stmt, AlterTableStmt))
-		{
-			foreach_node(AlterTableCmd, cmd, castNode(AlterTableStmt, raw->stmt)->cmds)
-			{
-				if (cmd->subtype == AT_SetIdentity || cmd->subtype == AT_AlterColumnType)
-					adjust_identity_bounds(relid, cmd);
-			}
-		}
+			prepare_replay_alter(relid, castNode(AlterTableStmt, raw->stmt));
 		run_replay_ddl(raw, event->sql);
 
 		if (event->op == DDL_DROP_TABLE)
