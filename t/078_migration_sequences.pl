@@ -122,14 +122,13 @@ for my $seed (19, 97, split /,/, $ENV{PG_DDLSYNC_SEEDS} // '')
 		}
 		++$marker;
 		$a->query_safe("INSERT INTO payments VALUES ($marker)", verbose => 0);
-		my $progress = $step == 16 && $marker <= 32 ? "MIG-01.progress\@seed-$seed $label" : $label;
-		check_payment($sub, 'sales', $marker, $progress);
+		check_payment($sub, 'sales', $marker, "payment $marker $label");
 		($cols, $rows) = snapshot($b, "pg_temp.$table");
-		for my $side (['publisher', $a], ['subscriber', $b])
+		for my $side (['pub', $a], ['sub', $b])
 		{
-			my $node = $side->[1] == $a ? 'pub' : 'sub';
-			my $where = "$label on $side->[0]";
-			my ($schema, $actual) = snapshot($side->[1], "public.$table");
+			my ($node, $session) = @$side;
+			my $where = "$label on $node";
+			my ($schema, $actual) = snapshot($session, "public.$table");
 			my $change = $end eq 'rollback' ? 'rollback' : $action;
 			is($schema, $cols, observation($change, "$node-schema", "column order, types and defaults $where"));
 			is($actual->{1}, $rows->{1}, observation('history', $node, "original row $where"));
@@ -142,6 +141,11 @@ for my $seed (19, 97, split /,/, $ENV{PG_DDLSYNC_SEEDS} // '')
 		$victim = $before unless $end eq 'rollback';
 	}
 }
+
+# The primary key plus these bounds prove there is one payment per step.
+my $payments = 'SELECT count(*), min(id), max(id) FROM payments';
+is($a->query_safe($payments), "$marker|1|$marker", 'MIG-01.progress@pub all payments committed');
+is($b->query_safe($payments), "$marker|1|$marker", 'MIG-01.progress@sub all payments arrived');
 
 $_->quit for ($a, $b);
 $_->stop for ($sub, $pub);
