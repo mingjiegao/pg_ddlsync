@@ -39,6 +39,22 @@ for my $step (["'buyer''s note'", "buyer's note"], ['NULL', '<none>'])
 		"NOTE-02.quoted subscriber applies $sql only to the quoted column");
 }
 
+# A domain constraint belongs to its type, not the registered table.
+$_->safe_psql('postgres', 'CREATE DOMAIN price AS int CONSTRAINT positive CHECK (VALUE > 0)')
+  for ($pub, $sub);
+$pub->safe_psql('postgres', q{ALTER TABLE orders ADD COLUMN cost price});
+$pub->wait_for_catchup('sales');
+$before = $pub->safe_psql('postgres', $events);
+$pub->safe_psql('postgres', q{COMMENT ON CONSTRAINT positive ON DOMAIN price IS 'local'});
+my $domain = q{SELECT obj_description(oid, 'pg_constraint') FROM pg_constraint
+WHERE contypid='price'::regtype AND conname='positive'};
+is($pub->safe_psql('postgres', $domain), 'local', 'NOTE-03.domain local domain comment');
+is($pub->safe_psql('postgres', $events), $before, 'domain comment emits no table event');
+$pub->safe_psql('postgres', q{INSERT INTO orders(id,cost) VALUES (1,7)});
+$pub->wait_for_catchup('sales');
+is($sub->safe_psql('postgres', 'SELECT cost FROM orders'), '7', 'later domain value arrives');
+is($sub->safe_psql('postgres', $domain), '', 'domain constraint comment stays local');
+
 $sub->stop;
 $pub->stop;
 done_testing();
