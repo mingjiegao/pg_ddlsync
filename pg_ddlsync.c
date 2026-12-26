@@ -4629,6 +4629,9 @@ prepare_comment(DDLCommand *cmd, CommentStmt *cstmt)
 
 	if (!capture_target(cmd, relid))
 		return;
+	/* System columns have no replicated definition. Keep their comments local. */
+	if (cstmt->objtype == OBJECT_COLUMN && addr.objectSubId <= 0)
+		return;
 	save_target(cmd, relid);
 	cmd->after = finish_comment;
 }
