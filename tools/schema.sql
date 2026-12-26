@@ -110,9 +110,10 @@ CROSS JOIN LATERAL (
     UNION ALL
     SELECT 'type ' || ty.oid::regtype::text, p.key, p.val
     FROM pg_type ty
+    LEFT JOIN pg_range r ON r.rngtypid = ty.oid
     CROSS JOIN LATERAL (VALUES
-        ('range subtype', (SELECT rngsubtype::regtype::text FROM pg_range
-             WHERE rngtypid = ty.oid)),
+        ('range subtype', r.rngsubtype::regtype::text),
+        ('range collation', nullif(r.rngcollation, 0)::regcollation::text),
         ('multirange element', (SELECT rngtypid::regtype::text FROM pg_range
              WHERE rngmultitypid = ty.oid)),
         ('domain base', CASE WHEN ty.typtype = 'd'
@@ -142,6 +143,8 @@ CROSS JOIN LATERAL (
     LEFT JOIN pg_database db ON co.collprovider = 'd' AND db.datname = current_database()
     WHERE co.oid IN (
         SELECT attcollation FROM attrs
+        UNION ALL
+        SELECT rngcollation FROM pg_range WHERE rngtypid IN (SELECT oid FROM types)
         UNION ALL
         SELECT typcollation FROM pg_type WHERE oid IN (SELECT oid FROM types) AND typtype = 'd'
         UNION ALL

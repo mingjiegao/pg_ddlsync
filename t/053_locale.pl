@@ -108,6 +108,45 @@ INSERT INTO payments VALUES (4)});
 	}
 };
 
+subtest 'LOCALE-03.range' => sub {
+	plan skip_all => 'requires ICU' unless check_pg_config('#define USE_ICU 1');
+	publish("CREATE COLLATION band_sort (provider=icu,locale='und-u-ks-level2',deterministic=false)");
+	target("CREATE COLLATION band_sort (provider=libc,locale='C')");
+	for my $node ($pub, $sub)
+	{
+		$node->safe_psql('postgres', q{
+CREATE TYPE band AS RANGE (subtype=text, collation=band_sort, multirange_type_name=bands);
+CREATE TYPE exact_band AS RANGE (subtype=text, collation="C")});
+	}
+	publish(q{
+CREATE TABLE intervals(id int PRIMARY KEY, v band,
+    hit boolean GENERATED ALWAYS AS (v @> 'B'::text) STORED);
+CREATE TABLE grouped(id int PRIMARY KEY, v bands[]);
+CREATE TABLE aligned(id int PRIMARY KEY, v exact_band);
+SELECT ddlsync.register_table('intervals');
+SELECT ddlsync.register_table('grouped');
+SELECT ddlsync.register_table('aligned');
+INSERT INTO intervals VALUES (1, '[a,z]');
+INSERT INTO payments VALUES (5)});
+	check_payment($sub, 'regional', 5);
+	for my $table (qw(intervals grouped aligned))
+	{
+		my $report = "\\set table public.$table\n\\i tools/schema.sql";
+		my ($a, $b) = (publish($report), target($report));
+		if ($table eq 'aligned')
+		{
+			is($a, $b, 'matching range collations agree');
+			next;
+		}
+		like($a, qr/"range collation", "public\.band_sort"/, "$table names the range collation");
+		like($a, qr/collation public\.band_sort.*provider\\": \\"i\\".*recorded/, "$table includes ICU and version");
+		isnt($a, $b, "$table exposes the provider mismatch");
+	}
+	my $value = 'SELECT hit FROM intervals';
+	is(publish($value), 't', 'ICU includes B in the range');
+	is(target($value), 'f', 'byte ordering excludes B from the same range');
+};
+
 $sub->stop;
 $pub->stop;
 done_testing();
