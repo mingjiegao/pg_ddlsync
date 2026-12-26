@@ -91,7 +91,7 @@ sub exercise
 	progress();
 
 	my $definition = qq{
-SELECT format_type(atttypid, atttypmod), attcollation::regcollation, pg_get_expr(adbin, adrelid)
+SELECT format_type(atttypid, atttypmod), attndims, attcollation::regcollation, pg_get_expr(adbin, adrelid)
 FROM pg_attribute JOIN pg_attrdef ON adrelid = attrelid AND adnum = attnum
 WHERE attrelid = '$table'::regclass AND attname = 'v'};
 	if ($add)
@@ -196,7 +196,25 @@ my @general = (
 	['xml', 'xml', "'<x>one</x>'", "'<x>two</x>'"]);
 
 my @types = (@general,
+	['internal-char', '"char"', "'Z'", "'Q'"],
+	['name', 'name', "'caps'", "'two words'"],
+	['oid', 'oid', "'4000'", "'4294967295'"],
+	['oid8', 'oid8', "'4294967296'", "'98765'"],
+	['tid', 'tid', "'(13,2)'", "'(15,3)'"],
+	['xid', 'xid', "'4321'", "'321'"],
+	['xid8', 'xid8', "'4294967297'", "'321'"],
+	['regclass', 'regclass', "'pg_catalog.pg_class'", "'pg_catalog.pg_type'"],
 	['array', 'integer[]', 'ARRAY[1,NULL,3]', "'{}'"],
+	['smallint-array', 'smallint[]', "'{-32768,NULL,2}'", "'{32767}'"],
+	['name-array', 'name[]', q|'{"one","two words",NULL}'|, "'{two}'"],
+	['real-array', 'real[]', "'{{1,2},{3,NULL}}'", "'{NaN}'"],
+	['double-array', 'double precision[]', "'[-1:1]={1.25,NULL,-1.5}'", "'{Infinity}'"],
+	['char-array', 'char(5)[]', q|'{"xx","3",NULL}'|, "'{zz}'"],
+	['varchar-array', 'varchar(6)[]', q|'{"abc","",NULL}'|, "'{xyz}'"],
+	['timestamp-array', 'timestamp[]', q|'{"2024-02-29 23:59:59",NULL}'|, "'{infinity}'"],
+	['inet-array', 'inet[]', "'{192.0.2.1,NULL}'", "'{2001:db8::1}'"],
+	['int8range-array', 'int8range[]', q|'{"[1,9)",empty,NULL}'|, q|'{"[10,20)"}'|],
+	['int8multirange-array', 'int8multirange[]', q|'{"{[1,9),[11,13)}",NULL}'|, q|'{"{}"}'|],
 	['enum-array', 'stage[]', "'{draft,NULL}'", "'{done}'"],
 	['domain-array', 'price[]', "'{10.92,NULL}'", "'{122.43}'"],
 	['composite-array', 'point_pair[]', q|'{"(5,7)",NULL}'|, q|'{"(3,1)"}'|],
