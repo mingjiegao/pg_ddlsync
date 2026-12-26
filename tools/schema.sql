@@ -35,10 +35,11 @@ CROSS JOIN LATERAL (
         WHERE attrelid = c.oid AND attnum > 0 AND NOT attisdropped
     ), expression_types AS NOT MATERIALIZED (
         -- Follow direct references of column expressions and domain defaults.
-        SELECT d.classid, d.objid, coalesce(f.prorettype, d.refobjid) AS typid
+        SELECT d.classid, d.objid, coalesce(f.prorettype, o.oprresult, d.refobjid) AS typid
         FROM pg_depend d
         LEFT JOIN pg_proc f ON d.refclassid = 'pg_proc'::regclass AND d.refobjid = f.oid
-        WHERE d.refclassid = 'pg_type'::regclass OR f.oid IS NOT NULL
+        LEFT JOIN pg_operator o ON d.refclassid = 'pg_operator'::regclass AND o.oid = d.refobjid
+        WHERE d.refclassid = 'pg_type'::regclass OR f.oid IS NOT NULL OR o.oid IS NOT NULL
     ), types(oid) AS (
         -- Visit shared subtypes once per table, independently of local OIDs.
         SELECT atttypid FROM attrs

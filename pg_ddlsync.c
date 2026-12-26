@@ -33,6 +33,7 @@
 #include "catalog/pg_index.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_namespace_d.h"
+#include "catalog/pg_operator_d.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_publication.h"
 #include "catalog/pg_publication_rel.h"
@@ -1166,6 +1167,8 @@ queue_expression_types(List *types, Oid classid, Oid objid)
 			types = list_append_unique_oid(types, dep->refobjid);
 		else if (dep->refclassid == ProcedureRelationId)
 			types = list_append_unique_oid(types, get_func_rettype(dep->refobjid));
+		else if (dep->refclassid == OperatorRelationId)
+			types = list_append_unique_oid(types, get_op_rettype(dep->refobjid));
 	}
 	end_catalog_scan(scan);
 	return types;
