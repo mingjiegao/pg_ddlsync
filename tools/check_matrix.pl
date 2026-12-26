@@ -7,7 +7,8 @@ use warnings FATAL => 'all';
 use utf8;
 
 my $logdir = shift // 'tmp_check/log';
-my (%rows, %priority, %seen);
+my (%rows, %priority, %seen, %checks);
+my $has_checks;
 my @stages;
 
 open my $matrix, '<:encoding(UTF-8)', 'TEST_MATRIX.md' or die "TEST_MATRIX.md: $!";
@@ -17,6 +18,7 @@ while (<$matrix>)
 	my (undef, $row, $level, undef, @cells) = split /\s*\|\s*/;
 	if ($row eq 'ID')
 	{
+		$has_checks = $cells[0] eq 'Run' && $cells[1] eq 'Checks';
 		@stages = $cells[0] eq 'Run' ? () : @cells[0 .. $#cells - 1];
 		next;
 	}
@@ -42,6 +44,17 @@ while (<$matrix>)
 		my $id = "$row.$key";
 		die "Duplicate case $id\n" if exists $priority{$id};
 		$priority{$id} = $level;
+		if ($has_checks)
+		{
+			die "Missing checks for $row\n" unless length $cells[1];
+			for my $check (split /,\s*/, $cells[1])
+			{
+				die "Invalid check for $row: $check\n" unless $check =~ /^[a-z][a-z0-9-]*$/;
+				my $name = "$id\@$check";
+				die "Duplicate check $name\n" if exists $checks{$name};
+				$checks{$name} = $id;
+			}
+		}
 	}
 }
 close $matrix;
@@ -57,20 +70,32 @@ for my $file (grep { /^regress_log_\d+/ } readdir $dir)
 		next unless /^(?:\[[^]]+\]\([^)]+\))?\s*ok \d+ - (.*)/;
 		my $label = $1;
 		next if $label =~ /#\s*(?:SKIP|TODO)\b/i;
-		$seen{$1} = 1 while $label =~ /\b([A-Z]+-\d+\.[a-z0-9-]+)\b/g;
+		while ($label =~ /\b([A-Z]+-\d+\.[a-z0-9-]+)(\@[a-z0-9-]+)?\b/g)
+		{
+			$seen{$1} = 1;
+			$seen{"$1$2"}++ if defined $2;
+		}
 	}
 	close $log;
 }
 closedir $dir;
 die "No matrix IDs found in $logdir\n" unless %seen;
 
-my @unknown = sort grep { !exists $priority{$_} } keys %seen;
+my @unknown = sort grep { !exists $priority{$_} && !exists $checks{$_} } keys %seen;
 my $load = $ENV{PG_DDLSYNC_LOAD};
 my @required = grep { $load || $priority{$_} ne 'P2' } keys %priority;
-my @missing = sort grep { !$seen{$_} } @required;
+my @evidence = grep { $load || $priority{$checks{$_}} ne 'P2' } keys %checks;
+my @missing_checks = sort grep { !$seen{$_} } @evidence;
+my @duplicate = sort grep { ($seen{$_} // 0) > 1 } keys %checks;
+my %incomplete = map { $checks{$_} => 1 } (@missing_checks, @duplicate);
+my @missing = sort grep { !$seen{$_} || $incomplete{$_} } @required;
 my $levels = $load ? 'P0, P1 and P2' : 'P0 and P1';
 printf "%d/%d $levels cases observed in passing TAP results\n",
   scalar(@required) - scalar(@missing), scalar @required;
+printf "%d/%d required observations present\n",
+  scalar(@evidence) - scalar(@missing_checks), scalar @evidence if @evidence;
+print "Missing observations: @missing_checks\n" if @missing_checks;
+print "Duplicate observations: @duplicate\n" if @duplicate;
 print "Unknown IDs: @unknown\n" if @unknown;
 print "Missing IDs: @missing\n" if @missing;
-exit(@unknown || @missing ? 1 : 0);
+exit(@unknown || @missing || @duplicate ? 1 : 0);

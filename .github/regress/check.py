@@ -81,11 +81,15 @@ def collect(files, parsed, builtins, names):
             continue
         for stmt in parsed[query].split(";"):
             order = []
+            variants = []
             for key, item in re.findall(r"(\w+)=([^\s]+)", stmt):
                 if key in names:
                     item = names[key][int(item)]
                 if key == "alter":
                     order.append(item)
+                    variants.append(item)
+                if key == "variant" and variants:
+                    variants[-1] = item
                 if key == "type":
                     key = "array" if item.endswith("[]") else "scalar"
                     if item.removesuffix("[]") not in builtins:
@@ -94,6 +98,8 @@ def collect(files, parsed, builtins, names):
             if len(order) > 1:
                 shapes["combined"].setdefault(tuple(sorted(set(order))), source)
                 shapes["ordered"].setdefault(tuple(order), source)
+                if order != variants:
+                    shapes["variant_order"].setdefault(tuple(variants), source)
     print(f"  {len(files)} distinct candidate statements, {skipped} unparseable")
     return shapes
 
@@ -122,7 +128,8 @@ AND typtype IN ('b','r','m') AND left(typname,1)<>'_'"""], text=True)
     print("Syntax presence includes expected rejections and local operations.")
     for category in ("alter", "combined", "ordered", "index_alter", "index",
                      "kind", "constraint", "rename", "comment", "schema", "drop",
-                     "scalar", "array"):
+                     "scalar", "array",
+                     "dimensions", "variant", "variant_order"):
         expected = reference[category]
         if not expected:
             raise RuntimeError(f"no upstream examples for {category}")

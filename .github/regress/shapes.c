@@ -20,6 +20,8 @@ column_type(StringInfo out, ColumnDef *col)
 		return;
 	appendStringInfo(out, " type=%s%s", strVal(llast(type->names)),
 					 type->arrayBounds ? "[]" : "");
+	if (type->arrayBounds)
+		appendStringInfo(out, " dimensions=%d", list_length(type->arrayBounds));
 }
 
 Datum
@@ -46,6 +48,19 @@ ddl_shapes(PG_FUNCTION_ARGS)
 				appendStringInfo(&out, " %s=%d",
 								 alter->objtype == OBJECT_TABLE ? "alter" : "index_alter",
 								 cmd->subtype);
+				/* Core uses one subtype for several different replay decisions. */
+				if (cmd->subtype == AT_ColumnDefault)
+				{
+					if (!cmd->def)
+						appendStringInfoString(&out, " variant=drop_default");
+					else if (IsA(cmd->def, A_Const) && castNode(A_Const, cmd->def)->isnull)
+						appendStringInfoString(&out, " variant=set_default_null");
+					else
+						appendStringInfoString(&out, " variant=set_default");
+				}
+				else if (cmd->subtype == AT_AlterColumnType)
+					appendStringInfo(&out, " variant=%s",
+									 castNode(ColumnDef, cmd->def)->raw_default ? "type_using" : "type");
 				if (cmd->def && IsA(cmd->def, ColumnDef))
 					column_type(&out, (ColumnDef *) cmd->def);
 				else if (cmd->def && IsA(cmd->def, Constraint))

@@ -23,9 +23,11 @@ sub migrate
 
 sub both
 {
-	my ($sql, $expected, $label) = @_;
-	is($a->query_safe($sql, verbose => 0), $expected, "$label on publisher");
-	is($b->query_safe($sql, verbose => 0), $expected, "$label on subscriber");
+	my ($sql, $expected, $label, $check) = @_;
+	is($a->query_safe($sql, verbose => 0), $expected,
+		$check ? "$check-pub $label" : "$label on publisher");
+	is($b->query_safe($sql, verbose => 0), $expected,
+		$check ? "$check-sub $label" : "$label on subscriber");
 }
 
 sub rejected
@@ -309,7 +311,7 @@ $replace;
 ROLLBACK TO before_swap;
 UPDATE swaps SET label='old' WHERE old_id=1;
 COMMIT});
-both($key, 'swap_key|UNIQUE (old_id)|t', 'INDEX-10.swap rollback retains old identity');
+both($key, 'swap_key|UNIQUE (old_id)|t', 'rollback retains old identity', 'INDEX-10.swap@rollback');
 migrate(qq{
 BEGIN;
 SET LOCAL client_min_messages=warning;
@@ -317,13 +319,13 @@ UPDATE swaps SET label=label||'-key' WHERE old_id=1;
 $replace;
 UPDATE swaps SET old_id=2, new_id=3 WHERE new_id=2;
 COMMIT});
-both($key, 'swap_key|UNIQUE (new_id)|t', 'INDEX-10.swap selects the new identity');
+both($key, 'swap_key|UNIQUE (new_id)|t', 'selects the new identity', 'INDEX-10.swap@new');
 is($b->query_safe("SELECT 'swap_key'::regclass::oid"), $next_key,
-	'INDEX-10.swap reuses the replacement index');
+	'INDEX-10.swap@reuse reuses the replacement index');
 both('SELECT * FROM swaps ORDER BY new_id', "2|1|two\n2|3|old-key",
-	'INDEX-10.swap writes on both sides of the change');
+	'writes on both sides of the change', 'INDEX-10.swap@writes');
 migrate('DELETE FROM swaps WHERE new_id=1');
-both('TABLE swaps', '2|3|old-key', 'INDEX-10.swap delete distinguishes duplicate old keys');
+both('TABLE swaps', '2|3|old-key', 'delete distinguishes duplicate old keys', 'INDEX-10.swap@delete');
 
 # create_table_like.sql: the generated column precedes its input column.
 migrate(q{
