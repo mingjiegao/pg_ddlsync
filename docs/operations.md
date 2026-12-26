@@ -9,7 +9,7 @@ psql -X -d "$PUBLISHER" -f tools/status.sql
 psql -X -d "$SUBSCRIBER" -f tools/status.sql
 ```
 
-The report is read-only. It shows the incoming channel subscription, local table mappings and outgoing `pgoutput` slots in that order. For example, a terminal subscriber might show these columns.
+The report is read-only. It shows the incoming channel subscription, local table mappings, binary object reference warnings and outgoing `pgoutput` slots. For example, a terminal subscriber might show these columns.
 
 ```text
  subscription | worker  | requested     | received_lsn | applied_lsn | apply_error_count
@@ -26,6 +26,14 @@ The report is read-only. It shows the incoming channel subscription, local table
 - **Outgoing** — Match slot names to subscribers. Check connectivity and `wal_status` for an inactive slot. The list includes unrelated `pgoutput` streams. Verify coverage at each hop separately. Never compare LSNs from different publishers.
 
 `unknown` means the local catalog or statistics view supplied no value.
+
+### Object references
+
+Before enabling binary replication, review the published column types, including any nested types. On the subscriber, `tools/status.sql` lists mapped `regclass` and `regclass[]` columns on a binary channel subscription, even before registration. Inspect domains and composite fields separately.
+
+PostgreSQL sends the publisher's numeric OID in binary mode. The same number can refer to a different object on the subscriber without an apply error. Prefer stable application keys. For name-based replication, keep `binary = false` and make sure the same qualified names resolve on both nodes.
+
+If binary replication was used, compare the referenced objects by row key on both nodes. For a column expected to reference `public.lookup`, check `ref = 'public.lookup'::regclass` locally. Changing the mode affects future rows only. Reconcile any incorrect references before relying on historical data.
 
 ## Publisher promotion
 

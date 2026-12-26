@@ -84,6 +84,8 @@ CREATE EXTENSION pg_ddlsync;
 CREATE PUBLICATION p_biz FOR ALL TABLES;
 ```
 
+Keep the default text mode when replicating `regclass` references. Binary replication sends local object IDs that can identify a different object on another node. [Check the referenced objects](./docs/operations.md#object-references) before enabling binary mode.
+
 **On the subscriber**, replace the connection details and subscribe to both publications in one command. Run this outside a transaction. The extension sets `streaming = off` automatically.
 
 ```sql

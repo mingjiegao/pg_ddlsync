@@ -284,6 +284,7 @@ In **fan-out**, B and C receive orders, only B receives payments, and only C rec
 | ROUTE-13 | P1 | Use binary COPY and replication with enum, array, JSONB and bytea columns. Switch to text and rename a column. | binary, text | **Sync**. Compare old and new rows including array lower bounds and zero bytes. Verify a later update and insert through the renamed column. |
 | ROUTE-14 | P0 | Specify the expected slots for managed migrations during fan-out. | owner, inactive, missing, unmatched, scoped, commit, rollback | Reject a missing or unmatched required destination, including a disconnect before commit. Preserve the correct requirements across savepoints. |
 | ROUTE-15 | P0 | Mix implicit and explicit readiness checks, roll back inner changes, lose a slot and try local two-phase commit. | mixed, outer, scoped, disappeared, prepare, dml, unguarded, noop, concurrent | Retain each statement's scope and previous matches at commit. Reject PREPARE only while guarded migrations remain. |
+| ROUTE-16 | P0 | Replicate native and registered regclass references across different object OIDs. Switch binary transport off. | binary, text | **Check** the binary warning and the referenced object on both nodes. New text values resolve by name. Older binary rows retain the foreign OID. |
 
 ## Operations and recovery
 

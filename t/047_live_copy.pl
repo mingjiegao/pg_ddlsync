@@ -7,11 +7,17 @@ use Test::More;
 use t::DDLSync qw(node subscribe wait_ready);
 
 my $schema = q{
+CREATE TABLE lookup(id int PRIMARY KEY);
+CREATE TABLE native_refs(id int PRIMARY KEY, ref regclass);
+CREATE TABLE managed_refs(id int PRIMARY KEY, ref regclass, refs regclass[]);
 CREATE TYPE phase AS ENUM ('open', 'paid');
 CREATE TABLE orders (id int PRIMARY KEY, state phase, items int[], metadata jsonb, raw bytea);
 };
-my $a = node('a', $schema . 'CREATE PUBLICATION p_biz');
-my $b = node('b', $schema);
+my $a = node('a', $schema . 'CREATE PUBLICATION p_biz FOR TABLE native_refs, managed_refs');
+my $b = node('b', 'CREATE TABLE local_only(id int);' . $schema);
+my $oid = q{SELECT 'public.lookup'::regclass::oid};
+isnt($a->safe_psql('postgres', $oid), $b->safe_psql('postgres', $oid),
+	'lookup has different local OIDs');
 subscribe($a, $b, 'ab', undef, 'WITH (binary = true)');
 $a->safe_psql('postgres', q{
 INSERT INTO orders VALUES (1, 'open', '[0:1]={4,8}', '{"old":true}', '\x00ff');
@@ -58,11 +64,31 @@ is($_->safe_psql('postgres', $registered), '1', 'JOIN-12.after-copy registered o
 is($b->safe_psql('postgres', $rows), $a->safe_psql('postgres', $rows),
 	'ROUTE-13.binary history, typed values and post-migration insert match');
 
+# regclasssend transmits an OID, while text input resolves a local name.
+my $status = '\i tools/status.sql';
+my $warning = $b->safe_psql('postgres', $status);
+like($warning, qr/public\.native_refs\|ref\|binary regclass/, 'warn before registering a native table');
+$a->safe_psql('postgres', q{
+SELECT ddlsync.register_table('managed_refs');
+INSERT INTO native_refs VALUES (1, 'public.lookup');
+INSERT INTO managed_refs VALUES (1, 'public.lookup', ARRAY['public.lookup'::regclass])});
+$a->wait_for_catchup('ab');
+like($b->safe_psql('postgres', $status), qr/public\.managed_refs\|refs\|binary regclass/,
+	'ROUTE-16.binary status identifies a mapped regclass array');
+my $refs = q{
+SELECT id, ref = 'public.lookup'::regclass FROM native_refs ORDER BY id;
+SELECT id, ref = 'public.lookup'::regclass, refs[1] = 'public.lookup'::regclass
+FROM managed_refs ORDER BY id};
+is($a->safe_psql('postgres', $refs), "1|t\n1|t|t", 'references name lookup on the publisher');
+is($b->safe_psql('postgres', $refs), "1|f\n1|f|f", 'native and managed rows received foreign OIDs');
+
 $b->safe_psql('postgres', 'ALTER SUBSCRIPTION ab SET (binary = false)');
 $a->poll_query_until('postgres', $binary, 'f')
   or die 'sender did not switch to text';
 $a->safe_psql('postgres', q{
 BEGIN;
+INSERT INTO native_refs VALUES (2, 'public.lookup');
+INSERT INTO managed_refs VALUES (2, 'public.lookup', ARRAY['public.lookup'::regclass]);
 ALTER TABLE orders RENAME qty TO units;
 UPDATE orders SET units = 12, raw = '\x0080' WHERE id = 2;
 INSERT INTO orders VALUES (4, 'open', '{42}', '{"v":3}', '\x61ff', 4);
@@ -72,6 +98,10 @@ $a->wait_for_catchup('ab');
 my $values = 'SELECT id, state, items, metadata, raw, units FROM orders ORDER BY id';
 is($b->safe_psql('postgres', $values), $a->safe_psql('postgres', $values),
 	'ROUTE-13.text rename, update and new row match after switching modes');
+
+unlike($b->safe_psql('postgres', $status), qr/binary regclass/, 'no binary warning in text mode');
+is($b->safe_psql('postgres', $refs), "1|f\n2|t\n1|f|f\n2|t|t",
+	'ROUTE-16.text text resolves local names without repairing prior rows');
 
 $b->stop;
 $a->stop;
