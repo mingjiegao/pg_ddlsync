@@ -28,10 +28,10 @@ ALTER TABLE receipts ADD COLUMN customer text;
 $pub->wait_for_catchup('sub_registry');
 is($sub->safe_psql('postgres', q{
 SELECT attname FROM pg_attribute WHERE attrelid = 'receipts'::regclass
-  AND attname = 'customer'}), 'customer', 'managed ALTER reaches subscriber');
+  AND attname = 'customer'}), 'customer', 'REG-02.large@managed managed ALTER reaches subscriber');
 is($pub->safe_psql('postgres', q{
 SELECT count(*) FROM ddlsync.ddl_channel WHERE table_name = 'local_only'}),
-	'0', 'unmanaged ALTER generates no event with a large registry');
+	'0', 'REG-02.large@unmanaged unmanaged ALTER generates no event with a large registry');
 is($pub->safe_psql('postgres', q{
 SELECT has_table_privilege('migration', 'ddlsync.managed_tables', 'DELETE')}),
 	'f', 'owner has no registry DELETE privilege');
@@ -48,14 +48,20 @@ SELECT to_regclass('receipts') IS NOT NULL,
     (SELECT count(*) FROM ddlsync.managed_tables),
     (SELECT count(*) FROM ddlsync.ddl_channel WHERE op_type = 'drop_table')};
 is($pub->safe_psql('postgres', $status), 't|8001|0',
-	'rollback preserves the table and registration without sending a DROP');
+	'REG-02.large@rollback rollback preserves the table and registration without sending a DROP');
+
+$pub->safe_psql('postgres', 'ALTER TABLE receipts RENAME COLUMN customer TO buyer');
+$pub->wait_for_catchup('sub_registry');
+is($sub->safe_psql('postgres', q{
+SELECT attname FROM pg_attribute WHERE attrelid = 'receipts'::regclass
+  AND attname = 'buyer'}), 'buyer', 'REG-02.large@rename ALTER still works after rollback');
 
 $pub->safe_psql('postgres', $drop);
 $pub->wait_for_catchup('sub_registry');
 is($pub->safe_psql('postgres', $status), 'f|8000|1',
-	'owner DROP removes a single registration and emits one event');
+	'REG-02.large@drop owner DROP removes a single registration and emits one event');
 is($sub->safe_psql('postgres', $status), 'f|0|0',
-	'subscriber drops the table and removes its registration');
+	'REG-02.large@subscriber subscriber drops the table and removes its registration');
 
 $sub->stop;
 $pub->stop;

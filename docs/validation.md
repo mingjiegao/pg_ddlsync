@@ -30,8 +30,6 @@ PG_DDLSYNC_SCALE=full PG_TEST_TIMEOUT_DEFAULT=1800 \
 
 The smoke run uses 20 tables and runs by default with `PG_DDLSYNC_LOAD=1`. The full run creates 10,000 tables on each node, each with a primary key, two secondary indexes and 64 integer data columns. Every table receives one historical row, a new column with its own constant default, and a second row with an explicit override. Check all fields, registrations, valid index counts, defaults and apply errors. The test reports writer time, additional catch-up time and database sizes. Record the PostgreSQL build, hardware and available disk space when comparing runs. Allow room for WAL, logs and temporary files beyond the database sizes.
 
-Both modes require an explicit `PG_DDLSYNC_SCALE` setting. Routine CI and `PG_DDLSYNC_LOAD=1` alone skip this workload.
-
 ## 24-hour soak
 
 ```sh
