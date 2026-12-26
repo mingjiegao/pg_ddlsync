@@ -55,6 +55,44 @@ $pub->wait_for_catchup('sales');
 is($sub->safe_psql('postgres', 'SELECT cost FROM orders'), '7', 'later domain value arrives');
 is($sub->safe_psql('postgres', $domain), '', 'domain constraint comment stays local');
 
+# The primary key and its backing index can have independent descriptions.
+$pub->safe_psql('postgres', q{
+CREATE TABLE "order.list"("item""id" int CONSTRAINT "key.name" PRIMARY KEY);
+COMMENT ON TABLE "order.list" IS $c$line one;
+line two$c$;
+COMMENT ON COLUMN "order.list"."item""id" IS $c$buyer's \note$c$;
+COMMENT ON CONSTRAINT "key.name" ON "order.list" IS 'key description';
+COMMENT ON INDEX "key.name" IS 'index description';
+SELECT ddlsync.register_table('"order.list"')});
+$pub->wait_for_catchup('sales');
+my $report = "\\set table 'public.\"order.list\"'\n\\i tools/schema.sql";
+my $metadata = $pub->safe_psql('postgres', $report);
+is($sub->safe_psql('postgres', $report), $metadata, 'same metadata after bootstrap');
+for my $note ('line one;\\nline two', "buyer's \\\\note", 'key description', 'index description')
+{
+	like($metadata, qr/\Q$note\E/, "NOTE-04.report includes $note");
+}
+$before = $pub->safe_psql('postgres', $events);
+$pub->safe_psql('postgres', q{
+BEGIN;
+SAVEPOINT trial;
+COMMENT ON TABLE "order.list" IS NULL;
+ALTER TABLE "order.list" RENAME COLUMN "item""id" TO other;
+ROLLBACK TO trial;
+ALTER TABLE "order.list" RENAME CONSTRAINT "key.name" TO "new""key";
+COMMENT ON INDEX "new""key" IS NULL;
+COMMENT ON COLUMN "order.list"."item""id" IS 'replacement';
+INSERT INTO "order.list" VALUES (1);
+COMMIT});
+$pub->wait_for_catchup('sales');
+is($pub->safe_psql('postgres', $events), $before + 3, 'only committed changes were emitted');
+my $after = $sub->safe_psql('postgres', $report);
+is($after, $pub->safe_psql('postgres', $report), 'reports agree after rename and comment changes');
+like($after, qr/key description/, 'NOTE-04.rename key comment survives');
+like($after, qr/replacement/, 'new comment on original column');
+unlike($after, qr/index description/, 'only the index comment was cleared');
+is($sub->safe_psql('postgres', 'SELECT "item""id" FROM "order.list"'), '1', 'write uses original column name');
+
 $sub->stop;
 $pub->stop;
 done_testing();

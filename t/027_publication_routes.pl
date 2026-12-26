@@ -143,11 +143,44 @@ SELECT to_regclass('app.old_index'), array_agg(qty ORDER BY id) FROM app.sales})
 		'ROUTE-05.publisher-removal definitions and rows before and after the switch');
 }
 
+# Release a nested change, then roll back its parent. The next DDL must use
+# the old publication set. Retry the switch and commit DDL on the new route.
+my $switch = q{
+ALTER PUBLICATION p_schema ADD TABLES IN SCHEMA app;
+ALTER PUBLICATION p_all SET ALL TABLES EXCEPT (TABLE app.sales)};
+$pub->safe_psql('postgres', qq{
+BEGIN;
+SAVEPOINT trial;
+SAVEPOINT inner_change;
+$switch;
+ALTER TABLE app.sales ADD COLUMN discarded int;
+RELEASE inner_change;
+ROLLBACK TO trial;
+ALTER TABLE app.sales ADD COLUMN original int DEFAULT 5;
+COMMIT;
+BEGIN;
+$switch;
+ALTER TABLE app.sales ADD COLUMN switched int DEFAULT 7;
+INSERT INTO app.sales (id) VALUES (4);
+COMMIT});
+is($pub->safe_psql('postgres', q{
+SELECT ddl_sql LIKE '%original%', pub_names @> ARRAY['p_side'],
+       'p_all' = ANY(pub_names), 'p_schema' = ANY(pub_names)
+FROM ddlsync.ddl_channel WHERE table_name='sales' AND ddl_sql LIKE '%ADD COLUMN%'
+ORDER BY 1 DESC}), "t|t|t|f\nf|t|f|t",
+	'ROUTE-17.rollback only committed events use their respective publications');
+$pub->wait_for_catchup($_) for qw(route_sub side_sub);
+for my $node ($sub, $side)
+{
+	is($node->safe_psql('postgres', 'SELECT * FROM app.sales WHERE id IN (0,4) ORDER BY id'),
+		"0|9|5|7\n4|42|5|7", 'ROUTE-17.switch original and new rows match on ' . $node->name);
+}
+
 $pub->safe_psql('postgres', q{SELECT ddlsync.unregister_table('app.sales')});
 $pub->wait_for_catchup('route_sub');
 $pub->wait_for_catchup('side_sub');
 $pub->safe_psql('postgres', q{
-ALTER PUBLICATION p_all SET ALL TABLES EXCEPT (TABLE app.sales);
+ALTER PUBLICATION p_schema DROP TABLES IN SCHEMA app;
 ALTER PUBLICATION p_side RENAME TO p_detached;
 DROP PUBLICATION p_detached;
 });

@@ -128,6 +128,33 @@ is(target($rows), "1|6|draft|a|12\n2|8|done|b|16\n3|3|||6",
 is(target($rows), publish($rows), 'same data after repair');
 is(target($quotes), publish($quotes), 'same definitions after repair');
 
+# pg_depend records the operator, not its implementation function.
+my $fold = q{CREATE OR REPLACE FUNCTION eq_name(x text, y text)
+RETURNS boolean LANGUAGE sql IMMUTABLE RETURN lower(x) = lower(y)};
+publish($fold);
+target(q{CREATE FUNCTION eq_name(x text, y text) RETURNS boolean LANGUAGE sql IMMUTABLE RETURN x = y});
+$_->safe_psql('postgres', q{
+CREATE OPERATOR public.=== (LEFTARG=text, RIGHTARG=text, FUNCTION=eq_name)}) for ($pub, $sub);
+publish(q{
+CREATE TABLE labels(id int PRIMARY KEY, code text,
+    hit boolean GENERATED ALWAYS AS (code OPERATOR(public.===) 'a') STORED);
+SELECT ddlsync.register_table('labels');
+INSERT INTO labels VALUES (1,'A');
+INSERT INTO payments VALUES (6)});
+check_payment($sub, 'drift', 6);
+my $hit = 'SELECT id,hit FROM labels ORDER BY id';
+is(publish($hit), '1|t', 'case-insensitive operator matches');
+is(target($hit), '1|f', 'same operator name, different stored value');
+my $labels = report('labels');
+like(publish($labels), qr/"operator public\.===\(text,text\)", "function", "public\.eq_name\(text,text\)"/,
+	'operator report names the implementation');
+isnt(target($labels), publish($labels), 'DEP-01.operator comparison reveals different function bodies');
+target($fold);
+is(target($labels), publish($labels), 'aligned operator definitions');
+publish(q{UPDATE labels SET code=code; INSERT INTO labels VALUES (2,'A'); INSERT INTO payments VALUES (7)});
+check_payment($sub, 'drift', 7);
+is(target($hit), "1|t\n2|t", 'rewritten and new values agree after repair');
+
 $sub->stop;
 $pub->stop;
 done_testing();

@@ -36,7 +36,7 @@ In PostgreSQL, a **table access method (Table AM)** is a table's storage engine.
 
 ## Installation
 
-Distribution 1.1.0 installs SQL extension version `1.0`. **Upgrading from 1.0.0** requires a [coordinated restart](./docs/validation.md#upgrade-rehearsal). Pause writes and migrations, then drain registration, refresh and DDL events on every hop. Install 1.1.0 on all nodes and restart them before resuming replication. Older builds cannot process the new `check_enums` event. No `ALTER EXTENSION UPDATE` is needed.
+**This branch uses DDL protocol 2** with a fixed monetary format. Builds using protocol 1, including releases 1.0.0 and 1.1.0, require a [coordinated restart](./docs/validation.md#upgrade-rehearsal). Pause writes and migrations. Drain registration, refresh and DDL events on every hop using the old binaries. Install the same build on all nodes and restart them before resuming replication. Replay stops on a protocol mismatch. The SQL extension version remains `1.0`. No `ALTER EXTENSION UPDATE` is needed.
 
 On each server, install the PostgreSQL 19 development files and put that installation's `pg_config` on your `PATH`. From the extension directory, run the following commands with an account that can write to the PostgreSQL installation.
 
@@ -270,9 +270,13 @@ Register a standalone heap table. A table created with `CREATE TABLE ... OF` has
 
 Registration and refresh reject invalid publisher indexes. A failed concurrent build can leave one behind. Rebuild it or remove it before retrying. Replaying its definition would create a valid index on the subscriber and could enforce uniqueness there alone.
 
+Enforced `CHECK` constraints, index expressions and partial index predicates also reject numeric casts of object references. The same two tables can have opposite OID order on different nodes. Use stable keys for ordering. Equality and inequality (`=` and `<>`) between two `regclass` references remain supported.
+
 Registration copies logical definitions. Physical placement and tuning, including table and constraint-index fill factors, can differ on each node. Moving a table or an index to another tablespace stays local.
 
 Use `ADD CONSTRAINT ... UNIQUE USING INDEX` or `PRIMARY KEY USING INDEX` to attach an existing unique index on both nodes. A multi-action `ALTER TABLE` can also reuse the name of a constraint removed by `DROP COLUMN`. Related type changes replay together before new generated columns, in either input order.
+
+When a column expression names an index on its own table, create the index before setting the expression. An empty table cannot bootstrap with that reference. Register first and then set the default or add the generated column. When attaching an index under a new name, put dependent new columns and generation expressions in a later statement.
 
 Use separate statements in one transaction to drop and recreate the same column name, or to add a column and then alter its default or nullability. Combining these actions on the same column in one `ALTER TABLE` is rejected. For a single backfill, `ADD COLUMN qty integer NOT NULL DEFAULT 4` works directly.
 
@@ -284,7 +288,7 @@ Stored generated columns cannot depend on `tableoid`. Logical apply can compute 
 
 To use a time-dependent default for future inserts only, add a nullable column first and then use `ALTER COLUMN ... SET DEFAULT now()`. On an empty table you can specify the default directly.
 
-The extension uses ISO dates and full floating-point precision when it generates and replays DDL. This preserves constant defaults during table creation and backfill even if the migration session uses a different `DateStyle` or a low `extra_float_digits` setting. If an earlier migration used those settings, compare rows that existed before the migration on both nodes. New inserts can match even when older values differ.
+The extension uses ISO dates, full floating-point precision and the C monetary format when it generates and replays DDL. This preserves constant defaults during table creation and backfill even if the migration session uses a different `DateStyle`, `lc_monetary` or a low `extra_float_digits` setting. If an earlier migration used those settings, compare rows that existed before the migration on both nodes. New inserts can match even when older values differ.
 
 | Category | Behavior | Covered Operations |
 | :--- | :--- | :--- |

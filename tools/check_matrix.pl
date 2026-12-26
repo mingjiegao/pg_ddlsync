@@ -7,7 +7,7 @@ use warnings FATAL => 'all';
 use utf8;
 
 my $logdir = shift // 'tmp_check/log';
-my (%priority, %seen);
+my (%rows, %priority, %seen);
 my @stages;
 
 open my $matrix, '<:encoding(UTF-8)', 'TEST_MATRIX.md' or die "TEST_MATRIX.md: $!";
@@ -20,6 +20,7 @@ while (<$matrix>)
 		@stages = $cells[0] eq 'Run' ? () : @cells[0 .. $#cells - 1];
 		next;
 	}
+	die "Duplicate matrix row $row\n" if $rows{$row}++;
 	die "Invalid priority for $row\n" unless $level =~ /^P[012]$/;
 	my @keys;
 	if (@stages)

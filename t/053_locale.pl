@@ -70,13 +70,20 @@ INSERT INTO prices VALUES (1,1234.56::money)}, qr/invalid input syntax for type 
 	target($us);
 	resume_apply();
 	check_payment($sub, 'regional', 1);
+	# Only the DDL session uses a decimal comma. An en_US reader can
+	# silently interpret the Argentine dollar amount "$ 12,34" as 1234.
+	my $locale = 'es_AR.UTF-8';
+	$locale = 'de_DE.UTF-8' if $pub->psql('postgres', "SET lc_monetary = '$locale'");
+	is(publish(qq{
+SET lc_monetary = '$locale';
+ALTER TABLE prices ADD COLUMN fee money DEFAULT '12,34';
+SHOW lc_monetary}), $locale, 'restore the DDL session monetary format');
 	publish(q{
-ALTER TABLE prices ADD COLUMN fee money DEFAULT '$0.25';
 INSERT INTO prices VALUES (2,(-9.87)::money);
 INSERT INTO payments VALUES (2)});
 	check_payment($sub, 'regional', 2);
 	is($_->safe_psql('postgres', 'SELECT id,amount::numeric,fee::numeric FROM prices ORDER BY id'),
-		"1|1234.56|0.25\n2|-9.87|0.25", 'historical and new amounts in major currency units')
+		"1|1234.56|12.34\n2|-9.87|12.34", 'MIX-08.money historical and new amounts on ' . $_->name)
 	  for ($pub, $sub);
 };
 

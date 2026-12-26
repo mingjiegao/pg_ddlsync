@@ -17,13 +17,13 @@ my $labels = q{CREATE TYPE stage AS ENUM ('draft', 'done')};
 my $rows = 'SELECT id, advanced FROM orders ORDER BY id';
 my $registry = 'SELECT relid FROM ddlsync.managed_tables';
 my $report = q{\i tools/schema.sql};
-my ($origin, $definition, $old_bindir);
+my ($origin, $definition, $old_bindir, $legacy);
 my $bindir = q{SELECT setting FROM pg_config WHERE name='BINDIR'};
 {
 	local $ENV{PATH} = "$previous/bin$Config{path_sep}$ENV{PATH}";
 	$pub = node('pub', "$labels; CREATE PUBLICATION p_biz FOR ALL TABLES");
 	$sub = node('sub', $labels);
-	subscribe($pub, $sub, 'sales');
+	subscribe($pub, $sub, 'sales', undef, 'WITH (disable_on_error=true)');
 	$pub->safe_psql('postgres', q{
 CREATE TABLE orders (
     id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -37,6 +37,47 @@ INSERT INTO orders (history) VALUES ('{draft,done}')});
 	$definition = $pub->safe_psql('postgres', $report);
 	is($sub->safe_psql('postgres', $rows), '1|t', 'pre-upgrade data arrived');
 	is($sub->safe_psql('postgres', $report), $definition, 'pre-upgrade definitions agree');
+	$legacy = $pub->safe_psql('postgres',
+		'SELECT protocol_version FROM ddlsync.ddl_channel LIMIT 1') eq '1';
+	if ($legacy)
+	{
+		$sub->safe_psql('postgres', 'ALTER SUBSCRIPTION sales DISABLE');
+		$pub->poll_query_until('postgres',
+			"SELECT NOT active FROM pg_replication_slots WHERE slot_name='sales'")
+		  or die 'old sender still running';
+		$pub->safe_psql('postgres', q{ALTER TABLE orders ADD COLUMN paid money DEFAULT '12.34'});
+	}
+	$sub->stop;
+	$pub->stop;
+}
+
+# A new worker cannot infer the locale of a queued protocol 1 constant.
+# Rehearse draining it on the previous build before retrying the upgrade.
+if ($legacy)
+{
+	$pub->start;
+	$sub->start;
+	my $offset = -s $sub->logfile;
+	$sub->safe_psql('postgres', 'ALTER SUBSCRIPTION sales ENABLE');
+	$sub->poll_query_until('postgres', q{
+SELECT NOT subenabled OR EXISTS (SELECT FROM pg_attribute
+    WHERE attrelid='orders'::regclass AND attname='paid')
+FROM pg_subscription WHERE subname='sales'})
+	  or die 'no outcome for the legacy event';
+	ok($sub->log_contains(qr/unsupported pg_ddlsync protocol version 1/, $offset),
+		'queued old format is rejected before replay');
+	is($sub->safe_psql('postgres', $report), $definition, 'no partial backfill');
+	$sub->stop;
+	$pub->stop;
+
+	local $ENV{PATH} = "$previous/bin$Config{path_sep}$ENV{PATH}";
+	$pub->start;
+	$sub->start;
+	$sub->safe_psql('postgres', 'ALTER SUBSCRIPTION sales ENABLE');
+	$pub->wait_for_catchup('sales');
+	is($sub->safe_psql('postgres', 'SELECT paid::numeric FROM orders'), '12.34',
+		'previous build drains its pending backfill');
+	$definition = $pub->safe_psql('postgres', $report);
 	$sub->stop;
 	$pub->stop;
 }

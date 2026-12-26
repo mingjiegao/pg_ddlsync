@@ -164,19 +164,32 @@ target(q{DROP TYPE phase; CREATE TYPE phase AS ENUM ('draft','done')});
 resume();
 is(target('TABLE tickets'), '1|f', 'corrected expression rewrites the historical row');
 
-# The enum is visible only through an inherited default or a function result.
-for my $case (qw(domain-default function-result))
+# The enum is visible only through a default, a function or an operator result.
+for my $entry (['domain-default', 'bills'], ['function-result', 'tasks'], ['operator-result', 'jobs'])
 {
-	my $domain = $case eq 'domain-default';
-	my $table = $domain ? 'bills' : 'tasks';
+	my ($case, $table) = @$entry;
 	my $stage = "${table}_stage";
 	my $labels = "CREATE TYPE $stage AS ENUM ('draft','done')";
-	my $deps = $domain
-	  ? "CREATE DOMAIN selected AS boolean DEFAULT ('done'::$stage > 'draft'::$stage)"
-	  : qq{CREATE FUNCTION first_stage() RETURNS $stage LANGUAGE sql IMMUTABLE RETURN 'draft'::$stage;
-CREATE FUNCTION last_stage() RETURNS $stage LANGUAGE sql IMMUTABLE RETURN 'done'::$stage};
-	my $column = $domain ? 'flag selected'
-	  : 'flag boolean GENERATED ALWAYS AS (last_stage() > first_stage()) STORED';
+	my ($deps, $column);
+	if ($case eq 'domain-default')
+	{
+		$deps = "CREATE DOMAIN selected AS boolean DEFAULT ('done'::$stage > 'draft'::$stage)";
+		$column = 'flag selected';
+	}
+	elsif ($case eq 'function-result')
+	{
+		$deps = qq{CREATE FUNCTION first_stage() RETURNS $stage LANGUAGE sql IMMUTABLE RETURN 'draft'::$stage;
+		    CREATE FUNCTION last_stage() RETURNS $stage LANGUAGE sql IMMUTABLE RETURN 'done'::$stage};
+		$column = 'flag boolean GENERATED ALWAYS AS (last_stage() > first_stage()) STORED';
+	}
+	else
+	{
+		$deps = qq{CREATE FUNCTION step(int, int) RETURNS $stage LANGUAGE sql IMMUTABLE
+		    RETURN CASE WHEN \$1 = \$2 THEN 'draft'::$stage ELSE 'done'::$stage END;
+		    CREATE OPERATOR public.## (LEFTARG=int, RIGHTARG=int, FUNCTION=step)};
+		$column = 'flag boolean GENERATED ALWAYS AS ((1 OPERATOR(public.##) 2) >
+		    (1 OPERATOR(public.##) 1)) STORED';
+	}
 	source(qq{
 $labels; $deps;
 CREATE TABLE $table (id int PRIMARY KEY);
@@ -190,7 +203,7 @@ INSERT INTO $table VALUES (1)});
 	target('DROP TABLE preview');
 	blocked($case, "ALTER TABLE $table ADD COLUMN $column; INSERT INTO $table (id) VALUES (2)");
 	is(target("TABLE $table"), '1', "$case backfill and insert rolled back");
-	target('DROP DOMAIN selected') if $domain;
+	target('DROP DOMAIN selected') if $case eq 'domain-default';
 	target("DROP TYPE $stage CASCADE; $labels; $deps");
 	resume();
 	is(target("SELECT id, flag FROM $table ORDER BY id"), "1|t\n2|t",

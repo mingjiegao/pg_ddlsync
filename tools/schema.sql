@@ -13,6 +13,7 @@ SET LOCAL search_path = pg_catalog;
 SET LOCAL quote_all_identifiers = off;
 SET LOCAL DateStyle = 'ISO, YMD';
 SET LOCAL IntervalStyle = 'postgres';
+SET LOCAL lc_monetary = 'C';
 SET LOCAL TimeZone = 'UTC';
 SET LOCAL bytea_output = 'hex';
 SET LOCAL extra_float_digits = 3;
@@ -34,10 +35,11 @@ CROSS JOIN LATERAL (
         WHERE attrelid = c.oid AND attnum > 0 AND NOT attisdropped
     ), expression_types AS NOT MATERIALIZED (
         -- Follow direct references of column expressions and domain defaults.
-        SELECT d.classid, d.objid, coalesce(f.prorettype, d.refobjid) AS typid
+        SELECT d.classid, d.objid, coalesce(f.prorettype, o.oprresult, d.refobjid) AS typid
         FROM pg_depend d
         LEFT JOIN pg_proc f ON d.refclassid = 'pg_proc'::regclass AND d.refobjid = f.oid
-        WHERE d.refclassid = 'pg_type'::regclass OR f.oid IS NOT NULL
+        LEFT JOIN pg_operator o ON d.refclassid = 'pg_operator'::regclass AND o.oid = d.refobjid
+        WHERE d.refclassid = 'pg_type'::regclass OR f.oid IS NOT NULL OR o.oid IS NOT NULL
     ), types(oid) AS (
         -- Visit shared subtypes once per table, independently of local OIDs.
         SELECT atttypid FROM attrs
@@ -82,7 +84,11 @@ CROSS JOIN LATERAL (
             SELECT 'pg_type'::regclass, oid FROM types
         ) src
         JOIN pg_depend d ON d.classid = src.classid AND d.objid = src.oid
-        WHERE d.refclassid IN ('pg_proc'::regclass, 'pg_collation'::regclass)
+        WHERE d.refclassid IN ('pg_proc'::regclass, 'pg_collation'::regclass, 'pg_operator'::regclass)
+    ), operators AS (
+        SELECT o.oid, o.oprcode
+        FROM expression_deps d JOIN pg_operator o ON o.oid = d.refobjid
+        WHERE d.refclassid = 'pg_operator'::regclass AND o.oprnamespace <> 'pg_catalog'::regnamespace
     )
     SELECT 'table' AS object, 'registration' AS property,
            CASE WHEN c.oid IS NULL THEN 'missing table'
@@ -92,6 +98,8 @@ CROSS JOIN LATERAL (
     SELECT 'table', 'replica identity',
            CASE c.relreplident WHEN 'd' THEN 'default' WHEN 'n' THEN 'nothing'
                 WHEN 'f' THEN 'full' WHEN 'i' THEN 'index' END
+    UNION ALL
+    SELECT 'table', 'comment', obj_description(c.oid, 'pg_class')
     UNION ALL
     SELECT 'table', 'column order', string_agg(quote_ident(attname), ', ' ORDER BY attnum)
     FROM attrs
@@ -108,6 +116,7 @@ CROSS JOIN LATERAL (
         AND dep.objsubid = 0
     CROSS JOIN LATERAL (VALUES
         ('type', format_type(a.atttypid, a.atttypmod)),
+        ('comment', col_description(a.attrelid, a.attnum)),
         ('array dimensions', CASE WHEN t.typsubscript = 'array_subscript_handler'::regproc
              AND t.typelem <> 0 AND t.typstorage <> 'p' THEN a.attndims::text END),
         ('not null', a.attnotnull::text),
@@ -170,18 +179,31 @@ CROSS JOIN LATERAL (
           AND a.attnum > 0 AND NOT a.attisdropped
     )
     UNION ALL
-    SELECT 'function ' || f.oid::regprocedure::text, 'definition', pg_get_functiondef(f.oid)
-    FROM expression_deps dep
-    JOIN pg_proc f ON dep.refclassid = 'pg_proc'::regclass AND dep.refobjid = f.oid
-    WHERE f.prokind = 'f' AND f.pronamespace <> 'pg_catalog'::regnamespace
+    SELECT 'operator ' || oid::regoperator::text, 'function', oprcode::regprocedure::text
+    FROM operators
     UNION ALL
-    SELECT 'constraint ' || quote_ident(conname), 'definition', pg_get_constraintdef(oid)
-    FROM pg_constraint WHERE conrelid = c.oid
+    SELECT 'function ' || f.oid::regprocedure::text, 'definition', pg_get_functiondef(f.oid)
+    FROM pg_proc f
+    WHERE f.prokind = 'f' AND f.pronamespace <> 'pg_catalog'::regnamespace
+      AND f.oid IN (
+        SELECT refobjid FROM expression_deps WHERE refclassid = 'pg_proc'::regclass
+        UNION ALL
+        SELECT oprcode FROM operators
+      )
+    UNION ALL
+    SELECT 'constraint ' || quote_ident(conname), p.key, p.val
+    FROM pg_constraint con
+    CROSS JOIN LATERAL (VALUES
+        ('definition', pg_get_constraintdef(con.oid)),
+        ('comment', obj_description(con.oid, 'pg_constraint'))
+    ) p(key, val)
+    WHERE conrelid = c.oid
     UNION ALL
     SELECT 'index ' || i.indexrelid::regclass::text, p.key, p.val
     FROM pg_index i
     CROSS JOIN LATERAL (VALUES
         ('definition', pg_get_indexdef(i.indexrelid)),
+        ('comment', obj_description(i.indexrelid, 'pg_class')),
         ('valid', i.indisvalid::text),
         ('replica identity', i.indisreplident::text)
     ) p(key, val)

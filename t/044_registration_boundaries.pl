@@ -288,6 +288,76 @@ SELECT count(*) FROM pg_attrdef WHERE adrelid='receipts'::regclass;
 TABLE receipts}), "3\n1|donor_key|4", 'defaults and later writes on ' . $n->name);
 }
 
+# A column expression in CREATE TABLE cannot name the index created later.
+my $indexed = q{
+CREATE TABLE labels(id int PRIMARY KEY, src regclass);
+ALTER TABLE labels ALTER src SET DEFAULT 'labels_pkey'::regclass};
+my $generated = q{
+ALTER TABLE labels ALTER src DROP DEFAULT;
+CREATE INDEX labels_src ON labels(src);
+ALTER TABLE labels ADD COLUMN valid boolean GENERATED ALWAYS AS
+    ('labels_src'::regclass IS NOT NULL) STORED};
+$before = publish($events);
+publish($indexed);
+rejected('IDX-05.default', "SELECT ddlsync.register_table('labels')",
+	qr/column expression references index "labels_pkey"/);
+publish($generated);
+rejected('IDX-05.generated', "SELECT ddlsync.register_table('labels')",
+	qr/column expression references index "labels_src"/);
+is(publish($events), $before, 'failed bootstrap emitted no events');
+
+# A populated source uses a pre-existing copy, with no CREATE TABLE to order.
+publish(q{
+ALTER TABLE labels DROP COLUMN valid;
+SELECT ddlsync.register_table('labels');
+ALTER TABLE labels ADD COLUMN valid boolean GENERATED ALWAYS AS
+    ('labels_src'::regclass IS NOT NULL) STORED;
+INSERT INTO labels(id) VALUES (1);
+SELECT ddlsync.refresh_table('labels');
+SELECT ddlsync.unregister_table('labels');
+SELECT ddlsync.register_table('labels');
+INSERT INTO labels(id) VALUES (2);
+CREATE TABLE parcels(id int PRIMARY KEY, src regclass,
+    matched boolean GENERATED ALWAYS AS (false) STORED);
+CREATE UNIQUE INDEX original_key ON parcels(id);
+ALTER TABLE parcels ADD CONSTRAINT a_check CHECK ('original_key'::regclass IS NOT NULL);
+COMMENT ON CONSTRAINT a_check ON parcels IS 'kept';
+SELECT ddlsync.register_table('parcels')});
+$pub->wait_for_catchup('bounds');
+is(target('TABLE labels ORDER BY id'), "1||t\n2||t",
+	'IDX-05.populated registration and refresh retain existing dependencies');
+is(target(q{SELECT obj_description(oid, 'pg_constraint') FROM pg_constraint
+WHERE conrelid='parcels'::regclass AND conname='a_check'}), 'kept',
+	'IDX-05.check creates the index before its dependent CHECK and comment');
+
+$before = publish($events);
+rejected('IDX-05.early', q{ALTER TABLE parcels
+    ADD CONSTRAINT renamed UNIQUE USING INDEX original_key,
+    ADD COLUMN ref regclass DEFAULT 'original_key'::regclass},
+	qr/column expression references index "renamed"/);
+# A rewrite may appear before the attachment in the input list. Its
+# deparsed expression already contains the final index name.
+rejected('IDX-05.rewrite', q{ALTER TABLE parcels
+    ALTER matched SET EXPRESSION AS (src IS NOT DISTINCT FROM 'original_key'::regclass),
+    ADD CONSTRAINT renamed UNIQUE USING INDEX original_key},
+	qr/column expression references index "renamed"/);
+is(publish($events), $before, 'failed attachments emitted no events');
+publish(q{
+ALTER TABLE parcels ADD CONSTRAINT renamed UNIQUE USING INDEX original_key,
+    ALTER src SET DEFAULT 'renamed'::regclass;
+INSERT INTO parcels(id) VALUES (1);
+ALTER TABLE parcels ALTER matched SET EXPRESSION AS (src IS NOT DISTINCT FROM 'renamed'::regclass);
+ALTER TABLE parcels ADD CONSTRAINT z_key UNIQUE(id),
+    ALTER src SET DEFAULT 'z_key'::regclass,
+    ADD CONSTRAINT b_check CHECK ('z_key'::regclass IS NOT NULL);
+INSERT INTO parcels(id) VALUES (2)});
+$pub->wait_for_catchup('bounds');
+for my $n ($pub, $sub)
+{
+	is($n->safe_psql('postgres', 'TABLE parcels ORDER BY id'), "1|renamed|t\n2|z_key|f",
+		'IDX-05.alter resolves defaults after attachment and index creation on ' . $n->name);
+}
+
 $sub->stop;
 $pub->stop;
 done_testing();

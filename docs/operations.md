@@ -183,7 +183,7 @@ For A → B → C, run these checks for A → B and again for B → C, using B's
 
 When registration creates a table, it preserves owned sequences and the current column defaults. You can rename a `serial` sequence or change or drop the default before registration. After registration, both `DROP DEFAULT` and `SET DEFAULT NULL` follow the resulting PostgreSQL definition.
 
-Owned sequences must be logged before registration. Once a table is registered, use `ALTER TABLE ... ALTER COLUMN` to change identity settings. Direct renames, drops, definition changes and changes of ownership for its sequences are rejected. This includes attaching a new sequence with `OWNED BY`. A standalone `ALTER SEQUENCE ... RESTART` still changes only the local counter.
+Owned sequences must be logged before registration. When adding an identity to an existing column, omit `UNLOGGED` or specify `LOGGED`. Once a table is registered, use `ALTER TABLE ... ALTER COLUMN` to change identity settings. Direct renames, drops, definition changes and changes of ownership for its sequences are rejected. This includes attaching a new sequence with `OWNED BY`. A standalone `ALTER SEQUENCE ... RESTART` still changes only the local counter.
 
 A table created with `LIKE ... INCLUDING DEFAULTS` or `INCLUDING ALL` can still reference the template's `serial` sequence. Create that sequence under the same qualified name on every subscriber before registering the copy.
 
@@ -231,7 +231,7 @@ Each line identifies the table, object, property and value. Matching reports pro
 +["public.invoice", "column total", "generated stored", "(qty * 90)"]
 ```
 
-The report includes domain bases, defaults and constraints, enum labels in order, composite fields, collation settings and versions, and definitions of user functions referenced directly by defaults, generated expressions, indexes or constraints. Review function text before sharing a report. The report includes column types, types named directly in column or domain defaults and generated expressions, and the return types of functions they call directly. It follows array elements, domain bases, composite fields, ranges and multiranges recursively. It lists directly referenced functions, including those used by nested domain constraints. Compare indirect function calls, external libraries and sequence positions separately.
+The report includes comments on tables, user columns, constraints and indexes. It also lists domain bases, defaults and constraints, enum labels in order, composite fields, collation settings and versions, and definitions of user functions referenced directly by defaults, generated expressions, indexes or constraints. Review function text before sharing a report. The report includes column types, types named directly in column or domain defaults and generated expressions, and the return types of functions and operators they call directly. It follows array elements, domain bases, composite fields, ranges and multiranges recursively. It lists directly referenced functions, including those used by nested domain constraints, and the implementations of user-defined operators in these expressions. Compare indirect function calls, external libraries and sequence positions separately.
 
 For XML fragments such as `<a/><b/>`, use `xmloption = content` on both nodes. A subscriber using `document` can reject a native row or an added column's XML default. Align the setting for the apply worker, restart the subscription if needed and let the blocked transaction retry.
 
@@ -240,6 +240,8 @@ For a text range, compare the range collation and its provider, locale and versi
 For example, compare the enum order before relying on a stored column computed from `history[2] > history[1]`. If the enum order previously differed, compare the stored result by primary key on both nodes. Align types and reconcile affected rows before resuming writes. Registration and refresh do not rewrite old rows. Before adding a type dependency, compare enum labels and order on every node, including types used by the proposed expressions. A report of the existing table cannot show a dependency that the migration has yet to introduce.
 
 For a column addition, type change, SET DEFAULT or SET EXPRESSION, a table with enum dependencies emits one `check_enums` event after the ALTER subcommands. Each subscriber verifies the final definition before forwarding this event. On a mismatch, correct the definitions and retry the original transaction. Skipping it would also lose any data changes in that transaction.
+
+For `money` defaults, drain pending DDL on all hops before upgrading. Older events can contain locale-specific amounts. Compare historical amounts under the same monetary locale, especially after migrations using decimal commas. Native text replication of rows still requires matching `lc_monetary` settings.
 
 Align types, functions and collations before deploying a migration. When a function changes, check stored results and dependent indexes too. Correcting a function alone leaves old generated values in place. After a failed write, reconcile the target definition and enable the subscription to retry the entire transaction.
 

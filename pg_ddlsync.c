@@ -30,8 +30,10 @@
 #include "catalog/pg_depend.h"
 #include "catalog/pg_enum.h"
 #include "catalog/pg_extension.h"
+#include "catalog/pg_index.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_namespace_d.h"
+#include "catalog/pg_operator_d.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_publication.h"
 #include "catalog/pg_publication_rel.h"
@@ -84,6 +86,7 @@
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
+#include "utils/pg_locale.h"
 #include "utils/rel.h"
 #include "utils/ruleutils.h"
 #include "utils/snapmgr.h"
@@ -110,7 +113,8 @@ PG_FUNCTION_INFO_V1(ddlsync_check_downstream);
 #define DDLSYNC_CHANNEL			"ddl_channel"
 #define DDLSYNC_REGISTRY		"managed_tables"
 #define DDLSYNC_PUBLICATION		"p_ddl"
-#define DDLSYNC_PROTOCOL		1
+/* Version 2 renders monetary constants in the C locale. */
+#define DDLSYNC_PROTOCOL		2
 #define DDLSYNC_SEARCH_PATH		"pg_catalog"
 
 typedef enum DDLOperation
@@ -733,8 +737,8 @@ push_ddlsync_search_path(void)
 
 /*
  * ruleutils prints typed constants using the session's output functions.
- * Use the same portable formats as logical replication for both deparsing
- * and replay. The caller restores all settings at this GUC nest level.
+ * Use fixed formats for both DDL deparsing and replay. The caller restores
+ * all settings at this GUC nest level before processing ordinary row data.
  */
 static int
 push_ddlsync_sql_settings(void)
@@ -751,6 +755,11 @@ push_ddlsync_sql_settings(void)
 								 GUC_ACTION_SAVE, true, 0, false);
 	if (extra_float_digits < 3)
 		(void) set_config_option("extra_float_digits", "3",
+								 PGC_USERSET, PGC_S_SESSION,
+								 GUC_ACTION_SAVE, true, 0, false);
+	/* For money constants a decimal comma can look like a grouping mark. */
+	if (strcmp(locale_monetary, "C") != 0)
+		(void) set_config_option("lc_monetary", "C",
 								 PGC_USERSET, PGC_S_SESSION,
 								 GUC_ACTION_SAVE, true, 0, false);
 	return nestlevel;
@@ -925,9 +934,10 @@ contains_local_oid(Node *node, void *context)
 		return false;
 	if (IsA(node, Var))
 		return castNode(Var, node)->varattno == TableOidAttributeNumber;
-	if (IsA(node, OpExpr))
+	if (IsA(node, OpExpr) || IsA(node, DistinctExpr))
 	{
-		OpExpr    *op = castNode(OpExpr, node);
+		/* DistinctExpr uses the OpExpr layout with a different node tag. */
+		OpExpr    *op = (OpExpr *) node;
 
 		/* Reference equality uses implicit oid casts on both sides. */
 		if (op->opfuncid == F_OIDEQ || op->opfuncid == F_OIDNE)
@@ -954,6 +964,54 @@ contains_local_oid(Node *node, void *context)
 	if (arg && is_oid_alias(exprType(arg)))
 		return true;
 	return expression_tree_walker(node, contains_local_oid, context);
+}
+
+/* Use the catalog tree before planning can fold a regclass cast to a number. */
+static bool
+catalog_expr_has_local_oid(SysCacheIdentifier cache, HeapTuple tup, AttrNumber attnum)
+{
+	bool		isnull;
+	Datum		value = SysCacheGetAttr(cache, tup, attnum, &isnull);
+
+	return !isnull && contains_local_oid(stringToNode(TextDatumGetCString(value)), NULL);
+}
+
+static void
+check_constraint_expression(HeapTuple tup)
+{
+	Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(tup);
+
+	if (con->contype == CONSTRAINT_CHECK && con->conenforced &&
+		catalog_expr_has_local_oid(CONSTROID, tup, Anum_pg_constraint_conbin))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("check constraint \"%s\" depends on a node-local OID",
+						NameStr(con->conname)),
+				 errhint("Use a stable key or compare object references for equality.")));
+}
+
+static void
+check_published_index(Oid idxoid, const char *schema, const char *table)
+{
+	HeapTuple	tup = SearchSysCache1(INDEXRELID, ObjectIdGetDatum(idxoid));
+
+	if (!HeapTupleIsValid(tup))
+		elog(ERROR, "cache lookup failed for index %u", idxoid);
+	/* Bootstrap would turn an invalid index into a valid one on replay. */
+	if (!((Form_pg_index) GETSTRUCT(tup))->indisvalid)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("invalid index \"%s\" on table \"%s.%s\"",
+						get_rel_name(idxoid), schema, table),
+				 errhint("Rebuild or drop the index before registering or refreshing the table.")));
+	if (catalog_expr_has_local_oid(INDEXRELID, tup, Anum_pg_index_indexprs) ||
+		catalog_expr_has_local_oid(INDEXRELID, tup, Anum_pg_index_indpred))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("index \"%s\" on table \"%s.%s\" depends on a node-local OID",
+						get_rel_name(idxoid), schema, table),
+				 errhint("Use a stable key or compare object references for equality.")));
+	ReleaseSysCache(tup);
 }
 
 static void
@@ -1110,6 +1168,8 @@ queue_expression_types(List *types, Oid classid, Oid objid)
 			types = list_append_unique_oid(types, dep->refobjid);
 		else if (dep->refclassid == ProcedureRelationId)
 			types = list_append_unique_oid(types, get_func_rettype(dep->refobjid));
+		else if (dep->refclassid == OperatorRelationId)
+			types = list_append_unique_oid(types, get_op_rettype(dep->refobjid));
 	}
 	end_catalog_scan(scan);
 	return types;
@@ -1370,6 +1430,40 @@ append_owned_sequences(Oid relid, const char *schema, const char *table,
 	}
 }
 
+/*
+ * CREATE TABLE and ADD COLUMN need the final names used by deparsed
+ * expressions before a later command can create or rename an index.
+ * During ALTER only expressions emitted before USING INDEX are at risk.
+ */
+static void
+check_early_index_refs(Relation rel, Oid indexid, Bitmapset *columns)
+{
+	TupleConstr *constr = RelationGetDescr(rel)->constr;
+	SysScanDesc scan;
+	HeapTuple	tup;
+
+	if (!constr || !constr->num_defval)
+		return;
+	scan = begin_column_dependencies(indexid, 0);
+	while (HeapTupleIsValid(tup = systable_getnext(scan)))
+	{
+		Form_pg_depend dep = (Form_pg_depend) GETSTRUCT(tup);
+		ObjectAddress col;
+
+		if (dep->classid != AttrDefaultRelationId)
+			continue;
+		col = GetAttrDefaultColumnAddress(dep->objid);
+		if (col.objectId == RelationGetRelid(rel) &&
+			(!columns || bms_is_member(col.objectSubId, columns)))
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("column expression references index \"%s\" before it is available on the subscriber",
+							get_rel_name(indexid)),
+					 errhint("Define the expression in a separate ALTER TABLE after the index is in place.")));
+	}
+	end_catalog_scan(scan);
+}
+
 static char *
 build_bootstrap_sql(Relation rel, const char *schema, const char *table)
 {
@@ -1382,11 +1476,13 @@ build_bootstrap_sql(Relation rel, const char *schema, const char *table)
 	char	   *cmt;
 	StringInfoData ddl;
 	StringInfoData post;
+	StringInfoData checks;
 	bool		first_col = true;
 	int			i;
 
 	initStringInfo(&ddl);
 	initStringInfo(&post);
+	initStringInfo(&checks);
 	appendStringInfo(&ddl, "CREATE SCHEMA IF NOT EXISTS %s", quote_identifier(schema));
 	append_owned_sequences(relid, schema, table, &ddl, &post);
 	appendStringInfo(&ddl, "; CREATE TABLE %s.%s (", quote_identifier(schema),
@@ -1413,20 +1509,21 @@ build_bootstrap_sql(Relation rel, const char *schema, const char *table)
 	while (HeapTupleIsValid(tup = systable_getnext(scan)))
 	{
 		Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(tup);
+		StringInfo	dest = con->contype == CONSTRAINT_CHECK ? &checks : &post;
 
 		if (con->contype == CONSTRAINT_NOTNULL && con->convalidated)
 			appendStringInfo(&ddl, ", CONSTRAINT %s %s",
 							 quote_identifier(NameStr(con->conname)),
 							 deparse_constraintdef_safe(con->oid));
 		else
-			appendStringInfo(&post, "; %s", format_add_constraint(schema, table, con));
+			appendStringInfo(dest, "; %s", format_add_constraint(schema, table, con));
 
 		if (OidIsValid(con->conindid))
 			con_indexes = lappend_oid(con_indexes, con->conindid);
 
 		cmt = GetComment(con->oid, ConstraintRelationId, 0);
 		if (cmt != NULL)
-			appendStringInfo(&post, "; COMMENT ON CONSTRAINT %s ON %s.%s IS %s",
+			appendStringInfo(dest, "; COMMENT ON CONSTRAINT %s ON %s.%s IS %s",
 							 quote_identifier(NameStr(con->conname)),
 							 quote_identifier(schema),
 							 quote_identifier(table),
@@ -1441,6 +1538,7 @@ build_bootstrap_sql(Relation rel, const char *schema, const char *table)
 	{
 		Oid			idxoid = lfirst_oid(lc);
 
+		check_early_index_refs(rel, idxoid, NULL);
 		if (!list_member_oid(con_indexes, idxoid))
 			appendStringInfo(&ddl, "; %s", deparse_indexdef_safe(idxoid));
 		cmt = GetComment(idxoid, RelationRelationId, 0);
@@ -1451,6 +1549,8 @@ build_bootstrap_sql(Relation rel, const char *schema, const char *table)
 							 quote_literal_cstr(cmt));
 	}
 
+	/* A CHECK may name an index on this table via regclass. */
+	appendStringInfoString(&ddl, checks.data);
 	if (RelationGetForm(rel)->relreplident != REPLICA_IDENTITY_DEFAULT)
 		appendStringInfo(&ddl, "; %s",
 						 build_replica_identity_sql(rel, schema, table));
@@ -1735,6 +1835,7 @@ validate_managed_table(Relation rel)
 	{
 		Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(tup);
 
+		check_constraint_expression(tup);
 		if (con->contype == CONSTRAINT_FOREIGN ||
 			con->contype == CONSTRAINT_EXCLUSION ||
 			con->condeferrable)
@@ -2284,6 +2385,7 @@ channel_insert(Relation rel, TupleTableSlot *slot, CommandId cid,
 {
 	DDLEvent	event = {0};
 	ArrayType  *publications;
+	int16		version;
 	int			nestlevel;
 	char	   *op;
 
@@ -2296,10 +2398,13 @@ channel_insert(Relation rel, TupleTableSlot *slot, CommandId cid,
 				 errmsg("ddlsync.ddl_channel accepts only incremental logical replication inserts")));
 
 	check_channel(rel);
-	if (DatumGetInt16(read_field(slot, CHANNEL_VERSION)) != DDLSYNC_PROTOCOL)
+	version = DatumGetInt16(read_field(slot, CHANNEL_VERSION));
+	if (version != DDLSYNC_PROTOCOL)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("unsupported pg_ddlsync protocol version")));
+				 errmsg("unsupported pg_ddlsync protocol version %d", version),
+				 errdetail("This build expects protocol version %d.", DDLSYNC_PROTOCOL),
+				 errhint("Drain pending DDL with matching binaries on every hop before upgrading.")));
 
 	publications = DatumGetArrayTypeP(read_field(slot, CHANNEL_PUBLICATIONS));
 	slot->tts_tableOid = RelationGetRelid(rel);
@@ -2832,16 +2937,8 @@ send_registration(Oid relid, bool refresh)
 				 errhint("Add the table to a publication and ensure subscribers are ready before calling ddlsync.register_table().")));
 
 	validate_managed_table(rel);
-	/* Bootstrap would turn an invalid index into a valid one on replay. */
 	foreach_oid(idxoid, RelationGetIndexList(rel))
-	{
-		if (!get_index_isvalid(idxoid))
-			ereport(ERROR,
-					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-					 errmsg("invalid index \"%s\" on table \"%s.%s\"",
-							get_rel_name(idxoid), schema, table),
-					 errhint("Rebuild or drop the index before registering or refreshing the table.")));
-	}
+		check_published_index(idxoid, schema, table);
 	if (ddlsync_require_ready_slot)
 		check_replication_streams(pubs, true, NIL, NULL);
 
@@ -3394,6 +3491,12 @@ validate_alter_table_cmds_pre(AlterTableStmt *alter, Oid relid)
 				pg_fallthrough;
 			case AT_AddIdentity:
 			case AT_DropIdentity:
+				if (cmd->subtype == AT_AddIdentity &&
+					find_defelem(castNode(Constraint, cmd->def)->options, "unlogged"))
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("adding an identity with an unlogged sequence is not supported by pg_ddlsync"),
+							 errhint("Omit UNLOGGED or specify LOGGED.")));
 				if (cmd->name == NULL ||
 					(cmd->subtype == AT_DropIdentity && cmd->behavior != DROP_RESTRICT) ||
 					str_list_member(ident_cols, cmd->name))
@@ -3575,8 +3678,12 @@ finish_alter_table(DDLCommand *command)
 	List	   *dropped_cons = pre->implicit_drops;
 	List	   *dropped_defaults = NIL;
 	List	   *attached_cons = NIL;
-	List	   *other_constraints = NIL;
-	StringInfo	type_sql = NULL;
+	List	   *renamed_indexes = NIL;
+	Bitmapset  *early_columns = NULL;
+	List	   *remaining = NIL;
+	List	   *checks = NIL;
+	StringInfoData type_sql = {0};
+	StringInfoData expr_sql = {0};
 	bool		check_enums = false;
 	bool		has_ri = false;
 	ListCell   *lc;
@@ -3629,8 +3736,10 @@ finish_alter_table(DDLCommand *command)
 										   spec->contype == CONSTR_PRIMARY ? "PRIMARY KEY" : "UNIQUE",
 										   quote_identifier(spec->indexname));
 
+				if (strcmp(name, spec->indexname) != 0)
+					renamed_indexes = lappend(renamed_indexes, name);
 				attached_cons = lappend(attached_cons, name);
-				other_constraints = lappend(other_constraints, sql);
+				remaining = lappend(remaining, sql);
 			}
 		}
 		else if (cmd->subtype == AT_ReplicaIdentity)
@@ -3695,26 +3804,30 @@ finish_alter_table(DDLCommand *command)
 
 			emit_command(command, DDL_EXEC, sql);
 		}
-		else if (cmd->subtype == AT_AlterColumnType)
+		else if (cmd->subtype == AT_AlterColumnType || cmd->subtype == AT_SetExpression)
 		{
 			AttrNumber	attnum = get_attnum(relid, cmd->name);
-			Form_pg_attribute att;
+			StringInfo	sql = cmd->subtype == AT_AlterColumnType ? &type_sql : &expr_sql;
 
 			if (!AttributeNumberIsValid(attnum))
 				elog(ERROR, "altered column \"%s\" not found", cmd->name);
-			att = TupleDescAttr(desc, attnum - 1);
 
-			if (type_sql == NULL)
+			if (sql->data == NULL)
 			{
-				type_sql = makeStringInfo();
-				appendStringInfo(type_sql, "ALTER TABLE ONLY %s.%s ",
+				initStringInfo(sql);
+				appendStringInfo(sql, "ALTER TABLE ONLY %s.%s ",
 								 quote_identifier(schema), quote_identifier(table));
 			}
 			else
-				appendStringInfoString(type_sql, ", ");
-			appendStringInfo(type_sql, "ALTER COLUMN %s TYPE %s",
-							 quote_identifier(cmd->name),
-							 format_column_type(att));
+				appendStringInfoString(sql, ", ");
+			appendStringInfo(sql, "ALTER COLUMN %s ", quote_identifier(cmd->name));
+			if (cmd->subtype == AT_AlterColumnType)
+				appendStringInfo(sql, "TYPE %s", format_column_type(TupleDescAttr(desc, attnum - 1)));
+			else
+			{
+				early_columns = bms_add_member(early_columns, attnum);
+				appendStringInfo(sql, "SET EXPRESSION AS (%s)", generation_expression(rel, attnum));
+			}
 		}
 	}
 
@@ -3722,8 +3835,8 @@ finish_alter_table(DDLCommand *command)
 	 * PostgreSQL rebuilds shared constraints after all type changes
 	 * and resolves new generated columns against the resulting types.
 	 */
-	if (type_sql)
-		emit_command(command, DDL_EXEC, type_sql->data);
+	if (type_sql.data)
+		emit_command(command, DDL_EXEC, type_sql.data);
 
 	foreach(lc, alter->cmds)
 	{
@@ -3749,6 +3862,8 @@ finish_alter_table(DDLCommand *command)
 			appendStringInfo(&sql, "ALTER TABLE ONLY %s.%s ADD COLUMN ",
 							 quote_identifier(schema),
 							 quote_identifier(table));
+			if (renamed_indexes && att->atthasdef)
+				early_columns = bms_add_member(early_columns, attnum);
 			format_column_def(rel, att, &sql);
 
 			/*
@@ -3772,25 +3887,11 @@ finish_alter_table(DDLCommand *command)
 		}
 	}
 
-	/* Rewrite generated values before enforcing new NOT NULL constraints. */
-	foreach(lc, alter->cmds)
+	/* A shared CHECK must see all replacement expressions in one rewrite. */
+	if (expr_sql.data)
 	{
-		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
-
-		if (cmd->subtype == AT_SetExpression)
-		{
-			AttrNumber	attnum = get_attnum(relid, cmd->name);
-			char	   *exprstr = generation_expression(rel, attnum);
-			char	   *sql;
-
-			check_enums = true;
-			sql = psprintf("ALTER TABLE ONLY %s.%s ALTER COLUMN %s SET EXPRESSION AS (%s)",
-						   quote_identifier(schema),
-						   quote_identifier(table),
-						   quote_identifier(cmd->name),
-						   exprstr);
-			emit_command(command, DDL_EXEC, sql);
-		}
+		check_enums = true;
+		emit_command(command, DDL_EXEC, expr_sql.data);
 	}
 
 	/*
@@ -3806,6 +3907,8 @@ finish_alter_table(DDLCommand *command)
 		const char *name = NameStr(con->conname);
 		char	   *sql;
 
+		if (early_columns && str_list_member(renamed_indexes, name))
+			check_early_index_refs(rel, con->conindid, early_columns);
 		if (str_list_member(attached_cons, name))
 			continue;
 		if (!str_list_member(pre->connames, name) ||
@@ -3818,10 +3921,13 @@ finish_alter_table(DDLCommand *command)
 		else
 			continue;
 
+		check_constraint_expression(tup);
 		if (con->contype == CONSTRAINT_NOTNULL)
 			emit_command(command, DDL_EXEC, sql);
+		else if (con->contype == CONSTRAINT_CHECK)
+			checks = lappend(checks, sql);
 		else
-			other_constraints = lappend(other_constraints, sql);
+			remaining = lappend(remaining, sql);
 	}
 	end_catalog_scan(scan);
 
@@ -3841,7 +3947,7 @@ finish_alter_table(DDLCommand *command)
 				continue;
 			check_enums = true;
 			sql = format_default_change(schema, table, cmd->name, expr);
-			emit_command(command, DDL_EXEC, sql);
+			remaining = lappend(remaining, sql);
 		}
 		else if ((cmd->subtype == AT_AddIdentity &&
 				  !str_list_member(pre->ident_colnames, cmd->name)) ||
@@ -3863,8 +3969,8 @@ finish_alter_table(DDLCommand *command)
 		}
 	}
 
-	/* Add or validate the remaining constraints. */
-	foreach(lc, other_constraints)
+	/* SET DEFAULT and CHECK can depend on newly created or renamed indexes. */
+	foreach(lc, list_concat(remaining, checks))
 		emit_command(command, DDL_EXEC, lfirst(lc));
 
 	/* REPLICA IDENTITY */
@@ -3877,7 +3983,7 @@ finish_alter_table(DDLCommand *command)
 
 	/* One check against the final layout, in the same transaction as all
 	 * subcommands. An incompatible target rolls back the entire rewrite. */
-	if (command->pubnames && (check_enums || type_sql))
+	if (command->pubnames && (check_enums || type_sql.data))
 	{
 		StringInfoData sig;
 
@@ -4332,7 +4438,10 @@ finish_index(DDLCommand *cmd)
 		ours = TransactionIdIsCurrentTransactionId(HeapTupleHeaderGetXmin(tuple->t_data));
 		ReleaseSysCache(tuple);
 		if (ours)
+		{
+			check_published_index(idxoid, cmd->schema, cmd->table);
 			emit_command(cmd, DDL_EXEC, deparse_indexdef_safe(idxoid));
+		}
 	}
 }
 
