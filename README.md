@@ -36,7 +36,9 @@ In PostgreSQL, a **table access method (Table AM)** is a table's storage engine.
 
 ## Installation
 
-Distribution 1.0.0 installs SQL extension version `1.0`. On each server, install the PostgreSQL 19 development files and put that installation's `pg_config` on your `PATH`. From the extension directory, run the following commands with an account that can write to the PostgreSQL installation.
+Distribution 1.1.0 installs SQL extension version `1.0`. **Upgrading from 1.0.0** requires a [coordinated restart](./docs/validation.md#upgrade-rehearsal). Pause writes and migrations, then drain registration, refresh and DDL events on every hop. Install 1.1.0 on all nodes and restart them before resuming replication. Older builds cannot process the new `check_enums` event. No `ALTER EXTENSION UPDATE` is needed.
+
+On each server, install the PostgreSQL 19 development files and put that installation's `pg_config` on your `PATH`. From the extension directory, run the following commands with an account that can write to the PostgreSQL installation.
 
 ```sh
 pg_config --version  # Expect PostgreSQL 19
@@ -198,7 +200,7 @@ Changing a filter affects future delivery. [Reconcile missed changes](docs/opera
 
 Keep `publish_generated_columns = 'none'` (the default) so each node computes stored generated columns locally. pg_ddlsync rejects incompatible publications during registration, managed table changes and publication changes.
 
-Registration supports different database encodings when PostgreSQL can convert all identifiers, expressions and values between the nodes. Use the same build of pg_ddlsync on every node. Before replacing an earlier build, pause migrations and drain registration, refresh and DDL events on every hop. Older builds cannot process the new `check_enums` event.
+Registration supports different database encodings when PostgreSQL can convert all identifiers, expressions and values between the nodes. Use the [same build of pg_ddlsync](#installation) on every node.
 
 Registration and refresh compare column collation overrides and enum label order. The check follows arrays, domains, composite fields, ranges and multiranges. It includes direct type references and function return types in column and domain defaults and generated expressions. Existing tables need the same enum dependencies even when their local defaults differ. An incompatible enum stops the entire registration transaction even if the subscriber creates the table automatically.
 
