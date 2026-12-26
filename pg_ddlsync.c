@@ -990,7 +990,8 @@ check_constraint_expression(HeapTuple tup)
 				 errhint("Use a stable key or compare object references for equality.")));
 }
 
-static void
+/* Return whether this index has expressions whose enum order matters. */
+static bool
 check_published_index(Oid idxoid, const char *schema, const char *table)
 {
 	HeapTuple	tup = SearchSysCache1(INDEXRELID, ObjectIdGetDatum(idxoid));
@@ -1004,6 +1005,12 @@ check_published_index(Oid idxoid, const char *schema, const char *table)
 				 errmsg("invalid index \"%s\" on table \"%s.%s\"",
 						get_rel_name(idxoid), schema, table),
 				 errhint("Rebuild or drop the index before registering or refreshing the table.")));
+	if (heap_attisnull(tup, Anum_pg_index_indexprs, NULL) &&
+		heap_attisnull(tup, Anum_pg_index_indpred, NULL))
+	{
+		ReleaseSysCache(tup);
+		return false;
+	}
 	if (catalog_expr_has_local_oid(INDEXRELID, tup, Anum_pg_index_indexprs) ||
 		catalog_expr_has_local_oid(INDEXRELID, tup, Anum_pg_index_indpred))
 		ereport(ERROR,
@@ -1012,6 +1019,7 @@ check_published_index(Oid idxoid, const char *schema, const char *table)
 						get_rel_name(idxoid), schema, table),
 				 errhint("Use a stable key or compare object references for equality.")));
 	ReleaseSysCache(tup);
+	return true;
 }
 
 static void
@@ -1146,7 +1154,7 @@ queue_column_types(List *types, TupleDesc desc)
 	return types;
 }
 
-/* Follow direct type references and function results, not function bodies. */
+/* Follow direct types and function or operator results in pg_depend. */
 static List *
 queue_expression_types(List *types, Oid classid, Oid objid)
 {
@@ -1180,6 +1188,7 @@ typedef struct EnumType
 	Oid			oid;
 	char	   *name;
 	char	   *sortkey;
+	bool		check_or_index_only;		/* only reached through CHECK or index expressions */
 } EnumType;
 
 static int
@@ -1189,26 +1198,11 @@ compare_enum_types(const ListCell *a, const ListCell *b)
 				  ((EnumType *) lfirst(b))->sortkey);
 }
 
-/* Keep the type traversal in sync with tools/schema.sql. */
+/* Expand only new roots, retaining the visited types across both passes. */
 static List *
-column_enums(Relation rel)
+expand_enum_types(List *types, int start, List **enums)
 {
-	TupleDesc	desc = RelationGetDescr(rel);
-	List	   *types = queue_column_types(NIL, desc);
-	List	   *enums = NIL;
-
-	/* A boolean result can depend on enums absent from the column layout. */
-	if (desc->constr)
-	{
-		for (int i = 0; i < desc->constr->num_defval; i++)
-		{
-			AttrNumber	attnum = desc->constr->defval[i].adnum;
-			Oid			def = GetAttrDefaultOid(RelationGetRelid(rel), attnum);
-
-			types = queue_expression_types(types, AttrDefaultRelationId, def);
-		}
-	}
-	for (int i = 0; i < list_length(types); i++)
+	for (int i = start; i < list_length(types); i++)
 	{
 		Oid			oid = list_nth_oid(types, i);
 		HeapTuple	tup = SearchSysCache1(TYPEOID, ObjectIdGetDatum(oid));
@@ -1244,13 +1238,59 @@ column_enums(Relation rel)
 			EnumType   *item = palloc_object(EnumType);
 
 			item->oid = oid;
+			item->check_or_index_only = start > 0;
 			item->name = psprintf("E%d:%s%d:%s", pg_mbstrlen(schema), schema,
 								  pg_mbstrlen(name), name);
 			item->sortkey = pg_server_to_any(item->name, strlen(item->name), PG_UTF8);
-			enums = lappend(enums, item);
+			*enums = lappend(*enums, item);
 		}
 		ReleaseSysCache(tup);
 	}
+	return types;
+}
+
+/* Keep the type traversal in sync with tools/schema.sql. */
+static List *
+table_enums(Relation rel)
+{
+	TupleDesc	desc = RelationGetDescr(rel);
+	List	   *types = queue_column_types(NIL, desc);
+	List	   *enums = NIL;
+	int			ncolumn_types;
+
+	/* A boolean result can depend on enums absent from the column layout. */
+	if (desc->constr)
+	{
+		for (int i = 0; i < desc->constr->num_defval; i++)
+		{
+			AttrNumber	attnum = desc->constr->defval[i].adnum;
+			Oid			def = GetAttrDefaultOid(RelationGetRelid(rel), attnum);
+
+			types = queue_expression_types(types, AttrDefaultRelationId, def);
+		}
+	}
+
+	/*
+	 * Column dependencies must match exactly. Checks and indexes on an existing
+	 * subscriber may introduce extra enums of their own. Visit these last
+	 * so a shared type always keeps its column dependency.
+	 */
+	types = expand_enum_types(types, 0, &enums);
+	ncolumn_types = list_length(types);
+
+	if (desc->constr)
+	{
+		for (int i = 0; i < desc->constr->num_check; i++)
+		{
+			const char *name = desc->constr->check[i].ccname;
+			Oid			con = get_relation_constraint_oid(RelationGetRelid(rel), name, false);
+
+			types = queue_expression_types(types, ConstraintRelationId, con);
+		}
+	}
+	foreach_oid(idxoid, RelationGetIndexList(rel))
+		types = queue_expression_types(types, RelationRelationId, idxoid);
+	types = expand_enum_types(types, ncolumn_types, &enums);
 	list_free(types);
 
 	/* pg_depend scan order, local OIDs and server encodings can all differ. */
@@ -1258,12 +1298,13 @@ column_enums(Relation rel)
 	return enums;
 }
 
-/* Compare the same signature at registration and after a column change. */
+/* Use the same signature at registration and after changes to expressions. */
 static void
 append_enum_signature(StringInfo sig, Relation rel, const char *expected)
 {
 	int			start = sig->len;
-	List	   *enums = column_enums(rel);
+	int			expected_len = expected ? strlen(expected) : 0;
+	List	   *enums = table_enums(rel);
 
 	if (enums)
 	{
@@ -1275,7 +1316,16 @@ append_enum_signature(StringInfo sig, Relation rel, const char *expected)
 			ScanKeyData key;
 			SysScanDesc scan;
 			HeapTuple	row;
+			int			offset = sig->len - start;
 
+			/*
+			 * Skip subscriber-only dependencies. The next length-prefixed name in
+			 * the sorted publisher signature must still match in full.
+			 */
+			if (expected && item->check_or_index_only &&
+				(offset >= expected_len ||
+				 strncmp(expected + offset, item->name, strlen(item->name)) != 0))
+				continue;
 			appendStringInfoString(sig, item->name);
 			ScanKeyInit(&key, Anum_pg_enum_enumtypid, BTEqualStrategyNumber,
 						F_OIDEQ, ObjectIdGetDatum(item->oid));
@@ -1298,7 +1348,7 @@ append_enum_signature(StringInfo sig, Relation rel, const char *expected)
 				 errmsg("subscriber table \"%s.%s\" enum definitions do not match publisher",
 						get_namespace_name(RelationGetNamespace(rel)),
 						RelationGetRelationName(rel)),
-				 errhint("Compare enum dependencies, labels and their order, including defaults and generated expressions. Use matching pg_ddlsync builds.")));
+				 errhint("Compare enum labels and their order in columns, defaults, generated expressions, checks and indexes.")));
 }
 
 /*
@@ -3645,6 +3695,19 @@ check_column_rewrite(Relation rel, TupleDesc old_desc, Form_pg_attribute att)
 static void emit_command(DDLCommand *cmd, DDLOperation op, const char *sql);
 
 static void
+emit_enum_check(DDLCommand *command, Relation rel)
+{
+	StringInfoData sig;
+
+	if (!command->pubnames)
+		return;
+	initStringInfo(&sig);
+	append_enum_signature(&sig, rel, NULL);
+	if (sig.len)
+		emit_command(command, DDL_CHECK_ENUMS, sig.data);
+}
+
+static void
 finish_alter_table(DDLCommand *command)
 {
 	AlterTableStmt *alter = castNode(AlterTableStmt, command->stmt);
@@ -3904,7 +3967,10 @@ finish_alter_table(DDLCommand *command)
 		if (con->contype == CONSTRAINT_NOTNULL)
 			emit_command(command, DDL_EXEC, sql);
 		else if (con->contype == CONSTRAINT_CHECK)
+		{
+			check_enums = true;
 			checks = lappend(checks, sql);
+		}
 		else
 			remaining = lappend(remaining, sql);
 	}
@@ -3960,17 +4026,9 @@ finish_alter_table(DDLCommand *command)
 		emit_command(command, DDL_EXEC, sql);
 	}
 
-	/* One check against the final layout, in the same transaction as all
-	 * subcommands. An incompatible target rolls back the entire rewrite. */
-	if (command->pubnames && (check_enums || type_sql.data))
-	{
-		StringInfoData sig;
-
-		initStringInfo(&sig);
-		append_enum_signature(&sig, rel, NULL);
-		if (sig.len)
-			emit_command(command, DDL_CHECK_ENUMS, sig.data);
-	}
+	/* One check against the final layout, in the same transaction. */
+	if (check_enums || type_sql.data)
+		emit_enum_check(command, rel);
 	table_close(rel, AccessShareLock);
 }
 
@@ -4403,8 +4461,8 @@ finish_index(DDLCommand *cmd)
 	Relation	rel = table_open(cmd->relid, AccessShareLock);
 	List	   *new_idxs = list_difference_oid(RelationGetIndexList(rel), cmd->indexes);
 	ListCell   *lc;
+	bool		check_enums = false;
 
-	table_close(rel, AccessShareLock);
 	/* ShareLock permits another index build to commit in between. */
 	foreach(lc, new_idxs)
 	{
@@ -4418,10 +4476,13 @@ finish_index(DDLCommand *cmd)
 		ReleaseSysCache(tuple);
 		if (ours)
 		{
-			check_published_index(idxoid, cmd->schema, cmd->table);
+			check_enums |= check_published_index(idxoid, cmd->schema, cmd->table);
 			emit_command(cmd, DDL_EXEC, deparse_indexdef_safe(idxoid));
 		}
 	}
+	if (check_enums)
+		emit_enum_check(cmd, rel);
+	table_close(rel, AccessShareLock);
 }
 
 static void

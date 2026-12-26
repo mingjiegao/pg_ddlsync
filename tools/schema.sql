@@ -33,8 +33,15 @@ CROSS JOIN LATERAL (
     WITH RECURSIVE attrs AS (
         SELECT * FROM pg_attribute
         WHERE attrelid = c.oid AND attnum > 0 AND NOT attisdropped
+    ), table_exprs AS (
+        SELECT 'pg_attrdef'::regclass AS classid, oid FROM pg_attrdef WHERE adrelid = c.oid
+        UNION ALL
+        SELECT 'pg_constraint'::regclass, oid FROM pg_constraint
+        WHERE conrelid = c.oid AND contype = 'c'
+        UNION ALL
+        SELECT 'pg_class'::regclass, indexrelid FROM pg_index WHERE indrelid = c.oid
     ), expression_types AS NOT MATERIALIZED (
-        -- Follow direct references of column expressions and domain defaults.
+        -- Follow direct references of table expressions and domain defaults.
         SELECT d.classid, d.objid, coalesce(f.prorettype, o.oprresult, d.refobjid) AS typid
         FROM pg_depend d
         LEFT JOIN pg_proc f ON d.refclassid = 'pg_proc'::regclass AND d.refobjid = f.oid
@@ -46,9 +53,8 @@ CROSS JOIN LATERAL (
         UNION
         -- A generated boolean can compare enum constants without an enum column.
         SELECT e.typid
-        FROM pg_attrdef ad JOIN expression_types e
-          ON e.classid = 'pg_attrdef'::regclass AND e.objid = ad.oid
-        WHERE ad.adrelid = c.oid
+        FROM table_exprs src JOIN expression_types e
+          ON e.classid = src.classid AND e.objid = src.oid
         UNION
         SELECT child.oid
         FROM types t JOIN pg_type ty ON ty.oid = t.oid
@@ -74,12 +80,9 @@ CROSS JOIN LATERAL (
         -- An expression may use a collation absent from all column declarations.
         SELECT DISTINCT d.refclassid, d.refobjid
         FROM (
-            SELECT 'pg_attrdef'::regclass AS classid, oid FROM pg_attrdef WHERE adrelid = c.oid
+            SELECT classid, oid FROM table_exprs
             UNION ALL
-            SELECT 'pg_constraint'::regclass, oid FROM pg_constraint
-            WHERE conrelid = c.oid OR contypid IN (SELECT oid FROM types)
-            UNION ALL
-            SELECT 'pg_class'::regclass, indexrelid FROM pg_index WHERE indrelid = c.oid
+            SELECT 'pg_constraint'::regclass, oid FROM pg_constraint WHERE contypid IN (SELECT oid FROM types)
             UNION ALL
             SELECT 'pg_type'::regclass, oid FROM types
         ) src

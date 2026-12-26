@@ -21,7 +21,8 @@ $a->wait_for_catchup('sales');
 my $marker = 0;
 sub blocked
 {
-	my ($case, $sql) = @_;
+	my ($case, $sql, $group) = @_;
+	$group //= 'DEP-03';
 	my $offset = -s $b->logfile;
 	++$marker;
 	source("BEGIN; INSERT INTO payments VALUES ($marker); $sql; COMMIT");
@@ -30,7 +31,7 @@ sub blocked
 SELECT NOT subenabled OR EXISTS ($paid) FROM pg_subscription WHERE subname = 'sales'})
 	  or die 'no outcome for enum comparison';
 	like(slurp_file($b->logfile, $offset), qr/enum definitions do not match publisher/,
-		"DEP-03.$case enum mismatch stops replay");
+		"$group.$case enum mismatch stops replay");
 	is(target("SELECT EXISTS ($paid)"), 'f', 'earlier write rolled back')
 	  or BAIL_OUT('subscriber accepted incompatible enum order');
 }
@@ -209,6 +210,66 @@ INSERT INTO $table VALUES (1)});
 	is(target("SELECT id, flag FROM $table ORDER BY id"), "1|t\n2|t",
 		"$case repaired backfill and insert agree");
 }
+
+# Only the operator result exposes this enum. Reversing its order swaps
+# which tag satisfies the CHECK or enters the partial unique index.
+for my $case (qw(bootstrap check index key))
+{
+	my $schema = "rule_$case";
+	my $table = "rows_$case";
+	my $labels = "CREATE TYPE $schema.stage AS ENUM ('draft','done')";
+	my $deps = qq{
+CREATE FUNCTION $schema.step(int, int) RETURNS $schema.stage LANGUAGE sql IMMUTABLE
+    RETURN CASE WHEN \$1 = \$2 THEN 'draft'::$schema.stage ELSE 'done'::$schema.stage END;
+CREATE OPERATOR $schema.## (LEFTARG=int, RIGHTARG=int, FUNCTION=$schema.step)};
+	my $test = "(tag OPERATOR($schema.##) 1) > (tag OPERATOR($schema.##) 2)";
+	my $create = "CREATE TABLE $table (id int PRIMARY KEY, tag int)";
+	my $register = "SELECT ddlsync.register_table('$table')";
+	my $ddl = $case eq 'index'
+	  ? "CREATE UNIQUE INDEX tag_key ON $table(tag) WHERE $test"
+	  : $case eq 'key' ? "CREATE INDEX tag_expression ON $table (($test))"
+	  : "ALTER TABLE $table ADD CONSTRAINT accepted CHECK (tag = 0 OR $test)";
+	source("CREATE SCHEMA $schema; $labels; $deps; $create; $ddl");
+	target(qq{CREATE SCHEMA $schema; CREATE TYPE $schema.stage AS ENUM ('done','draft');
+	    $deps; $create; $ddl});
+	my $report = "\\set table public.$table\n\\i tools/schema.sql";
+	my $preview = target($report);
+	like($preview, qr/"type $schema\.stage", "labels", .*done.*draft/,
+		"$case report follows the operator return type");
+	isnt($preview, source($report), "$case report exposes reversed labels");
+	target("DROP TABLE $table");
+	if ($case ne 'bootstrap')
+	{
+		source("DROP TABLE $table; $create; $register; INSERT INTO $table VALUES (0,0)");
+		$a->wait_for_catchup('sales');
+	}
+	my $before = target($report);
+	my $change = $case eq 'bootstrap' ? $register : $ddl;
+	my $rows = $case eq 'index' ? '(1,1),(2,1),(3,2)' : '(1,2)';
+	blocked($case, "$change; INSERT INTO $table VALUES $rows", 'DEP-04');
+	is(target($report), $before, "$case schema rolled back");
+	target("DROP TYPE $schema.stage CASCADE; $labels; $deps");
+	resume();
+	is(target($report), source($report), "$case definitions agree after repair");
+	my $read = "SELECT * FROM $table ORDER BY id";
+	is(target($read), source($read), "$case retry preserves all rows");
+}
+
+# Existing subscribers may enforce additional local rules.
+source('CREATE TABLE extras (id int PRIMARY KEY)');
+target(q{
+CREATE TYPE local_stage AS ENUM ('draft','done');
+CREATE TABLE extras (id int PRIMARY KEY, CHECK ('done'::local_stage > 'draft'::local_stage));
+CREATE INDEX extra_idx ON extras(id) WHERE 'done'::local_stage > 'draft'::local_stage});
+++$marker;
+source(qq{
+SELECT ddlsync.register_table('extras');
+SELECT ddlsync.refresh_table('extras');
+ALTER TABLE extras ADD COLUMN rank priority DEFAULT 'low';
+INSERT INTO extras(id) VALUES (1);
+INSERT INTO payments VALUES ($marker)});
+check_payment($b, 'sales', $marker);
+is(target('TABLE extras'), '1|low', 'DEP-04.local extra subscriber rules do not block replay');
 
 $b->stop;
 $a->stop;
