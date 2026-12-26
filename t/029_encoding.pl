@@ -37,6 +37,10 @@ INSERT INTO sales VALUES (1, 4);
 INSERT INTO existing VALUES (2, 5);
 INSERT INTO other VALUES (9)});
 	$pub->wait_for_catchup('sync');
+	is($pub->safe_psql('postgres', q{
+SELECT count(*) FROM ddlsync.ddl_channel
+WHERE op_type='register_table' AND ddl_sql LIKE 'EMPTY=_;SIGCHR=%'}),
+		'3', "JOIN-10.framing ASCII and multibyte signatures use character counts on $tag");
 	my $pair_id = lc(join('-', @$pair));
 	my $name = q{U&"caf\00E9"};
 	is($sub->safe_psql('postgres', "SELECT id,$name,doubled,qty FROM sales"), '1|4|8|7',

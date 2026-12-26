@@ -1308,7 +1308,7 @@ append_enum_signature(StringInfo sig, Relation rel, const char *expected)
  * differing formula. The local lengths suffice for each comparison.
  */
 static char *
-build_column_signature(Relation rel, const char *expected, bool byte_lengths)
+build_column_signature(Relation rel, const char *expected)
 {
 	TupleDesc	desc = RelationGetDescr(rel);
 	StringInfoData sig;
@@ -1339,17 +1339,8 @@ build_column_signature(Relation rel, const char *expected, bool byte_lengths)
 
 		if (att->attisdropped || att->attgenerated == '\0')
 			continue;
-		/* Older publishers only included the layout in their signatures. */
-		if (expected && expected[start] == '\0')
-			ereport(ERROR,
-					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					 errmsg("registration for table \"%s.%s\" lacks the generated expression for column \"%s\"",
-							get_namespace_name(RelationGetNamespace(rel)),
-							RelationGetRelationName(rel), NameStr(att->attname)),
-					 errhint("Check the pg_ddlsync versions on the publisher and subscriber.")));
 		expr = generation_expression(rel, att->attnum);
-		appendStringInfo(&sig, "%d:%s",
-						 byte_lengths ? (int) strlen(expr) : pg_mbstrlen(expr), expr);
+		appendStringInfo(&sig, "%d:%s", pg_mbstrlen(expr), expr);
 		if (expected && strncmp(expected + start, sig.data + start, sig.len - start) != 0)
 			ereport(ERROR,
 					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
@@ -1588,30 +1579,26 @@ static char *
 build_register_payload(Relation rel, const char *schema, const char *table)
 {
 	bool		empty = relation_is_empty(rel);
-	char	   *sig = build_column_signature(rel, NULL, false);
+	char	   *sig = build_column_signature(rel, NULL);
 
-	/* pgoutput may transcode the text before replay. Keep ASCII unchanged. */
-	return psprintf("EMPTY=%d;%s=%d;%s%s", empty ? 1 : 0,
-					pg_is_ascii(sig) ? "SIGLEN" : "SIGCHR", pg_mbstrlen(sig), sig,
+	/* pgoutput may transcode the payload before replay. Count characters. */
+	return psprintf("EMPTY=%d;SIGCHR=%d;%s%s", empty ? 1 : 0, pg_mbstrlen(sig), sig,
 					empty ? build_bootstrap_sql(rel, schema, table) : "");
 }
 
 /* Return the bootstrap SQL after the length-delimited column signature. */
 static const char *
-parse_register_payload(const char *p, bool *empty, bool *byte_lengths, char **sig)
+parse_register_payload(const char *p, bool *empty, char **sig)
 {
 	char	   *end;
 	long		len;
-	size_t		remaining;
+	int			remaining;
+	int			bytes;
 
-	if (strncmp(p, "EMPTY=", 6) != 0 || (p[6] != '0' && p[6] != '1'))
+	if (strncmp(p, "EMPTY=", 6) != 0 || (p[6] != '0' && p[6] != '1') ||
+		strncmp(p + 7, ";SIGCHR=", 8) != 0)
 		goto malformed;
 	*empty = p[6] == '1';
-
-	/* Old SIGLEN events used byte lengths for both levels of framing. */
-	*byte_lengths = strncmp(p + 7, ";SIGLEN=", 8) == 0;
-	if (!*byte_lengths && strncmp(p + 7, ";SIGCHR=", 8) != 0)
-		goto malformed;
 	p += 15;
 	len = strtol(p, &end, 10);
 	if (end == p || *end != ';' || len < 0)
@@ -1619,19 +1606,13 @@ parse_register_payload(const char *p, bool *empty, bool *byte_lengths, char **si
 
 	p = end + 1;
 	remaining = strlen(p);
-	if ((size_t) len > remaining)
+	if (len > remaining)
 		goto malformed;
-	if (!*byte_lengths)
-	{
-		int			bytes = pg_mbcharcliplen(p, remaining, len);
-
-		if (pg_mbstrlen_with_len(p, bytes) != len)
-			goto malformed;
-		len = bytes;
-	}
-
-	*sig = pnstrdup(p, len);
-	return p + len;
+	bytes = pg_mbcharcliplen(p, remaining, len);
+	if (pg_mbstrlen_with_len(p, bytes) != len)
+		goto malformed;
+	*sig = pnstrdup(p, bytes);
+	return p + bytes;
 
 malformed:
 	ereport(ERROR,
@@ -2193,7 +2174,6 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 
 	if (event->op == DDL_REGISTER_TABLE)
 	{
-		bool		byte_lengths;
 		bool		pub_is_empty;
 		char	   *col_sig;
 		const char *bootstrap_sql;
@@ -2201,8 +2181,7 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 		Oid			relid;
 		bool		needs_mapping = false;
 
-		bootstrap_sql = parse_register_payload(event->sql, &pub_is_empty,
-											  &byte_lengths, &col_sig);
+		bootstrap_sql = parse_register_payload(event->sql, &pub_is_empty, &col_sig);
 
 		nspoid = get_namespace_oid(event->schema, true);
 		relid = OidIsValid(nspoid)
@@ -2236,7 +2215,7 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 			{
 				Relation	created = table_open(relid, AccessShareLock);
 
-				(void) build_column_signature(created, col_sig, byte_lengths);
+				(void) build_column_signature(created, col_sig);
 				table_close(created, NoLock);
 			}
 			needs_mapping = true;
@@ -2250,7 +2229,7 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 			LockRelationOid(relid, AccessShareLock);
 			subrel = table_open(relid, NoLock);
 			validate_managed_table(subrel);
-			(void) build_column_signature(subrel, col_sig, byte_lengths);
+			(void) build_column_signature(subrel, col_sig);
 
 			srstate = GetSubscriptionRelState(MySubscription->oid, relid, &lsn);
 			if (srstate == SUBREL_STATE_UNKNOWN && pub_is_empty &&
