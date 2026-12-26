@@ -85,7 +85,9 @@ If a required slot is missing, pause writes and migrations. A new slot starts at
 
 A promoted subscriber can receive new rows while missing earlier transactions. The publisher may already have advanced its slot beyond the last change on the standby. A fresh marker and a zero apply error count cannot establish continuity.
 
-For a planned switch, disable the subscription on the old subscriber. Wait for its workers to exit and its slot on the publisher to become inactive. Record the following evidence in the old subscriber database, replacing `sales` with the subscription name.
+For a planned switch, pause local writes and schema changes on both subscriber nodes until resumption. Before disabling the subscription, wait for all its mappings in `pg_subscription_rel` to reach READY (`srsubstate = 'r'`).
+
+Disable the subscription on the old subscriber. Wait for its workers to exit and its slot on the publisher to become inactive. Save the registered table names and subscription mappings. Collect both positions together after this **final disable**, replacing `sales` with the subscription name. If the subscription resumes or reconnects, discard both positions and repeat the procedure. An earlier pair can match a stale standby.
 
 ```sql
 SELECT ddlsync.local_node_id() AS node_id, s.oid AS subid, s.subslotname AS slot,
@@ -104,7 +106,9 @@ psql -X -d "$PROMOTED" -v node_id="$NODE_ID" -v subid="$SUBID" -v slot="$SLOT" \
   -v target_lsn="$TARGET_LSN" -v origin_lsn="$ORIGIN_LSN" -f tools/subscriber_resume.sql
 ```
 
-The script requires physical replay through the old subscriber's local WAL cutoff and an exact match with its recorded upstream origin. The publisher's `confirmed_flush_lsn` can advance past the last applied transaction and is unsuitable as a substitute for either value. A nonzero exit means keep the subscription disabled. After a successful check, confirm the original publisher and slot are still in use before enabling the subscription.
+The script requires physical replay through the old subscriber's local WAL cutoff and an exact match with its recorded upstream origin. The publisher's `confirmed_flush_lsn` can advance past the last applied transaction and is unsuitable as a substitute for either value. A nonzero exit means keep the subscription disabled.
+
+The script checks only the current registrations and mappings. Compare both lists with the saved inventory and confirm the original publisher and slot are still in use before enabling the subscription.
 
 This check does not intercept PostgreSQL promotion or automatically pause workers. A standby with an enabled subscription can start applying immediately on promotion. If the old subscriber failed before recording a reliable cutoff, or if the check fails, reconcile the schema and rows against the source or rebuild from a consistent snapshot before resuming.
 

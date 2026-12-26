@@ -19,9 +19,19 @@ SELECT ddlsync.register_table('payments');
 INSERT INTO orders (id) VALUES (1);
 INSERT INTO payments VALUES (1)});
 $pub->wait_for_catchup('sales');
-my $inactive = q{SELECT NOT active FROM pg_replication_slots WHERE slot_name = 'sales'};
-$sub->safe_psql('postgres', 'ALTER SUBSCRIPTION sales DISABLE');
-$pub->poll_query_until('postgres', $inactive) or die 'subscription still running';
+
+sub pause_sales
+{
+	$sub->safe_psql('postgres', 'ALTER SUBSCRIPTION sales DISABLE');
+	$sub->poll_query_until('postgres', q{
+SELECT NOT EXISTS (SELECT FROM pg_stat_subscription WHERE subname = 'sales' AND pid IS NOT NULL)})
+	  or die 'old subscription workers still running';
+	$pub->poll_query_until('postgres',
+		q{SELECT NOT active FROM pg_replication_slots WHERE slot_name = 'sales'})
+	  or die 'old subscriber still connected';
+}
+
+pause_sales();
 my $positions = q{
 SELECT ddlsync.local_node_id(), s.oid, pg_current_wal_insert_lsn(), o.remote_lsn
 FROM pg_subscription s JOIN pg_replication_origin_status o ON o.external_id = 'pg_' || s.oid
@@ -45,8 +55,7 @@ INSERT INTO orders (id) VALUES (2);
 INSERT INTO payments VALUES (2);
 COMMIT});
 $pub->wait_for_catchup('sales');
-$sub->safe_psql('postgres', 'ALTER SUBSCRIPTION sales DISABLE');
-$pub->poll_query_until('postgres', $inactive) or die 'old subscriber still running';
+pause_sales();
 my ($node, $subid, $cutoff, $origin) = split /\|/, $sub->safe_psql('postgres', $positions);
 is($pub->safe_psql('postgres', qq{
 SELECT '$old_origin'::pg_lsn < '$origin'::pg_lsn AND '$origin'::pg_lsn <= confirmed_flush_lsn

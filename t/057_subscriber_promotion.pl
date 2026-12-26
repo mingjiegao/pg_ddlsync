@@ -19,6 +19,9 @@ SELECT ddlsync.register_table('orders');
 INSERT INTO orders VALUES (1)});
 $pub->wait_for_catchup('sales');
 $sub->safe_psql('postgres', 'ALTER SUBSCRIPTION sales DISABLE');
+$sub->poll_query_until('postgres', q{
+SELECT NOT EXISTS (SELECT FROM pg_stat_subscription WHERE subname = 'sales' AND pid IS NOT NULL)})
+  or die 'old subscription workers still running';
 $pub->poll_query_until('postgres',
 	q{SELECT NOT active FROM pg_replication_slots WHERE slot_name = 'sales'})
   or die 'old subscriber still connected';
