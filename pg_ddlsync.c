@@ -117,6 +117,7 @@ typedef enum DDLOperation
 	DDL_REGISTER_TABLE,
 	DDL_UNREGISTER_TABLE,
 	DDL_DROP_TABLE,
+	DDL_CHECK_ENUMS,
 	DDL_EXEC
 } DDLOperation;
 
@@ -124,6 +125,7 @@ static const char *const ddl_operation_names[] = {
 	[DDL_REGISTER_TABLE] = "register_table",
 	[DDL_UNREGISTER_TABLE] = "unregister_table",
 	[DDL_DROP_TABLE] = "drop_table",
+	[DDL_CHECK_ENUMS] = "check_enums",
 	[DDL_EXEC] = "ddl"
 };
 
@@ -1014,12 +1016,64 @@ queue_column_types(List *types, TupleDesc desc)
 	return types;
 }
 
-/* Lengths, names and label order must survive pgoutput transcoding. */
-static void
-append_enum_signature(StringInfo sig, TupleDesc desc)
+/* Defaults and generated expressions can name types absent from the columns. */
+static List *
+queue_expression_types(List *types, Relation rel)
 {
-	List	   *types = queue_column_types(NIL, desc);
+	TupleConstr *constr = RelationGetDescr(rel)->constr;
+	Relation	deps;
+	ScanKeyData key[2];
 
+	if (!constr || !constr->num_defval)
+		return types;
+
+	deps = table_open(DependRelationId, AccessShareLock);
+	ScanKeyInit(&key[0], Anum_pg_depend_classid, BTEqualStrategyNumber,
+				F_OIDEQ, ObjectIdGetDatum(AttrDefaultRelationId));
+	for (int i = 0; i < constr->num_defval; i++)
+	{
+		Oid			def = GetAttrDefaultOid(RelationGetRelid(rel), constr->defval[i].adnum);
+		SysScanDesc scan;
+		HeapTuple	tup;
+
+		ScanKeyInit(&key[1], Anum_pg_depend_objid, BTEqualStrategyNumber,
+					F_OIDEQ, ObjectIdGetDatum(def));
+		scan = systable_beginscan(deps, DependDependerIndexId, true, NULL, 2, key);
+		while (HeapTupleIsValid(tup = systable_getnext(scan)))
+		{
+			Form_pg_depend dep = (Form_pg_depend) GETSTRUCT(tup);
+
+			if (dep->refclassid == TypeRelationId)
+				types = list_append_unique_oid(types, dep->refobjid);
+		}
+		systable_endscan(scan);
+	}
+	table_close(deps, AccessShareLock);
+	return types;
+}
+
+typedef struct EnumType
+{
+	Oid			oid;
+	char	   *name;
+	char	   *sortkey;
+} EnumType;
+
+static int
+compare_enum_types(const ListCell *a, const ListCell *b)
+{
+	return strcmp(((EnumType *) lfirst(a))->sortkey,
+				  ((EnumType *) lfirst(b))->sortkey);
+}
+
+/* Keep the type traversal in sync with tools/schema.sql. */
+static List *
+column_enums(Relation rel)
+{
+	List	   *types = queue_column_types(NIL, RelationGetDescr(rel));
+	List	   *enums = NIL;
+
+	types = queue_expression_types(types, rel);
 	for (int i = 0; i < list_length(types); i++)
 	{
 		Oid			oid = list_nth_oid(types, i);
@@ -1033,6 +1087,10 @@ append_enum_signature(StringInfo sig, TupleDesc desc)
 			types = list_append_unique_oid(types, type->typbasetype);
 		else if (IsTrueArrayType(type))
 			types = list_append_unique_oid(types, type->typelem);
+		else if (type->typtype == TYPTYPE_RANGE)
+			types = list_append_unique_oid(types, get_range_subtype(oid));
+		else if (type->typtype == TYPTYPE_MULTIRANGE)
+			types = list_append_unique_oid(types, get_multirange_range(oid));
 		else if (type->typtype == TYPTYPE_COMPOSITE)
 		{
 			TupleDesc	fields = lookup_rowtype_tupdesc(oid, -1);
@@ -1044,17 +1102,44 @@ append_enum_signature(StringInfo sig, TupleDesc desc)
 		{
 			const char *schema = get_namespace_name(type->typnamespace);
 			const char *name = NameStr(type->typname);
-			Relation	catalog = table_open(EnumRelationId, AccessShareLock);
-			Relation	idx = index_open(EnumTypIdSortOrderIndexId, AccessShareLock);
+			EnumType   *item = palloc_object(EnumType);
+
+			item->oid = oid;
+			item->name = psprintf("E%d:%s%d:%s", pg_mbstrlen(schema), schema,
+								  pg_mbstrlen(name), name);
+			item->sortkey = pg_server_to_any(item->name, strlen(item->name), PG_UTF8);
+			enums = lappend(enums, item);
+		}
+		ReleaseSysCache(tup);
+	}
+	list_free(types);
+
+	/* pg_depend scan order, local OIDs and server encodings can all differ. */
+	list_sort(enums, compare_enum_types);
+	return enums;
+}
+
+/* Compare the same signature at registration and after a column change. */
+static void
+append_enum_signature(StringInfo sig, Relation rel, const char *expected)
+{
+	int			start = sig->len;
+	List	   *enums = column_enums(rel);
+
+	if (enums)
+	{
+		Relation	catalog = table_open(EnumRelationId, AccessShareLock);
+		Relation	idx = index_open(EnumTypIdSortOrderIndexId, AccessShareLock);
+
+		foreach_ptr(EnumType, item, enums)
+		{
 			ScanKeyData key;
 			SysScanDesc scan;
 			HeapTuple	row;
 
-			appendStringInfo(sig, "E%d:%s%d:%s", pg_mbstrlen(schema), schema,
-							 pg_mbstrlen(name), name);
-			/* As in enum_range(), use a single ordered catalog scan. */
+			appendStringInfoString(sig, item->name);
 			ScanKeyInit(&key, Anum_pg_enum_enumtypid, BTEqualStrategyNumber,
-						F_OIDEQ, ObjectIdGetDatum(oid));
+						F_OIDEQ, ObjectIdGetDatum(item->oid));
 			scan = systable_beginscan_ordered(catalog, idx, NULL, 1, &key);
 			while (HeapTupleIsValid(row = systable_getnext_ordered(scan, ForwardScanDirection)))
 			{
@@ -1063,12 +1148,18 @@ append_enum_signature(StringInfo sig, TupleDesc desc)
 				appendStringInfo(sig, "%d:%s", pg_mbstrlen(label), label);
 			}
 			systable_endscan_ordered(scan);
-			index_close(idx, AccessShareLock);
-			table_close(catalog, AccessShareLock);
 		}
-		ReleaseSysCache(tup);
+		index_close(idx, AccessShareLock);
+		table_close(catalog, AccessShareLock);
 	}
-	list_free(types);
+
+	if (expected && strcmp(expected, sig->data + start) != 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("subscriber table \"%s.%s\" enum definitions do not match publisher",
+						get_namespace_name(RelationGetNamespace(rel)),
+						RelationGetRelationName(rel)),
+				 errhint("Compare enum labels and their order, including nested types. Use matching pg_ddlsync builds.")));
 }
 
 /*
@@ -1130,15 +1221,7 @@ build_column_signature(Relation rel, const char *expected, bool byte_lengths)
 	}
 
 	/* Identical generated SQL can depend on different enum sort orders. */
-	i = sig.len;
-	append_enum_signature(&sig, desc);
-	if (expected && strcmp(expected + i, sig.data + i) != 0)
-		ereport(ERROR,
-				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-				 errmsg("subscriber table \"%s.%s\" enum definitions do not match publisher",
-						get_namespace_name(RelationGetNamespace(rel)),
-						RelationGetRelationName(rel)),
-				 errhint("Compare enum labels and their order, including nested types. Use matching pg_ddlsync builds.")));
+	append_enum_signature(&sig, rel, expected ? expected + sig.len : NULL);
 	return sig.data;
 
 layout_mismatch:
@@ -1858,6 +1941,36 @@ replay_heap_lockmode(Node *stmt)
 	return AccessExclusiveLock;
 }
 
+static Oid
+lock_replay_target(Oid registry, const DDLEvent *event, LOCKMODE lockmode)
+{
+	RangeVar   *target;
+	Oid			relid;
+	XLogRecPtr	lsn;
+
+	target = makeRangeVar(pstrdup(event->schema), pstrdup(event->table), -1);
+	relid = RangeVarGetRelid(target, lockmode, true);
+	if (!OidIsValid(relid))
+		ereport(ERROR,
+				(errcode(ERRCODE_UNDEFINED_TABLE),
+				 errmsg("table \"%s.%s\" does not exist on subscriber",
+						event->schema, event->table)));
+
+	if (!is_managed_relid(registry, relid))
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("table \"%s.%s\" is not registered in pg_ddlsync on subscriber",
+						event->schema, event->table)));
+
+	if (GetSubscriptionRelState(MySubscription->oid, relid, &lsn) != SUBREL_STATE_READY)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("table \"%s.%s\" is not in READY state on subscriber",
+						event->schema, event->table)));
+
+	return relid;
+}
+
 static void
 apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 			const char *op_name)
@@ -1972,13 +2085,22 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 			registry_remove_relid(relid);
 		}
 	}
+	else if (event->op == DDL_CHECK_ENUMS)
+	{
+		Oid			relid = lock_replay_target(registry, event, AccessShareLock);
+		Relation	subrel = table_open(relid, NoLock);
+		StringInfoData sig;
+
+		initStringInfo(&sig);
+		append_enum_signature(&sig, subrel, event->sql);
+		table_close(subrel, NoLock);
+		forward_pubs = relation_pubnames(relid, false);
+	}
 	else						/* DDL_DROP_TABLE or DDL_EXEC */
 	{
 		List	   *stmts = raw_parser(event->sql, RAW_PARSE_DEFAULT);
 		RawStmt    *raw;
-		RangeVar   *target;
 		Oid			relid;
-		XLogRecPtr	lsn;
 
 		if (list_length(stmts) != 1)
 			ereport(ERROR,
@@ -1986,26 +2108,7 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 					 errmsg("pg_ddlsync event must contain exactly one DDL command")));
 
 		raw = linitial_node(RawStmt, stmts);
-		target = makeRangeVar(pstrdup(event->schema), pstrdup(event->table), -1);
-		relid = RangeVarGetRelid(target, replay_heap_lockmode(raw->stmt), true);
-		if (!OidIsValid(relid))
-			ereport(ERROR,
-					(errcode(ERRCODE_UNDEFINED_TABLE),
-					 errmsg("table \"%s.%s\" does not exist on subscriber",
-							event->schema, event->table)));
-
-		if (!is_managed_relid(registry, relid))
-			ereport(ERROR,
-					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-					 errmsg("table \"%s.%s\" is not registered in pg_ddlsync on subscriber",
-							event->schema, event->table)));
-
-		if (GetSubscriptionRelState(MySubscription->oid, relid, &lsn) != SUBREL_STATE_READY)
-			ereport(ERROR,
-					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-					 errmsg("table \"%s.%s\" is not in READY state on subscriber",
-							event->schema, event->table)));
-
+		relid = lock_replay_target(registry, event, replay_heap_lockmode(raw->stmt));
 		forward_pubs = relation_pubnames(relid, false);
 		if (IsA(raw->stmt, AlterTableStmt))
 		{
@@ -3339,6 +3442,7 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 	List	   *attached_cons = NIL;
 	List	   *other_constraints = NIL;
 	StringInfo	type_sql = NULL;
+	bool		check_enums = false;
 	bool		has_ri = false;
 	ListCell   *lc;
 	SysScanDesc scan;
@@ -3528,6 +3632,7 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 				appendStringInfo(&sql, " DEFAULT %s",
 								 expr ? deparse_catalog_expr(expr, NULL) : "NULL");
 			}
+			check_enums = true;
 			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql.data);
 			if (inherited)
 				emit_event(channel, DDL_EXEC, schema, table, pubnames,
@@ -3546,6 +3651,7 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 			char	   *exprstr = generation_expression(rel, attnum);
 			char	   *sql;
 
+			check_enums = true;
 			sql = psprintf("ALTER TABLE ONLY %s.%s ALTER COLUMN %s SET EXPRESSION AS (%s)",
 						   quote_identifier(schema),
 						   quote_identifier(table),
@@ -3601,6 +3707,7 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 			/* SET DEFAULT NULL can leave no pg_attrdef row. */
 			if (!expr && str_list_member(dropped_defaults, cmd->name))
 				continue;
+			check_enums = true;
 			sql = format_default_change(schema, table, cmd->name, expr);
 			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
 		}
@@ -3634,6 +3741,18 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 		char	   *sql = build_replica_identity_sql(rel, schema, table);
 
 		emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+	}
+
+	/* One check against the final layout, in the same transaction as all
+	 * subcommands. An incompatible target rolls back the entire rewrite. */
+	if (pubnames && (check_enums || type_sql))
+	{
+		StringInfoData sig;
+
+		initStringInfo(&sig);
+		append_enum_signature(&sig, rel, NULL);
+		if (sig.len)
+			emit_event(channel, DDL_CHECK_ENUMS, schema, table, pubnames, sig.data);
 	}
 }
 
