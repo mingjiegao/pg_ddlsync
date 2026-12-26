@@ -920,34 +920,89 @@ is_oid_alias(Oid type)
 	return type != INT4OID && type != OIDOID && IsBinaryCoercible(type, OIDOID);
 }
 
+/* ruleutils prints implicit reference casts explicitly on replay. */
+static Node *
+reference_input(Node *node)
+{
+	/* Also expose numbers coerced to the list's common reg* type. */
+	while (IsA(node, RelabelType))
+		node = (Node *) castNode(RelabelType, node)->arg;
+	if (IsA(node, ArrayCoerceExpr) && exprType(node) == OIDARRAYOID)
+		return (Node *) castNode(ArrayCoerceExpr, node)->arg;
+	return node;
+}
+
+static bool
+is_reference_array(Oid type)
+{
+	Oid			element = get_base_element_type(type);
+
+	return OidIsValid(element) && is_oid_alias(element);
+}
+
+/* Both operators and direct function calls can order array elements. */
+static bool
+orders_reference_array(Oid fn, List *args)
+{
+	switch (fn)
+	{
+		case F_ARRAY_LT:
+		case F_ARRAY_LE:
+		case F_ARRAY_GT:
+		case F_ARRAY_GE:
+		case F_BTARRAYCMP:
+		case F_ARRAY_LARGER:
+		case F_ARRAY_SMALLER:
+		case F_ARRAY_SORT_ANYARRAY:
+		case F_ARRAY_SORT_ANYARRAY_BOOL:
+		case F_ARRAY_SORT_ANYARRAY_BOOL_BOOL:
+			return is_reference_array(exprType(linitial(args)));
+		default:
+			return false;
+	}
+}
+
 /*
  * Logical apply does not supply tableoid while computing stored columns.
- * OID aliases such as regclass resolve by name on each node. Materializing
- * their numeric value in a rewrite can silently produce different rows.
+ * OID aliases resolve by name on each node. Their numeric values and order
+ * can differ even when the references themselves compare equal.
  */
 static bool
 contains_local_oid(Node *node, void *context)
 {
 	Node	   *arg = NULL;
+	List	   *args = NIL;
+	Oid			fn = InvalidOid;
 
 	if (node == NULL)
 		return false;
 	if (IsA(node, Var))
 		return castNode(Var, node)->varattno == TableOidAttributeNumber;
-	if (IsA(node, OpExpr) || IsA(node, DistinctExpr))
+	if (IsA(node, MinMaxExpr) &&
+		(is_oid_alias(exprType(node)) || is_reference_array(exprType(node))))
+		return true;
+
+	/* NULLIF returns oid. Only a direct null test discards that value. */
+	if (IsA(node, NullTest) && IsA(castNode(NullTest, node)->arg, NullIfExpr))
 	{
-		/* DistinctExpr uses the OpExpr layout with a different node tag. */
+		NullIfExpr *op = castNode(NullIfExpr, castNode(NullTest, node)->arg);
+
+		fn = op->opfuncid;
+		args = op->args;
+	}
+	else if (IsA(node, OpExpr) || IsA(node, DistinctExpr))
+	{
 		OpExpr    *op = (OpExpr *) node;
 
-		/* Reference equality uses implicit oid casts on both sides. */
-		if (op->opfuncid == F_OIDEQ || op->opfuncid == F_OIDNE)
-		{
-			Node	   *left = strip_implicit_coercions(linitial(op->args));
-			Node	   *right = strip_implicit_coercions(lsecond(op->args));
+		fn = op->opfuncid;
+		args = op->args;
+	}
+	else if (IsA(node, ScalarArrayOpExpr))
+	{
+		ScalarArrayOpExpr *op = castNode(ScalarArrayOpExpr, node);
 
-			if (exprType(left) == exprType(right) && is_oid_alias(exprType(left)))
-				return contains_local_oid(left, context) || contains_local_oid(right, context);
-		}
+		fn = op->opfuncid;
+		args = op->args;
 	}
 	else if (IsA(node, CoerceToDomain) || IsA(node, RelabelType))
 	{
@@ -958,8 +1013,52 @@ contains_local_oid(Node *node, void *context)
 				? (Node *) castNode(CoerceToDomain, node)->arg
 				: (Node *) castNode(RelabelType, node)->arg;
 	}
-	else if (IsA(node, FuncExpr) && castNode(FuncExpr, node)->funcid == F_INT8_OID)
-		arg = linitial(castNode(FuncExpr, node)->args);
+	else if (IsA(node, FuncExpr))
+	{
+		FuncExpr   *func = castNode(FuncExpr, node);
+
+		fn = func->funcid;
+		args = func->args;
+		if (fn == F_INT8_OID)
+			arg = linitial(args);
+	}
+
+	if (orders_reference_array(fn, args))
+		return true;
+	if (fn == F_OIDEQ || fn == F_OIDNE)
+	{
+		bool		array = IsA(node, ScalarArrayOpExpr);
+		Node	   *left = reference_input(linitial(args));
+		Node	   *right = reference_input(lsecond(args));
+		Oid			type = exprType(left);
+
+		if (is_oid_alias(type))
+		{
+			if (array && IsA(right, ArrayExpr))
+			{
+				/* Reparsed oid[] literals can carry the cast on each element. */
+				ListCell   *lc;
+
+				foreach(lc, castNode(ArrayExpr, right)->elements)
+				{
+					Node	   *elem = reference_input(lfirst(lc));
+
+					if (exprType(elem) != type || contains_local_oid(elem, context))
+						return true;
+				}
+				/*
+				 * ruleutils prints the array cast, but reparsing pushes it
+				 * down to each element. Omit that redundant cast in the
+				 * private tree used for the generated expression signature.
+				 */
+				if (context && *((bool *) context))
+					lsecond(args) = right;
+				return contains_local_oid(left, context);
+			}
+			if (type == (array ? get_base_element_type(exprType(right)) : exprType(right)))
+				return contains_local_oid(left, context) || contains_local_oid(right, context);
+		}
+	}
 
 	if (arg && is_oid_alias(exprType(arg)))
 		return true;
@@ -1023,9 +1122,9 @@ check_published_index(Oid idxoid, const char *schema, const char *table)
 }
 
 static void
-check_local_oid(Relation rel, Form_pg_attribute att, Node *expr)
+check_local_oid(Relation rel, Form_pg_attribute att, Node *expr, bool deparse)
 {
-	if (contains_local_oid(expr, NULL) &&
+	if (contains_local_oid(expr, &deparse) &&
 		(att->attgenerated == ATTRIBUTE_GENERATED_STORED || !relation_is_empty(rel)))
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -1095,7 +1194,7 @@ generation_expression(Relation rel, AttrNumber attnum, List *pending_indexes)
 	if (expr == NULL)
 		elog(ERROR, "missing generation expression for attribute %d", attnum);
 	if (att->attgenerated == ATTRIBUTE_GENERATED_STORED)
-		check_local_oid(rel, att, expr);
+		check_local_oid(rel, att, expr, true);
 	check_early_index_refs(expr, pending_indexes);
 	return deparse_catalog_expr(expr, rel);
 }
@@ -3701,7 +3800,7 @@ check_column_rewrite(Relation rel, TupleDesc old_desc, Form_pg_attribute att)
 
 	/* An existing stored column can itself be converted to a numeric type. */
 	if (!att->attgenerated || att->attnum <= old_desc->natts)
-		check_local_oid(rel, att, expr);
+		check_local_oid(rel, att, expr, false);
 	if (expr != NULL && contain_mutable_functions_after_planning((Expr *) expr) &&
 		!relation_is_empty(rel))
 		ereport(ERROR,
