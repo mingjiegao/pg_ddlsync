@@ -47,12 +47,12 @@ Use a bounded wait for a specific result. For absence checks, first observe a la
 
 | ID | Priority | Starting point and user action | Run | Expected result |
 | --- | --- | --- | --- | --- |
-| START-01 | P0 | Follow the README on two fresh databases, from installation through both renames. | base | **Sync**. Query `app.vip_orders` by ID. Prices are 100 and 300, discounts are 10 and 50, and the item index exists. No user-created triggers are needed. |
+| START-01 | P0 | Follow the README on two fresh databases, from installation through both renames. | base | **Sync**. Use a bounded subscriber-side wait for the registered `app.vip_orders` and both rows. Prices are 100 and 300, discounts are 10 and 50, and the item index exists. No user-created triggers are needed. |
 | START-02 | P1 | Check readiness before the first registration with one missing prerequisite. | preload, logical-wal, sender, activity-tracking | **Check**. Identify the missing prerequisite, correct it, restart where required and complete START-01. |
 | START-03 | P0 | Add the extension to a database that already publishes business tables. | explicit, schema, all-with-exclusions | **Check**. Business membership, exclusions and options survive. Business publications do not expose extension tables. Existing writes still arrive. |
 | START-04 | P1 | Install where an unrelated publication already uses `p_ddl`. | base | **Reject**. Preserve the original publication and its members. Resolve the name conflict and retry. |
 | START-05 | P0 | Attach DDL replication to a running data subscription with streaming off and default refresh. | add-publication, set-publication | **Sync**. Previously copied rows stay unique. After registration a new column and its first value arrive together. |
-| START-06 | P0 | Attempt an incompatible subscription setup. | attach-without-refresh, streaming-on, two-phase-on, second-incoming-ddl | **Reject**. Preserve any working subscription. Retry with one compatible subscription and verify an actual migration. |
+| START-06 | P0 | Attempt an incompatible subscription setup, including attaching a two-phase stream with a prepared payment or replacing a disabled channel. | attach-without-refresh, streaming-on, two-phase-on, second-incoming-ddl, two-phase-attach, disabled-channel | **Reject**. Preserve the existing subscription, its origin and any prepared work. After normal transaction completion or planned retirement, retry with one compatible subscription and verify an actual migration. |
 
 ### Decide how to enroll a table
 
