@@ -8,7 +8,7 @@ use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More ();
 
-our @EXPORT_OK = qw(node subscribe wait_ready check_payment failover_standby);
+our @EXPORT_OK = qw(node subscribe wait_ready wait_channel check_payment failover_standby);
 
 sub node
 {
@@ -74,6 +74,19 @@ SELECT NOT EXISTS (SELECT FROM pg_subscription_rel r
 JOIN pg_subscription s ON s.oid = r.srsubid
 WHERE s.subname = '$name' AND r.srsubstate <> 'r')})
 	  or die "initial sync on $name did not reach READY";
+}
+
+# After ADD/SET PUBLICATION, the previous sender may still report catch-up.
+sub wait_channel
+{
+	my ($pub, $sub, $name) = @_;
+	wait_ready($pub, $sub, $name);
+	$pub->poll_query_until('postgres', qq{
+SELECT EXISTS (
+    SELECT FROM pg_stat_replication r JOIN pg_stat_activity a USING (pid)
+    WHERE r.application_name = '$name' AND r.state = 'streaming'
+      AND a.query LIKE '%"p_ddl"%')})
+	  or die "the new sender on $name did not start streaming p_ddl";
 }
 
 # The caller commits a unique payment after each migration. A disabled

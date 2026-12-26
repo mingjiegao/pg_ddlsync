@@ -2,7 +2,7 @@
 
 use strict;
 use warnings FATAL => 'all';
-use t::DDLSync qw(node subscribe);
+use t::DDLSync qw(node subscribe wait_channel);
 use Test::More;
 
 my $table = 'CREATE TABLE orders (id int PRIMARY KEY)';
@@ -35,11 +35,7 @@ my $registered = q{SELECT count(*) FROM ddlsync.managed_tables
     WHERE relid = 'orders'::regclass};
 is($c->safe_psql('postgres', $registered), '0', 'a missed registration needs a refresh');
 $c->safe_psql('postgres', 'ALTER SUBSCRIPTION bc ADD PUBLICATION p_ddl');
-$c->wait_for_subscription_sync($b, 'bc');
-$b->poll_query_until('postgres', q{
-SELECT query LIKE '%p_ddl%' FROM pg_stat_activity
-WHERE backend_type = 'walsender' AND application_name = 'bc'})
-  or die 'second hop did not restart';
+wait_channel($b, $c, 'bc');
 is($b->safe_psql('postgres', $check), 't', 'ROUTE-09.covered-relay corrected second hop is covered');
 my $refresh = q{SELECT ddlsync.refresh_table('orders')};
 $a->safe_psql('postgres', $refresh);
