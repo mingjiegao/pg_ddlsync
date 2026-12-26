@@ -28,7 +28,7 @@ PG_DDLSYNC_SCALE=full PG_TEST_TIMEOUT_DEFAULT=1800 \
   make -C contrib/pg_ddlsync check PROVE_TESTS=t/092_scale.pl
 ```
 
-The smoke run uses 20 tables. The full run creates 10,000 tables on each node, each with a primary key, two secondary indexes and 64 integer data columns. Every table receives one historical row, a new column with its own constant default, and a second row with an explicit override. Check all fields, registrations, valid index counts, defaults and apply errors. The test reports writer time, additional catch-up time and database sizes. Record the PostgreSQL build, hardware and available disk space when comparing runs. Allow room for WAL, logs and temporary files beyond the database sizes.
+The smoke run uses 20 tables and runs by default with `PG_DDLSYNC_LOAD=1`. The full run creates 10,000 tables on each node, each with a primary key, two secondary indexes and 64 integer data columns. Every table receives one historical row, a new column with its own constant default, and a second row with an explicit override. Check all fields, registrations, valid index counts, defaults and apply errors. The test reports writer time, additional catch-up time and database sizes. Record the PostgreSQL build, hardware and available disk space when comparing runs. Allow room for WAL, logs and temporary files beyond the database sizes.
 
 Both modes require an explicit `PG_DDLSYNC_SCALE` setting. Routine CI and `PG_DDLSYNC_LOAD=1` alone skip this workload.
 
@@ -44,7 +44,7 @@ Use a dedicated host with enough headroom for a slow subscriber's retained WAL. 
 
 ## Upgrade rehearsal
 
-For an automated same-major binary replacement test, set `PG_DDLSYNC_PREVIOUS_INSTALL` to an absolute installation prefix containing a compatible previous PostgreSQL 19 build, its pg_ddlsync binary and the same 1.0 SQL catalog layout. Use matching build options and block sizes.
+CI installs pg_ddlsync 1.1.0 on the same PostgreSQL build in a separate prefix. To run the same-major binary replacement test locally, set `PG_DDLSYNC_PREVIOUS_INSTALL` to an absolute installation prefix containing a compatible previous PostgreSQL 19 build, its pg_ddlsync binary and the same 1.0 SQL catalog layout. Use matching build options and block sizes.
 
 ```sh
 PG_DDLSYNC_PREVIOUS_INSTALL=/path/to/previous/install \

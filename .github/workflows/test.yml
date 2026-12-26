@@ -30,6 +30,13 @@ jobs:
           path: postgres/contrib/pg_ddlsync
           persist-credentials: false
 
+      - name: Check out the previous release for the upgrade test
+        uses: actions/checkout@v6
+        with:
+          ref: e8a38480d47a22e603f7dbf8e1e0c28e28f36e2a # v1.1.0
+          path: previous
+          persist-credentials: false
+
       - name: Install build and test dependencies
         run: |
           sudo apt-get update
@@ -39,14 +46,20 @@ jobs:
       - name: Build PostgreSQL 19
         working-directory: postgres
         run: |
-          ./configure --enable-cassert --enable-tap-tests --with-libxml --without-readline --with-icu
+          ./configure --prefix="$RUNNER_TEMP/previous" --enable-cassert --enable-tap-tests --with-libxml --without-readline --with-icu
           make -j"$(nproc)"
+
+      - name: Install the previous release with the same PostgreSQL build
+        run: |
+          make -s -C postgres -j"$(nproc)" install
+          make -s -C previous PG_CONFIG="$RUNNER_TEMP/previous/bin/pg_config" install
+          echo "PG_DDLSYNC_PREVIOUS_INSTALL=$RUNNER_TEMP/previous" >> "$GITHUB_ENV"
 
       - name: Run SQL regression and TAP tests
         working-directory: postgres
         run: make -j"$(nproc)" -C contrib/pg_ddlsync check
 
-      - name: Check all case IDs against the test matrix
+      - name: Check case IDs and required observations against the test matrix
         working-directory: postgres/contrib/pg_ddlsync
         run: perl tools/check_matrix.pl
 

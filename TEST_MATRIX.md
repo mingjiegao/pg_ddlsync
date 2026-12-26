@@ -376,6 +376,7 @@ Use the [operations guide](docs/operations.md) as the operator's playbook. After
 | LOAD-02 | P2 | Insert 100,000 rows → add a column → insert another 100,000 in the same transaction. | commit, rollback | **Sync** both row shapes or **Undo** everything. Compare keys and values for both batches. |
 | LOAD-03 | P2 | Run 20,000 single-row transactions from eight clients during migrations. | fan-out, cascade | Compare committed keys, values, indexes and errors at each destination. Record writer latency and time to catch up after writes stop. |
 | LOAD-04 | P2 | Run four writers during repeated default changes and index rebuilds. Pause one subscriber, observe a payment on a live subscriber, then resume the paused one. | soak | **Sync** the backlog and final payment. Verify every increment, row, registration, column, default and index. Check for apply errors and missing updates. Record latency, WAL, storage, I/O and catch-up times. |
+| LOAD-05 | P2 | Register 20 tables with 64 data columns each, one historical row and three indexes per table. Add a non-null column and insert a second row. | source, sink, errors | **Sync** all definitions, valid indexes, defaults and both complete rows, with zero apply or table synchronization errors. Use `PG_DDLSYNC_SCALE=full` for 10,000 tables. |
 
 ## Case examples
 
@@ -423,7 +424,7 @@ Verify that B also defines `DEFAULT 10` and `NOT NULL`. A row sent with 10 does 
 
 ## Checking routine coverage
 
-CI checks all three priorities, using the short P2 workloads. For a routine local check after a successful `make check`, run `perl tools/check_matrix.pl` from the extension directory. For a separate build tree, pass its `tmp_check/log` directory as the argument. The command compares P0 and P1 IDs with passing TAP descriptions. It reports missing IDs and unknown names. The full matrix requires PostgreSQL built with libxml and ICU, plus installed `en_US.UTF-8` and `de_DE.UTF-8` locales. TAP skips cases whose prerequisites are missing and the checker reports their IDs.
+CI checks all three priorities, using the short P2 workloads. It also runs the [binary upgrade rehearsal](docs/validation.md#upgrade-rehearsal) from 1.1.0. That rehearsal needs a separate installation and is reported independently of matrix counts. For a routine local check after a successful `make check`, run `perl tools/check_matrix.pl` from the extension directory. For a separate build tree, pass its `tmp_check/log` directory as the argument. The command compares P0 and P1 IDs with passing TAP descriptions. It reports missing IDs and unknown names. The full matrix requires PostgreSQL built with libxml and ICU, plus installed `en_US.UTF-8` and `de_DE.UTF-8` locales. TAP skips cases whose prerequisites are missing and the checker reports their IDs.
 
 To include P2 as in CI, use the following commands from the PostgreSQL source root. The load suite reports timings in the TAP log. Compare results on equivalent machines. There is no fixed latency threshold.
 
