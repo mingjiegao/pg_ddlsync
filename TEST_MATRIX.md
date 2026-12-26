@@ -194,6 +194,7 @@ These cases use the same PostgreSQL revision as CI. Review the [CREATE TABLE][cr
 | BOUND-03 | P1 | Move a table and its index to a publisher-only tablespace, then move all objects back with NOWAIT. | single, all | **Local**. Verify both placements, no channel event and the next rename and write. |
 | BOUND-04 | P0 | Drop a shared dependency with CASCADE. Repeat on the subscriber and recover from a failed drop in the same session. | domain, enum, generated, default, check, index, collation, owner, subscriber, rollback | **Reject** indirect changes. Preserve all dependents, allow unrelated drops and replicate the next migration and writes. |
 | BOUND-05 | P1 | Remove two children in succession and register the former parent. Try to add a child again. | remaining, detached, relink | **Reject** registration while any child remains. **Sync** DDL and writes immediately after the last link is gone. Reject a new link. |
+| BOUND-06 | P0 | Drop another table's serial column or unique constraint with CASCADE when a registered default references its sequence or index. | column, key, target, local | **Reject** indirect changes on both nodes. Preserve defaults and subsequent writes. **Local** when all affected objects are unmanaged. |
 
 [create]: https://github.com/postgres/postgres/blob/6c0cd5f849a3c4203fb9773aa641c76403fdfb38/doc/src/sgml/ref/create_table.sgml
 [ctas]: https://github.com/postgres/postgres/blob/6c0cd5f849a3c4203fb9773aa641c76403fdfb38/doc/src/sgml/ref/create_table_as.sgml

@@ -4418,6 +4418,12 @@ guard_cascade(ObjectAccessType access, Oid classid, Oid objid,
 static bool
 is_cascading_drop(Node *stmt)
 {
+	if (IsA(stmt, AlterTableStmt))
+	{
+		foreach_node(AlterTableCmd, cmd, castNode(AlterTableStmt, stmt)->cmds)
+			if (cmd->behavior == DROP_CASCADE)
+				return true;
+	}
 	if (IsA(stmt, DropOwnedStmt))
 		return castNode(DropOwnedStmt, stmt)->behavior == DROP_CASCADE;
 	if (IsA(stmt, DropStmt))
@@ -4901,7 +4907,7 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 		}
 	}
 
-	/* Install the object hook only while core processes DROP CASCADE. */
+	/* Install the object hook only while core processes cascading drops. */
 	if (cmd.stmt && !cascade_command && is_cascading_drop(cmd.stmt))
 	{
 		cascade_command = &cmd;
