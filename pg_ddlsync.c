@@ -2736,6 +2736,16 @@ send_registration(Oid relid, bool refresh)
 				 errhint("Add the table to a publication and ensure subscribers are ready before calling ddlsync.register_table().")));
 
 	validate_managed_table(rel);
+	/* Bootstrap would turn an invalid index into a valid one on replay. */
+	foreach_oid(idxoid, RelationGetIndexList(rel))
+	{
+		if (!get_index_isvalid(idxoid))
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("invalid index \"%s\" on table \"%s.%s\"",
+							get_rel_name(idxoid), schema, table),
+					 errhint("Rebuild or drop the index before registering or refreshing the table.")));
+	}
 	if (ddlsync_require_ready_slot)
 		check_replication_streams(pubs, true, NIL, NULL);
 

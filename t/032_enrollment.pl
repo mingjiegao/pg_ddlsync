@@ -145,6 +145,31 @@ SELECT to_regclass('app.$table') IS NULL, (SELECT id FROM app.sold),
 	$_->safe_psql('postgres', "DROP TABLE other.$table") for ($pub, $sub);
 }
 
+# A failed concurrent build leaves an invalid index. Recreating its SQL
+# during bootstrap would enforce uniqueness only on the subscriber.
+$pub->safe_psql('postgres', q{
+CREATE TABLE products (id int PRIMARY KEY, code int);
+INSERT INTO products VALUES (1,7),(2,7)});
+my ($rc, undef, $err) = $pub->psql('postgres',
+	'CREATE UNIQUE INDEX CONCURRENTLY code_key ON products(code)');
+like($err, qr/could not create unique index/, 'duplicate codes prevent the concurrent build');
+$pub->safe_psql('postgres', 'TRUNCATE products; ALTER PUBLICATION p_biz ADD TABLE products');
+is($pub->safe_psql('postgres', q{
+SELECT indisvalid FROM pg_index WHERE indexrelid='code_key'::regclass}),
+	'f', 'the invalid index survives on the empty table');
+my $register = "SELECT ddlsync.register_table('products')";
+($rc, undef, $err) = $pub->psql('postgres', $register);
+ok($rc && $err =~ /invalid index "code_key" on table "public.products"/,
+	'JOIN-13.invalid-index registration names the invalid index') or BAIL_OUT($err);
+is($pub->safe_psql('postgres', q{
+SELECT (SELECT count(*) FROM ddlsync.managed_tables WHERE relid='products'::regclass),
+       (SELECT count(*) FROM ddlsync.ddl_channel WHERE table_name='products')}),
+	'0|0', 'no registration or channel event survives');
+$pub->safe_psql('postgres', "DROP INDEX code_key; $register; INSERT INTO products VALUES (1,7),(2,7)");
+$pub->wait_for_catchup('enroll');
+is($sub->safe_psql('postgres', 'SELECT * FROM products ORDER BY id'), "1|7\n2|7",
+	'after cleanup both rows with the same code arrive');
+
 $sub->stop;
 $pub->stop;
 done_testing();

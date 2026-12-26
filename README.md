@@ -266,6 +266,8 @@ Register a standalone heap table. A table created with `CREATE TABLE ... OF` has
 
 `DROP ... CASCADE` cannot remove a registered column, default, constraint or index indirectly. This also applies to an unregistered table's column or constraint if dropping it would remove a registered default. Drop or replace the dependent objects explicitly on the publisher first. Wait for subscribers to catch up before removing the shared type or function on each node.
 
+Registration and refresh reject invalid publisher indexes. A failed concurrent build can leave one behind. Rebuild it or remove it before retrying. Replaying its definition would create a valid index on the subscriber and could enforce uniqueness there alone.
+
 Registration copies logical definitions. Physical placement and tuning, including table and constraint-index fill factors, can differ on each node. Moving a table or an index to another tablespace stays local.
 
 Use `ADD CONSTRAINT ... UNIQUE USING INDEX` or `PRIMARY KEY USING INDEX` to attach an existing unique index on both nodes. A multi-action `ALTER TABLE` can also reuse the name of a constraint removed by `DROP COLUMN`. Related type changes replay together before new generated columns, in either input order.

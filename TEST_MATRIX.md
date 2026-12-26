@@ -72,6 +72,7 @@ Assume a healthy subscription. For a missing or unmapped target, start the subsc
 | JOIN-10 | P0 | Both encodings represent `café`. Use that column in a generated expression. | utf8-latin1-new, latin1-utf8-new, utf8-latin1-existing, latin1-utf8-existing, utf8-utf8-existing | Register a missing empty target or a ready populated one. **Sync** preserves the identifier, formula, computed values and next write. |
 | JOIN-11 | P1 | A user tries to register from a subscriber or enroll an already registered table | subscriber, duplicate | **Reject**. Preserve the existing registration set and timestamps. Use `refresh_table` for a new destination. |
 | JOIN-12 | P0 | Native copy is still in progress while A updates an old row and inserts another. | during-copy, after-copy | Attempt registration with a short lock timeout during COPY. **Reject** without registering on either node. Wait for READY, compare both rows and retry. **Sync** one registration, a new column and a fresh write. |
+| JOIN-13 | P0 | A failed concurrent unique index build leaves an invalid index on an empty source table. | invalid-index | **Reject** registration with the index name and no event. Remove the invalid index and retry. **Sync** two rows with the same indexed value. |
 
 ## Schema changes
 
