@@ -70,10 +70,13 @@ for my $file (grep { /^regress_log_\d+/ } readdir $dir)
 		next unless /^(?:\[[^]]+\]\([^)]+\))?\s*ok \d+ - (.*)/;
 		my $label = $1;
 		next if $label =~ /#\s*(?:SKIP|TODO)\b/i;
-		while ($label =~ /\b([A-Z]+-\d+\.[a-z0-9-]+)(\@[a-z0-9-]+)?\b/g)
+		my $named = 0;
+		while ($label =~ /\b([A-Z]+-\d+\.[a-z0-9-]+)\b(\@\S*)?/g)
 		{
 			$seen{$1} = 1;
-			$seen{"$1$2"}++ if defined $2;
+			next unless defined $2;
+			die "$file: multiple observations on one assertion: $label\n" if $named++;
+			$seen{"$1$2"}++;
 		}
 	}
 	close $log;

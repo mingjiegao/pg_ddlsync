@@ -30,7 +30,7 @@ sub check
 	my ($out, $err);
 	my $ok = run [$^X, "$root/tools/check_matrix.pl", '.'], '>', \$out, '2>', \$err;
 	is($ok ? 1 : 0, $expected ? 0 : 1, $name) or diag($out, $err);
-	like($out, $expected, "$name diagnostic") if $expected;
+	like($out . $err, $expected, "$name diagnostic") if $expected;
 }
 
 local $ENV{PG_DDLSYNC_LOAD} = 0;
@@ -42,6 +42,8 @@ for my $line ('ok 2 - SAMPLE-01.base', 'not ok 2 - SAMPLE-01.base@sub',
 {
 	check($line, qr/Missing observations: SAMPLE-01\.base\@sub/, "incomplete example " . ++$example);
 }
+check("$sub.unknown", qr/Unknown IDs/, 'unknown observation suffix');
+check("$sub SAMPLE-01.base\@pub", qr/multiple observations/, 'two observations on one assertion');
 check("$sub\nok 3 - SAMPLE-01.base\@sub", qr/Duplicate observations/, 'duplicate');
 check("$sub\nok 3 - SAMPLE-01.base\@other", qr/Unknown IDs/, 'unexpected check');
 $ENV{PG_DDLSYNC_LOAD} = 1;

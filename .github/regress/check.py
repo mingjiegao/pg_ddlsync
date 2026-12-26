@@ -91,9 +91,14 @@ def collect(files, parsed, builtins, names):
                 if key == "variant" and variants:
                     variants[-1] = item
                 if key == "type":
-                    key = "array" if item.endswith("[]") else "scalar"
-                    if item.removesuffix("[]") not in builtins:
+                    item, _, dimensions = item.rpartition(":")
+                    if item not in builtins:
                         continue
+                    key = "scalar"
+                    if dimensions != "0":
+                        key = "array"
+                        item += "[]"
+                        shapes["dimensions"].setdefault(dimensions, source)
                 shapes[key].setdefault(item, source)
             if len(order) > 1:
                 shapes["combined"].setdefault(tuple(sorted(set(order))), source)

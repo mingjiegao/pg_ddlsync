@@ -433,7 +433,7 @@ PG_DDLSYNC_LOAD=1 make -C contrib/pg_ddlsync check
 (cd contrib/pg_ddlsync && PG_DDLSYNC_LOAD=1 perl tools/check_matrix.pl)
 ```
 
-For rows listing names in **Checks**, each passing TAP description names a specific observation as `ID.key@check`, for example `INDEX-10.swap@delete-sub`. The checker rejects missing, duplicate or unknown checks. A skipped assertion cannot satisfy a check. For other rows, the checker counts each ID once even when several assertions share it. Review those assertions against the expected result. A matching label alone cannot establish that the test checks the right result.
+For rows listing names in **Checks**, each passing TAP description names a specific observation as `ID.key@check`, for example `INDEX-10.swap@delete-sub`. Each observation must have its own assertion. The checker rejects missing, duplicate or unknown checks. A skipped assertion cannot satisfy a check. For other rows, the checker counts each ID once even when several assertions share it. Review those assertions against the expected result. A matching label alone cannot establish that the test checks the right result.
 
 ### Sustained writes and delayed delivery
 

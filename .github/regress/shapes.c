@@ -18,10 +18,8 @@ column_type(StringInfo out, ColumnDef *col)
 	if (parts == 0 ||
 		(parts > 1 && strcmp(strVal(list_nth(type->names, parts - 2)), "pg_catalog") != 0))
 		return;
-	appendStringInfo(out, " type=%s%s", strVal(llast(type->names)),
-					 type->arrayBounds ? "[]" : "");
-	if (type->arrayBounds)
-		appendStringInfo(out, " dimensions=%d", list_length(type->arrayBounds));
+	appendStringInfo(out, " type=%s:%d", strVal(llast(type->names)),
+					 list_length(type->arrayBounds));
 }
 
 Datum
