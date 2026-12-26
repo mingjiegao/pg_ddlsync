@@ -1701,6 +1701,16 @@ validate_managed_table(Relation rel)
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("zero-column tables are not supported by pg_ddlsync")));
 
+	foreach_oid(seqid, getOwnedSequences(relid))
+	{
+		if (get_rel_persistence(seqid) != RELPERSISTENCE_PERMANENT)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("unlogged sequence \"%s\" owned by table \"%s.%s\" is not supported by pg_ddlsync",
+							get_rel_name(seqid), schema, table),
+					 errhint("Use ALTER SEQUENCE ... SET LOGGED before registration.")));
+	}
+
 	scan = begin_constraint_scan(relid);
 	while (HeapTupleIsValid(tup = systable_getnext(scan)))
 	{
@@ -4195,6 +4205,52 @@ check_inheritance_peers(DDLCommand *cmd)
 	}
 }
 
+/*
+ * An owned sequence is part of the table definition. Independent sequence
+ * DDL would leave later defaults or name reuse pointing at different objects.
+ */
+static void
+check_sequence_table(DDLCommand *cmd, Oid relid)
+{
+	if (capture_target(cmd, relid))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot change a sequence independently of pg_ddlsync registered table \"%s.%s\"",
+						get_namespace_name(get_rel_namespace(relid)), get_rel_name(relid)),
+				 errhint("Use ALTER TABLE for identity options. Make other structural sequence changes before registration.")));
+}
+
+static void
+check_sequence_owner(DDLCommand *cmd, Oid seqid)
+{
+	Oid			owner;
+	int32		attnum;
+
+	if (OidIsValid(seqid) && get_rel_relkind(seqid) == RELKIND_SEQUENCE &&
+		(sequenceIsOwned(seqid, DEPENDENCY_AUTO, &owner, &attnum) ||
+		 sequenceIsOwned(seqid, DEPENDENCY_INTERNAL, &owner, &attnum)))
+	{
+		LockRelationOid(owner, AccessShareLock);
+		check_sequence_table(cmd, owner);
+	}
+}
+
+/* OWNED BY can also introduce a link from a previously unrelated sequence. */
+static void
+check_owned_by(DDLCommand *cmd, List *options)
+{
+	DefElem    *opt = find_defelem(options, "owned_by");
+	List	   *names = opt ? castNode(List, opt->arg) : NIL;
+
+	if (list_length(names) > 1)
+	{
+		List	   *relname = list_copy_head(names, list_length(names) - 1);
+		RangeVar   *table = makeRangeVarFromNameList(relname);
+
+		check_sequence_table(cmd, RangeVarGetRelid(table, AccessShareLock, true));
+	}
+}
+
 static void
 prepare_alter_table(DDLCommand *cmd, AlterTableStmt *alter)
 {
@@ -4205,6 +4261,14 @@ prepare_alter_table(DDLCommand *cmd, AlterTableStmt *alter)
 
 	if (!OidIsValid(relid))
 		return;
+	/* Both ALTER SEQUENCE and ALTER TABLE accept SET UNLOGGED. */
+	if (get_rel_relkind(relid) == RELKIND_SEQUENCE)
+	{
+		foreach_node(AlterTableCmd, subcmd, alter->cmds)
+			if (subcmd->subtype == AT_SetUnLogged)
+				check_sequence_owner(cmd, relid);
+		return;
+	}
 	if (!capture_target(cmd, relid))
 	{
 		if (alter->objtype != OBJECT_TABLE && alter->objtype != OBJECT_FOREIGN_TABLE)
@@ -4391,52 +4455,6 @@ check_publication_routes(DDLCommand *cmd)
 		/* A subscriber can drop the surviving publication before we commit. */
 		if (slots)
 			remember_route(retained, slots, false);
-	}
-}
-
-/*
- * An owned sequence is part of the table definition. Independent sequence
- * DDL would leave later defaults or name reuse pointing at different objects.
- */
-static void
-check_sequence_table(DDLCommand *cmd, Oid relid)
-{
-	if (capture_target(cmd, relid))
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("cannot change a sequence independently of pg_ddlsync registered table \"%s.%s\"",
-						get_namespace_name(get_rel_namespace(relid)), get_rel_name(relid)),
-				 errhint("Use ALTER TABLE for identity options. Make other structural sequence changes before registration.")));
-}
-
-static void
-check_sequence_owner(DDLCommand *cmd, Oid seqid)
-{
-	Oid			owner;
-	int32		attnum;
-
-	if (OidIsValid(seqid) && get_rel_relkind(seqid) == RELKIND_SEQUENCE &&
-		(sequenceIsOwned(seqid, DEPENDENCY_AUTO, &owner, &attnum) ||
-		 sequenceIsOwned(seqid, DEPENDENCY_INTERNAL, &owner, &attnum)))
-	{
-		LockRelationOid(owner, AccessShareLock);
-		check_sequence_table(cmd, owner);
-	}
-}
-
-/* OWNED BY can also introduce a link from a previously unrelated sequence. */
-static void
-check_owned_by(DDLCommand *cmd, List *options)
-{
-	DefElem    *opt = find_defelem(options, "owned_by");
-	List	   *names = opt ? castNode(List, opt->arg) : NIL;
-
-	if (list_length(names) > 1)
-	{
-		List	   *relname = list_copy_head(names, list_length(names) - 1);
-		RangeVar   *table = makeRangeVarFromNameList(relname);
-
-		check_sequence_table(cmd, RangeVarGetRelid(table, AccessShareLock, true));
 	}
 }
 

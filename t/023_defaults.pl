@@ -104,6 +104,12 @@ is($sub->safe_psql('postgres', 'SELECT * FROM refs ORDER BY id'), "110\n113",
 $pub->safe_psql('postgres', q{
 CREATE SEQUENCE free_seq;
 CREATE TABLE runs (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY);
+ALTER SEQUENCE runs_id_seq SET UNLOGGED});
+my ($unlogged, undef, $reason) = $pub->psql('postgres', "SELECT ddlsync.register_table('runs')");
+ok($unlogged && $reason =~ /unlogged sequence "runs_id_seq".*runs/,
+	'SEQ-01.unlogged registration requires a permanent sequence') or diag($reason);
+$pub->safe_psql('postgres', q{
+ALTER SEQUENCE runs_id_seq SET LOGGED;
 SELECT ddlsync.register_table('runs');
 ALTER TABLE refs ALTER id DROP DEFAULT});
 $pub->wait_for_catchup('defaults');
@@ -114,6 +120,8 @@ for my $case (
 	['identity', 'ALTER SEQUENCE runs_id_seq RENAME TO new_id'],
 	['alias', 'ALTER TABLE runs_id_seq RENAME TO new_id'],
 	['options', 'ALTER SEQUENCE runs_id_seq INCREMENT BY 3'],
+	['persistence', 'ALTER SEQUENCE runs_id_seq SET UNLOGGED'],
+	['table', 'ALTER TABLE "custom ref" SET UNLOGGED'],
 	['detach', 'ALTER SEQUENCE "custom ref" OWNED BY NONE'],
 	['attach', 'ALTER SEQUENCE free_seq OWNED BY refs.id'],
 	['create', 'CREATE SEQUENCE extra OWNED BY refs.id'],
