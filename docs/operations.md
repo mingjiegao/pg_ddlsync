@@ -29,7 +29,7 @@ The report is read-only. It shows the incoming channel subscription, local table
 
 ### Object references
 
-Before enabling binary replication, review the published column types, including any nested types. On the subscriber, `tools/status.sql` lists mapped `regclass` and `regclass[]` columns on a binary channel subscription, even before registration. Inspect domains and composite fields separately.
+Before enabling binary replication, review the published column types, including any nested types. On the subscriber, `tools/status.sql` lists non-generated columns declared directly as `regclass` or `regclass[]` on a binary channel subscription, even before registration. Inspect domains and composite fields separately.
 
 PostgreSQL sends the publisher's numeric OID in binary mode. The same number can refer to a different object on the subscriber without an apply error. Prefer stable application keys. For name-based replication, keep `binary = false` and make sure the same qualified names resolve on both nodes.
 
@@ -150,13 +150,15 @@ WHERE subdbid = (SELECT oid FROM pg_database WHERE datname = current_database())
 ORDER BY subname;
 ```
 
-- **Channel** — If the intended subscription already has `p_ddl`, [check its mappings](#before-registration). If another subscription has it, stop. Even a disabled subscription occupies the only incoming channel in this database. Keep the working link until you have a [handoff plan](#retire-an-incoming-subscription).
-- **Two-phase** — Only `subtwophasestate = 'd'` is compatible. For pending (`p`) or enabled (`e`), leave the link unchanged if the workload needs two-phase replication. To change modes during a planned pause, stop new prepares and let the transaction coordinator finish outstanding work while replication runs. Check `SELECT gid, prepared FROM pg_prepared_xacts WHERE database = current_database();` on both nodes. Resolve any uncertainty with the owner. Never commit or roll back a prepared transaction just to attach the channel.
+- **Channel** — If the intended subscription has `p_ddl`, [check its mappings](#before-registration). If another subscription has it, stop. Even a disabled subscription occupies the only incoming channel in this database.
+- **Two-phase** — Only `subtwophasestate = 'd'` is compatible. For pending (`p`) or enabled (`e`), keep the link unchanged if the workload needs two-phase replication.
 - **Streaming** — `substream = 'f'` means off. Switching from on (`t`) or parallel (`p`) changes how large transactions are applied. Schedule the change with the workload owner.
 
-Only for an agreed two-phase change, wait for catch-up, disable the subscription and wait for its workers to exit and the publisher slot to become inactive. Recheck prepared transactions. With none outstanding, run `ALTER SUBSCRIPTION existing_sub SET (two_phase = false);` separately, then `ALTER SUBSCRIPTION existing_sub ENABLE;` and verify replication resumes.
+If the workload owner agrees to turn off two-phase replication, pause new prepares. Let the coordinator finish outstanding transactions while replication runs. Check `SELECT gid, prepared FROM pg_prepared_xacts WHERE database = current_database();` on both nodes. Never commit or roll back transactions just to attach the channel.
 
-For a compatible running subscription without a channel, [attach `p_ddl`](../README.md#common-topologies) with the default refresh. Wait for the new sender and check `ddlsync.check_downstream('public.orders')` on the publisher for a table in the business publication.
+**Only for this two-phase change**, wait for catch-up, disable the subscription and wait for its workers to exit and its publisher slot to become inactive. Recheck prepared transactions. With none outstanding, run `ALTER SUBSCRIPTION existing_sub SET (two_phase = false);` separately, then `ALTER SUBSCRIPTION existing_sub ENABLE;` and verify replication resumes.
+
+For a compatible running subscription without a channel, [attach `p_ddl`](../README.md#common-topologies) with the default refresh. Wait for the new sender and run [`ddlsync.check_downstream`](../README.md#checking-a-cascade) on a published table.
 
 ## Before registration
 
@@ -266,7 +268,7 @@ Compare the following list on both publishers, then [check publication membershi
 SELECT relid::text, registered_at FROM ddlsync.managed_tables ORDER BY 1;
 ```
 
-Logical slots do not move with a dump. Before replacing a link, verify the restored snapshot against the subscriber for **every** subscribed table. Compare the definitions and all rows by key at the same quiescent point. Matching counts or sample rows alone cannot establish equivalence. If writes continued past the backup or the baseline is uncertain, stop and reconcile or rebuild from a consistent snapshot.
+Logical slots do not move with a dump. Keep both sides quiescent. For **every** subscribed business table, compare the restored definition and all rows by key with the subscriber. Counts or samples alone cannot establish equivalence. If writes continued past the backup or the baseline is uncertain, stop and reconcile or rebuild from a consistent snapshot.
 
 Once the snapshots match, [retire the old subscription](#retire-an-incoming-subscription). Disabling it alone still blocks a replacement. Create one subscription to the restored publisher with the recorded business publications and `p_ddl`, a new slot and `WITH (copy_data = false)` to avoid copying the verified rows twice. Check the [new mappings](#before-registration) and [verify delivery](#verify-the-recovered-link) before reopening traffic.
 
@@ -274,9 +276,9 @@ Older dumps that omitted registrations cannot recover them automatically. Compar
 
 ### Retire an incoming subscription
 
-Use this only for permanent retirement, after verifying the replacement or handoff baseline. Keep writes and migrations paused. Save the old publisher's identity (`SELECT ddlsync.local_node_id();`), slot positions and WAL status from [the status report](#check-one-node), or use the last verified inventory if offline.
+Use this only for a permanent switch after verifying the baseline. Keep writes and migrations paused. On the old publisher, save `SELECT ddlsync.local_node_id();` and the [slot status report](#check-one-node). If offline, use the last verified inventory.
 
-On the subscriber, run `ALTER SUBSCRIPTION sub_demo DISABLE;` if needed. Wait until the following returns one row. Save it with the old publication list, registered tables and mappings **before** dropping the subscription. Dropping it removes its replication origin. The saved position belongs to the old publisher.
+On the subscriber, run `ALTER SUBSCRIPTION sub_demo DISABLE;` if needed. Once the workers have exited, expect one row below. Save it alongside the registrations and [mappings](#before-registration) **before** dropping the subscription. Dropping it removes its replication origin. The saved position belongs to the old publisher.
 
 ```sql
 SELECT s.oid, s.subname, s.subslotname, s.subpublications,
@@ -288,7 +290,9 @@ WHERE s.subdbid = (SELECT oid FROM pg_database WHERE datname = current_database(
   AND NOT EXISTS (SELECT FROM pg_stat_subscription WHERE subid = s.oid AND pid IS NOT NULL);
 ```
 
-- **Old publisher reachable** — Confirm the recorded slot is inactive and permanently retired. Run `DROP SUBSCRIPTION sub_demo;` on the subscriber. PostgreSQL normally removes the remote slot too.
+Stop if the subscription, origin or slot is missing or differs from the expected inventory.
+
+- **Old publisher reachable** — Confirm the recorded slot is inactive and ready to retire. Run `DROP SUBSCRIPTION sub_demo;` on the subscriber. PostgreSQL normally removes the remote slot too.
 - **Old publisher unavailable** — Keep it isolated. On the subscriber, run `ALTER SUBSCRIPTION sub_demo SET (slot_name = NONE);` then `DROP SUBSCRIPTION sub_demo;` as separate commands. The orphaned slot can retain WAL. When the former publisher is available for maintenance, confirm its identity and that the recorded slot is inactive and permanently retired before removing it with `pg_drop_replication_slot`.
 
 ## Recover replication
@@ -306,8 +310,11 @@ SELECT to_regclass('public.orders') AS target,
 ```
 
 - **Fresh table** — If neither side is registered and no earlier registration is pending, finish the [initial checks](#before-registration), then call `ddlsync.register_table('public.orders')` on the publisher.
-- **Registered on the publisher only** — The event may still be in flight. If replay is blocked on that registration, fix the target and let the original transaction retry. A second registration fails as a duplicate. For a populated table missing its mapping, restore the rows as of the registration point before refreshing membership with `copy_data = false`. This skips copying **all** newly discovered tables. Verify their baselines too. If the registration was already missed, follow [gap recovery](#did-replay-already-pass-the-change).
+- **Registered on the publisher only** — The event may still be in flight. If replay is blocked on that registration, fix the target and let the original transaction retry. A second registration fails as a duplicate. If replay already passed the change, follow [gap recovery](#did-replay-already-pass-the-change).
 - **Registered on both** — Check for a blocked migration or definition drift. A metadata refresh cannot repair earlier differences.
+- **Registered on the subscriber only** — Check for a pending unregister or a missing publisher registration before making changes.
+
+For a populated table blocked on a missing mapping, restore the rows as of the registration point before refreshing membership with `copy_data = false`. This skips copying **all** newly discovered tables. Verify their baselines too. If the original data is uncertain, [reconcile or rebuild](#did-replay-already-pass-the-change).
 
 ### Is the transaction still blocked?
 

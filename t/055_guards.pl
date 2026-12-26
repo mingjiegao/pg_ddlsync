@@ -62,9 +62,9 @@ rejected($sub, $attach, qr/only one incoming pg_ddlsync subscription/,
 	'attaching a second subscription');
 rejected($sub, 'ALTER SUBSCRIPTION s SET (two_phase = true)', $two_phase,
 	'enabling two-phase commit after attachment');
-is($sub->safe_psql('postgres', q{
-SELECT subname, subpublications, subtwophasestate FROM pg_subscription ORDER BY subname}),
-	"native|{p_biz}|d\ns|{p_ddl,p_biz}|d", 'rejections preserve subscription settings');
+is($sub->safe_psql('postgres', $inventory),
+	"native|f|native|{p_biz}|f|d|f\ns|t|s|{p_ddl,p_biz}|t|d|f",
+	'rejections preserve subscription settings and the inventory identifies the active channel');
 $sub->safe_psql('postgres', 'DROP SUBSCRIPTION s');
 $sub->safe_psql('postgres', 'ALTER SUBSCRIPTION native ENABLE');
 $sub->safe_psql('postgres', $attach);
