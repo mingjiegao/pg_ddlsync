@@ -117,6 +117,26 @@ publish('ALTER TABLE regions DETACH PARTITION pending CONCURRENTLY');
 is(publish(q{SELECT relispartition FROM pg_class WHERE oid='pending'::regclass}),
 	'f', 'BOUND-02.concurrent native concurrent detach completes');
 
+# relhassubclass can remain true after the last child leaves.
+publish(q{
+CREATE TABLE former(id int PRIMARY KEY);
+CREATE TABLE child_one() INHERITS (former);
+CREATE TABLE child_two() INHERITS (former);
+DROP TABLE child_one});
+rejected('BOUND-05.remaining', "SELECT ddlsync.register_table('former')",
+	qr/without inheritance or partitioning/);
+publish(q{
+ALTER TABLE child_two NO INHERIT former;
+SELECT ddlsync.register_table('former');
+CREATE TABLE IF NOT EXISTS child_two() INHERITS (former);
+ALTER TABLE former ADD COLUMN qty int DEFAULT 3;
+ALTER TABLE child_two ADD COLUMN qty int;
+INSERT INTO former VALUES (1)});
+$pub->wait_for_catchup('bounds');
+is(target('TABLE former'), '1|3', 'BOUND-05.detached former parent registers immediately');
+rejected('BOUND-05.relink', 'ALTER TABLE child_two INHERIT former',
+	qr/unsupported DDL.*former/);
+
 # Hold a snapshot that has seen the partition. The first detach phase
 # commits, then the second waits for the reader and can be interrupted.
 publish('ALTER TABLE regions ATTACH PARTITION pending FOR VALUES FROM (1) TO (10)');

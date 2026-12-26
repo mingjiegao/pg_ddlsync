@@ -1635,7 +1635,7 @@ validate_managed_table(Relation rel)
 		relform->relpersistence != RELPERSISTENCE_PERMANENT ||
 		relform->relam != HEAP_TABLE_AM_OID ||
 		relform->relispartition ||
-		has_superclass(relid) || has_subclass(relid))
+		has_superclass(relid) || find_inheritance_children(relid, NoLock) != NIL)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("pg_ddlsync requires an ordinary permanent heap table without inheritance or partitioning")));
@@ -4115,7 +4115,7 @@ check_inheritance_peers(DDLCommand *cmd)
 		Oid			oid = RangeVarGetRelid(peer, NoLock, true);
 
 		if (managed_target(cmd, oid) &&
-			(get_rel_relispartition(oid) || has_subclass(oid)) &&
+			(get_rel_relispartition(oid) || find_inheritance_children(oid, NoLock) != NIL) &&
 			!subscriber_override(cmd, oid))
 			ereport_unsupported_managed_ddl(oid);
 	}
