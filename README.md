@@ -137,8 +137,10 @@ SET LOCAL statement_timeout = '30s';
 DO $$
 BEGIN
     LOOP
-        IF EXISTS (SELECT FROM ddlsync.managed_tables
-                   WHERE relid = to_regclass('app.vip_orders')) THEN
+        IF EXISTS (SELECT FROM ddlsync.managed_tables m
+                   JOIN pg_class c ON c.oid = m.relid
+                   JOIN pg_namespace n ON n.oid = c.relnamespace
+                   WHERE n.nspname = 'app' AND c.relname = 'vip_orders') THEN
             EXIT WHEN (SELECT count(*) = 2 FROM app.vip_orders);
         END IF;
         PERFORM pg_sleep(0.2);

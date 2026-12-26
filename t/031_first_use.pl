@@ -47,8 +47,10 @@ SET LOCAL statement_timeout = '30s';
 DO $$
 BEGIN
     LOOP
-        IF EXISTS (SELECT FROM ddlsync.managed_tables
-                   WHERE relid = to_regclass('app.vip_orders')) THEN
+        IF EXISTS (SELECT FROM ddlsync.managed_tables m
+                   JOIN pg_class c ON c.oid = m.relid
+                   JOIN pg_namespace n ON n.oid = c.relnamespace
+                   WHERE n.nspname = 'app' AND c.relname = 'vip_orders') THEN
             EXIT WHEN (SELECT count(*) = 2 FROM app.vip_orders);
         END IF;
         PERFORM pg_sleep(0.2);
@@ -61,6 +63,14 @@ $early =~ s/30s/200ms/;
 my ($timeout, undef, $reason) = $sub->psql('postgres', $early);
 isnt($timeout, 0, 'the verification wait is bounded');
 like($reason, qr/statement timeout/, 'a missing table waits without a premature SELECT');
+
+# Start before the schema exists so the first lookup always misses.
+my $reader = $sub->background_psql('postgres');
+my $pid = $reader->query_safe('SELECT pg_backend_pid()');
+$reader->query_until(qr/waiting/, "\\echo waiting\n$verify\n");
+$sub->poll_query_until('postgres',
+	"SELECT wait_event = 'PgSleep' FROM pg_stat_activity WHERE pid = $pid")
+  or die 'quick start did not enter its wait loop';
 
 # Only the administrator enrolls tables. The owner runs the migration.
 $pub->safe_psql('postgres', q{
@@ -79,9 +89,10 @@ COMMIT;
 CREATE INDEX idx_orders_item ON app.orders (item);
 ALTER TABLE app.orders RENAME COLUMN amount TO price;
 ALTER TABLE app.orders RENAME TO vip_orders});
-is($sub->safe_psql('postgres', $verify),
+is($reader->query_safe(''),
 	"1|keyboard|100|10\n2|monitor|300|50",
 	'START-01.base the quick start preserves both orders through both renames');
+$reader->quit;
 is($sub->safe_psql('postgres', q{
 SELECT relid::text, pg_get_serial_sequence('app.vip_orders', 'id')
 FROM ddlsync.managed_tables}),
