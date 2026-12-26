@@ -1242,7 +1242,6 @@ typedef struct EnumType
 	Oid			oid;
 	char	   *name;
 	char	   *sortkey;
-	bool		check_or_index_only;		/* only reached through CHECK or index expressions */
 } EnumType;
 
 static int
@@ -1292,9 +1291,9 @@ expand_enum_types(List *types, int start, List **enums)
 			EnumType   *item = palloc_object(EnumType);
 
 			item->oid = oid;
-			item->check_or_index_only = start > 0;
-			item->name = psprintf("E%d:%s%d:%s", pg_mbstrlen(schema), schema,
-								  pg_mbstrlen(name), name);
+			/* A local check or index cannot supply a missing column dependency. */
+			item->name = psprintf("%c%d:%s%d:%s", start ? 'R' : 'E',
+								  pg_mbstrlen(schema), schema, pg_mbstrlen(name), name);
 			item->sortkey = pg_server_to_any(item->name, strlen(item->name), PG_UTF8);
 			*enums = lappend(*enums, item);
 		}
@@ -1376,7 +1375,7 @@ append_enum_signature(StringInfo sig, Relation rel, const char *expected)
 			 * Skip subscriber-only dependencies. The next length-prefixed name in
 			 * the sorted publisher signature must still match in full.
 			 */
-			if (expected && item->check_or_index_only &&
+			if (expected && item->name[0] == 'R' &&
 				(offset >= expected_len ||
 				 strncmp(expected + offset, item->name, strlen(item->name)) != 0))
 				continue;

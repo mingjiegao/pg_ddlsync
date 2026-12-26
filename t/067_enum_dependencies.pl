@@ -271,6 +271,17 @@ INSERT INTO payments VALUES ($marker)});
 check_payment($b, 'sales', $marker);
 is(target('TABLE extras'), '1|low', 'DEP-04.local extra subscriber rules do not block replay');
 
+# A local CHECK must not satisfy a missing column default dependency.
+my $formula = q{'low'::priority < 'high'::priority};
+source("CREATE TABLE required (id int PRIMARY KEY, flag bool DEFAULT ($formula))");
+target("CREATE TABLE required (id int PRIMARY KEY, flag bool DEFAULT true, CHECK ($formula))");
+blocked('origin', "SELECT ddlsync.register_table('required')", 'DEP-04');
+target("ALTER TABLE required ALTER flag SET DEFAULT ($formula)");
+resume();
+source('INSERT INTO required(id) VALUES (1)');
+$a->wait_for_catchup('sales');
+is(target('TABLE required'), '1|t', 'DEP-04.origin shared enum remains a column dependency');
+
 $b->stop;
 $a->stop;
 done_testing();
