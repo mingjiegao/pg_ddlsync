@@ -82,7 +82,11 @@ CROSS JOIN LATERAL (
             SELECT 'pg_type'::regclass, oid FROM types
         ) src
         JOIN pg_depend d ON d.classid = src.classid AND d.objid = src.oid
-        WHERE d.refclassid IN ('pg_proc'::regclass, 'pg_collation'::regclass)
+        WHERE d.refclassid IN ('pg_proc'::regclass, 'pg_collation'::regclass, 'pg_operator'::regclass)
+    ), operators AS (
+        SELECT o.oid, o.oprcode
+        FROM expression_deps d JOIN pg_operator o ON o.oid = d.refobjid
+        WHERE d.refclassid = 'pg_operator'::regclass AND o.oprnamespace <> 'pg_catalog'::regnamespace
     )
     SELECT 'table' AS object, 'registration' AS property,
            CASE WHEN c.oid IS NULL THEN 'missing table'
@@ -170,10 +174,17 @@ CROSS JOIN LATERAL (
           AND a.attnum > 0 AND NOT a.attisdropped
     )
     UNION ALL
+    SELECT 'operator ' || oid::regoperator::text, 'function', oprcode::regprocedure::text
+    FROM operators
+    UNION ALL
     SELECT 'function ' || f.oid::regprocedure::text, 'definition', pg_get_functiondef(f.oid)
-    FROM expression_deps dep
-    JOIN pg_proc f ON dep.refclassid = 'pg_proc'::regclass AND dep.refobjid = f.oid
+    FROM pg_proc f
     WHERE f.prokind = 'f' AND f.pronamespace <> 'pg_catalog'::regnamespace
+      AND f.oid IN (
+        SELECT refobjid FROM expression_deps WHERE refclassid = 'pg_proc'::regclass
+        UNION ALL
+        SELECT oprcode FROM operators
+      )
     UNION ALL
     SELECT 'constraint ' || quote_ident(conname), 'definition', pg_get_constraintdef(oid)
     FROM pg_constraint WHERE conrelid = c.oid
