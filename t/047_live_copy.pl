@@ -51,8 +51,9 @@ my $rows = 'SELECT * FROM orders ORDER BY id';
 is($b->safe_psql('postgres', $rows), $a->safe_psql('postgres', $rows),
 	'JOIN-12.after-copy initial row, concurrent update and new row match');
 
-my $binary = q{SELECT query LIKE '%binary%' FROM pg_stat_activity
-WHERE backend_type = 'walsender' AND application_name = 'ab'};
+my $binary = q{SELECT a.query LIKE '%binary%' FROM pg_stat_activity a
+JOIN pg_stat_replication r USING (pid)
+WHERE r.application_name='ab' AND r.state='streaming' AND a.query LIKE 'START_REPLICATION%'};
 is($a->safe_psql('postgres', $binary), 't', 'sender streams in binary mode');
 $a->safe_psql('postgres', qq{
 $register;
