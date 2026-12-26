@@ -3495,25 +3495,15 @@ finish_alter_table(DDLCommand *command)
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("zero-column tables are not supported by pg_ddlsync")));
 
-	/* Phase 1: Explicit constraint drops and pending index attachments. */
+	/*
+	 * Keep core's AT_PASS_DROP order, including DROP IDENTITY before
+	 * dropping a named NOT NULL. Collect later actions in the same pass.
+	 */
 	foreach(lc, alter->cmds)
 	{
 		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
 
-		if (cmd->subtype == AT_DropConstraint)
-		{
-			dropped_cons = lappend(dropped_cons, pstrdup(cmd->name));
-			if (str_list_member(pre->connames, cmd->name))
-			{
-				char	   *sql = psprintf("ALTER TABLE ONLY %s.%s DROP CONSTRAINT %s RESTRICT",
-										   quote_identifier(schema),
-										   quote_identifier(table),
-										   quote_identifier(cmd->name));
-
-				emit_command(command, DDL_EXEC, sql);
-			}
-		}
-		else if (cmd->subtype == AT_AddConstraint)
+		if (cmd->subtype == AT_AddConstraint)
 		{
 			Constraint *spec = castNode(Constraint, cmd->def);
 
@@ -3538,15 +3528,22 @@ finish_alter_table(DDLCommand *command)
 		}
 		else if (cmd->subtype == AT_ReplicaIdentity)
 			has_ri = true;
-	}
+		else if (cmd->subtype == AT_DropConstraint)
+		{
+			dropped_cons = lappend(dropped_cons, pstrdup(cmd->name));
+			if (str_list_member(pre->connames, cmd->name))
+			{
+				char	   *sql = psprintf("ALTER TABLE ONLY %s.%s DROP CONSTRAINT %s%s RESTRICT",
+										   quote_identifier(schema),
+										   quote_identifier(table),
+										   cmd->missing_ok ? "IF EXISTS " : "",
+										   quote_identifier(cmd->name));
 
-	/* Phase 2: Emit drops and collect type changes. */
-	foreach(lc, alter->cmds)
-	{
-		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
-
-		if (cmd->subtype == AT_DropColumn &&
-			SPI_fnumber(pre->desc, cmd->name) > 0)
+				emit_command(command, DDL_EXEC, sql);
+			}
+		}
+		else if (cmd->subtype == AT_DropColumn &&
+				 SPI_fnumber(pre->desc, cmd->name) > 0)
 		{
 			char	   *sql = psprintf("ALTER TABLE ONLY %s.%s DROP COLUMN %s RESTRICT",
 									   quote_identifier(schema),
@@ -3615,7 +3612,7 @@ finish_alter_table(DDLCommand *command)
 	}
 
 	/*
-	 * Phase 3: PostgreSQL rebuilds shared constraints after all type changes
+	 * PostgreSQL rebuilds shared constraints after all type changes
 	 * and resolves new generated columns against the resulting types.
 	 */
 	if (type_sql)
@@ -3721,7 +3718,7 @@ finish_alter_table(DDLCommand *command)
 	}
 	end_catalog_scan(scan);
 
-	/* Phase 4: SET DEFAULT, ADD/SET IDENTITY */
+	/* SET DEFAULT, ADD/SET IDENTITY */
 	foreach(lc, alter->cmds)
 	{
 		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
@@ -3759,11 +3756,11 @@ finish_alter_table(DDLCommand *command)
 		}
 	}
 
-	/* Phase 5: Add or validate the remaining constraints. */
+	/* Add or validate the remaining constraints. */
 	foreach(lc, other_constraints)
 		emit_command(command, DDL_EXEC, lfirst(lc));
 
-	/* Phase 6: REPLICA IDENTITY */
+	/* REPLICA IDENTITY */
 	if (has_ri)
 	{
 		char	   *sql = build_replica_identity_sql(rel, schema, table);

@@ -62,6 +62,28 @@ both('SELECT * FROM jobs ORDER BY id', "1|42|1\n2|1|\n3|2|3000000000",
 	'MIX-16.add preserves old values and supplies new keys');
 is($b->query_safe('SELECT is_called FROM jobs_code_seq'), 'f', 'no local sequence advance');
 
+# DROP IDENTITY must precede removal of the column's named NOT NULL.
+migrate(q{
+ALTER TABLE jobs ALTER code DROP IDENTITY, DROP CONSTRAINT jobs_code_not_null;
+INSERT INTO jobs(id) VALUES (4)});
+both(q{SELECT attnotnull, attidentity='', to_regclass('jobs_code_seq') IS NULL
+FROM pg_attribute WHERE attrelid='jobs'::regclass AND attname='code'},
+	'f|t|t', 'MIX-16.named-drop removes identity, its sequence and NOT NULL');
+
+# The first action removes the CHECK before the explicit conditional drop.
+migrate(q{
+BEGIN;
+SET LOCAL client_min_messages = warning;
+ALTER TABLE jobs ADD CONSTRAINT positive CHECK (old > 0);
+ALTER TABLE jobs DROP COLUMN old, DROP CONSTRAINT IF EXISTS positive,
+    ADD CONSTRAINT positive CHECK (code > 0);
+COMMIT});
+both('SELECT * FROM jobs ORDER BY id', "1|42\n2|1\n3|2\n4|",
+	'MIX-16.named-drop preserves earlier keys and accepts a NULL');
+both(q{SELECT pg_get_constraintdef(oid) FROM pg_constraint
+WHERE conrelid='jobs'::regclass AND conname='positive'},
+	'CHECK ((code > 0))', 'MIX-16.implicit-drop reuses the removed constraint name');
+
 # alter_table.sql: ADD PRIMARY KEY must use the replacement NOT NULL name
 # even if the explicit constraint comes after the key in the same statement.
 my $drop = 'ALTER id DROP NOT NULL';
