@@ -97,6 +97,8 @@ CROSS JOIN LATERAL (
            CASE c.relreplident WHEN 'd' THEN 'default' WHEN 'n' THEN 'nothing'
                 WHEN 'f' THEN 'full' WHEN 'i' THEN 'index' END
     UNION ALL
+    SELECT 'table', 'comment', obj_description(c.oid, 'pg_class')
+    UNION ALL
     SELECT 'table', 'column order', string_agg(quote_ident(attname), ', ' ORDER BY attnum)
     FROM attrs
     UNION ALL
@@ -112,6 +114,7 @@ CROSS JOIN LATERAL (
         AND dep.objsubid = 0
     CROSS JOIN LATERAL (VALUES
         ('type', format_type(a.atttypid, a.atttypmod)),
+        ('comment', col_description(a.attrelid, a.attnum)),
         ('array dimensions', CASE WHEN t.typsubscript = 'array_subscript_handler'::regproc
              AND t.typelem <> 0 AND t.typstorage <> 'p' THEN a.attndims::text END),
         ('not null', a.attnotnull::text),
@@ -186,13 +189,19 @@ CROSS JOIN LATERAL (
         SELECT oprcode FROM operators
       )
     UNION ALL
-    SELECT 'constraint ' || quote_ident(conname), 'definition', pg_get_constraintdef(oid)
-    FROM pg_constraint WHERE conrelid = c.oid
+    SELECT 'constraint ' || quote_ident(conname), p.key, p.val
+    FROM pg_constraint con
+    CROSS JOIN LATERAL (VALUES
+        ('definition', pg_get_constraintdef(con.oid)),
+        ('comment', obj_description(con.oid, 'pg_constraint'))
+    ) p(key, val)
+    WHERE conrelid = c.oid
     UNION ALL
     SELECT 'index ' || i.indexrelid::regclass::text, p.key, p.val
     FROM pg_index i
     CROSS JOIN LATERAL (VALUES
         ('definition', pg_get_indexdef(i.indexrelid)),
+        ('comment', obj_description(i.indexrelid, 'pg_class')),
         ('valid', i.indisvalid::text),
         ('replica identity', i.indisreplident::text)
     ) p(key, val)
