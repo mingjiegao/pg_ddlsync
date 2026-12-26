@@ -258,6 +258,7 @@ Run these scenarios with ordinary application sessions. In a transaction that to
 | CON-02 | P0 | Hold a reader on B. On A, perform the operation on orders, then commit a separate payment. | ordinary-index, table-rewrite | Index and payment arrive with the reader open. A conflicting rewrite must **wait**. The later payment follows it after release. |
 | CON-03 | P1 | Hold a migration open on orders on A. Migrate payments from another session. | commit-orders, abort-orders | The independent migration can finish before orders is released. Check both tables after the first session commits or aborts. |
 | CON-04 | P0 | Two sessions try to remove the two remaining publication routes, one each. | read-committed, repeatable-read | Exactly one removal commits. Verify a surviving route with a new default and a row that uses it. |
+| CON-05 | P0 | Lock two tables in opposite order, time out one migration and retry. | retry | The failed migration emits no events. Its retry changes each intended row once. |
 
 ## Subscriptions and routing
 
@@ -305,6 +306,7 @@ Use the [operations guide](docs/operations.md) as the operator's playbook. After
 | REC-13 | P0 | Promote a physical standby of a paused subscriber while a migration is queued. | subscriber | Preserve replication origin progress, registrations and READY mappings. Apply queued and new transactions once. |
 | REC-14 | P0 | Promote a subscriber during apply or promote the middle node of a cascade. | inflight, repeat, spill, cascade | Replay both DDL and writes exactly once after each promotion, including spilled transactions. Verify the next migration. |
 | REC-15 | P0 | Check promotion positions against the publisher before takeover. | unsynced, position, lag, ready, stale, no-sync | Force promotion in an isolated test with missing WAL and verify that the ordinary write history is incomplete. Distinguish a missing slot, a different acknowledged position, and delayed physical replay. Check all positions again after catch-up. |
+| REC-16 | P1 | Clean up channel history during a backlog and an open migration. | cleanup | Resume via retained WAL and verify committed DDL and data. |
 | LOAD-01 | P2 | Register and alter 1,000 tables with 20 initial rows and one post-change row per table. | base | **Sync**. Check the expected inventory, all 21 rows per table and each new definition. Report elapsed time and lag. |
 | LOAD-02 | P2 | Insert 100,000 rows → add a column → insert another 100,000 in the same transaction. | commit, rollback | **Sync** both row shapes or **Undo** everything. Compare keys and values for both batches. |
 | LOAD-03 | P2 | Run 20,000 single-row transactions from eight clients during migrations. | fan-out, cascade | Compare committed keys, values, indexes and errors at each destination. Record writer latency and time to catch up after writes stop. |
