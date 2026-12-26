@@ -41,9 +41,9 @@ PG_DDLSYNC_PREVIOUS_INSTALL=/path/to/previous/install \
   make -C contrib/pg_ddlsync check PROVE_TESTS=t/062_build_upgrade.pl
 ```
 
-The test stops both temporary servers with the original binary, starts the same data directories with the current build and checks registration refresh, schema, generated values and a fresh migration. With a protocol 1 build, it first queues a monetary backfill, confirms that protocol 2 refuses the old event, then restarts the old binaries to drain it. It leaves both installations untouched.
+The test stops both temporary servers with the original binary, starts the same data directories with the current build and checks registration refresh, schema, generated values and a fresh migration. With a protocol 1 build, it queues a monetary backfill, confirms that protocol 2 refuses the old event, then restarts the old binaries to drain it. It compares the original amount with a new write after the upgrade. Install es_AR.UTF-8 or de_DE.UTF-8 to exercise decimal commas. It leaves both installations untouched.
 
-Protocol 1 events carry locale-specific monetary literals. Protocol 2 always uses the C locale for DDL. A version mismatch stops replay before the transaction commits. Keep writes paused and drain pending events with the original matching binaries and locale settings. Do not skip the transaction. Previously applied rows in the channel history do not need to be removed.
+Protocol 1 events carry locale-specific monetary literals. Protocol 2 always uses the C locale for DDL. Protocol 2 also counts characters in registration signatures across server encodings. The worker checks the protocol before filtering publications. A version mismatch stops replay even on a branch that would have skipped that event. Keep writes paused and drain pending events with the original matching binaries and locale settings. Do not skip the transaction. Previously applied rows in the channel history do not need to be removed.
 
 Rehearse on copies of the deployment with representative tables and data. A dump and restore validates logical reconstruction. A binary replacement or PostgreSQL major upgrade needs its own rehearsal.
 

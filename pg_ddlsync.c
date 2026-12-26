@@ -920,34 +920,89 @@ is_oid_alias(Oid type)
 	return type != INT4OID && type != OIDOID && IsBinaryCoercible(type, OIDOID);
 }
 
+/* ruleutils prints implicit reference casts explicitly on replay. */
+static Node *
+reference_input(Node *node)
+{
+	/* Also expose numbers coerced to the list's common reg* type. */
+	while (IsA(node, RelabelType))
+		node = (Node *) castNode(RelabelType, node)->arg;
+	if (IsA(node, ArrayCoerceExpr) && exprType(node) == OIDARRAYOID)
+		return (Node *) castNode(ArrayCoerceExpr, node)->arg;
+	return node;
+}
+
+static bool
+is_reference_array(Oid type)
+{
+	Oid			element = get_base_element_type(type);
+
+	return OidIsValid(element) && is_oid_alias(element);
+}
+
+/* Both operators and direct function calls can order array elements. */
+static bool
+orders_reference_array(Oid fn, List *args)
+{
+	switch (fn)
+	{
+		case F_ARRAY_LT:
+		case F_ARRAY_LE:
+		case F_ARRAY_GT:
+		case F_ARRAY_GE:
+		case F_BTARRAYCMP:
+		case F_ARRAY_LARGER:
+		case F_ARRAY_SMALLER:
+		case F_ARRAY_SORT_ANYARRAY:
+		case F_ARRAY_SORT_ANYARRAY_BOOL:
+		case F_ARRAY_SORT_ANYARRAY_BOOL_BOOL:
+			return is_reference_array(exprType(linitial(args)));
+		default:
+			return false;
+	}
+}
+
 /*
  * Logical apply does not supply tableoid while computing stored columns.
- * OID aliases such as regclass resolve by name on each node. Materializing
- * their numeric value in a rewrite can silently produce different rows.
+ * OID aliases resolve by name on each node. Their numeric values and order
+ * can differ even when the references themselves compare equal.
  */
 static bool
 contains_local_oid(Node *node, void *context)
 {
 	Node	   *arg = NULL;
+	List	   *args = NIL;
+	Oid			fn = InvalidOid;
 
 	if (node == NULL)
 		return false;
 	if (IsA(node, Var))
 		return castNode(Var, node)->varattno == TableOidAttributeNumber;
-	if (IsA(node, OpExpr) || IsA(node, DistinctExpr))
+	if (IsA(node, MinMaxExpr) &&
+		(is_oid_alias(exprType(node)) || is_reference_array(exprType(node))))
+		return true;
+
+	/* NULLIF returns oid. Only a direct null test discards that value. */
+	if (IsA(node, NullTest) && IsA(castNode(NullTest, node)->arg, NullIfExpr))
 	{
-		/* DistinctExpr uses the OpExpr layout with a different node tag. */
+		NullIfExpr *op = castNode(NullIfExpr, castNode(NullTest, node)->arg);
+
+		fn = op->opfuncid;
+		args = op->args;
+	}
+	else if (IsA(node, OpExpr) || IsA(node, DistinctExpr))
+	{
 		OpExpr    *op = (OpExpr *) node;
 
-		/* Reference equality uses implicit oid casts on both sides. */
-		if (op->opfuncid == F_OIDEQ || op->opfuncid == F_OIDNE)
-		{
-			Node	   *left = strip_implicit_coercions(linitial(op->args));
-			Node	   *right = strip_implicit_coercions(lsecond(op->args));
+		fn = op->opfuncid;
+		args = op->args;
+	}
+	else if (IsA(node, ScalarArrayOpExpr))
+	{
+		ScalarArrayOpExpr *op = castNode(ScalarArrayOpExpr, node);
 
-			if (exprType(left) == exprType(right) && is_oid_alias(exprType(left)))
-				return contains_local_oid(left, context) || contains_local_oid(right, context);
-		}
+		fn = op->opfuncid;
+		args = op->args;
 	}
 	else if (IsA(node, CoerceToDomain) || IsA(node, RelabelType))
 	{
@@ -958,8 +1013,52 @@ contains_local_oid(Node *node, void *context)
 				? (Node *) castNode(CoerceToDomain, node)->arg
 				: (Node *) castNode(RelabelType, node)->arg;
 	}
-	else if (IsA(node, FuncExpr) && castNode(FuncExpr, node)->funcid == F_INT8_OID)
-		arg = linitial(castNode(FuncExpr, node)->args);
+	else if (IsA(node, FuncExpr))
+	{
+		FuncExpr   *func = castNode(FuncExpr, node);
+
+		fn = func->funcid;
+		args = func->args;
+		if (fn == F_INT8_OID)
+			arg = linitial(args);
+	}
+
+	if (orders_reference_array(fn, args))
+		return true;
+	if (fn == F_OIDEQ || fn == F_OIDNE)
+	{
+		bool		array = IsA(node, ScalarArrayOpExpr);
+		Node	   *left = reference_input(linitial(args));
+		Node	   *right = reference_input(lsecond(args));
+		Oid			type = exprType(left);
+
+		if (is_oid_alias(type))
+		{
+			if (array && IsA(right, ArrayExpr))
+			{
+				/* Reparsed oid[] literals can carry the cast on each element. */
+				ListCell   *lc;
+
+				foreach(lc, castNode(ArrayExpr, right)->elements)
+				{
+					Node	   *elem = reference_input(lfirst(lc));
+
+					if (exprType(elem) != type || contains_local_oid(elem, context))
+						return true;
+				}
+				/*
+				 * ruleutils prints the array cast, but reparsing pushes it
+				 * down to each element. Omit that redundant cast in the
+				 * private tree used for the generated expression signature.
+				 */
+				if (context && *((bool *) context))
+					lsecond(args) = right;
+				return contains_local_oid(left, context);
+			}
+			if (type == (array ? get_base_element_type(exprType(right)) : exprType(right)))
+				return contains_local_oid(left, context) || contains_local_oid(right, context);
+		}
+	}
 
 	if (arg && is_oid_alias(exprType(arg)))
 		return true;
@@ -990,7 +1089,8 @@ check_constraint_expression(HeapTuple tup)
 				 errhint("Use a stable key or compare object references for equality.")));
 }
 
-static void
+/* Return whether this index has expressions whose enum order matters. */
+static bool
 check_published_index(Oid idxoid, const char *schema, const char *table)
 {
 	HeapTuple	tup = SearchSysCache1(INDEXRELID, ObjectIdGetDatum(idxoid));
@@ -1004,6 +1104,12 @@ check_published_index(Oid idxoid, const char *schema, const char *table)
 				 errmsg("invalid index \"%s\" on table \"%s.%s\"",
 						get_rel_name(idxoid), schema, table),
 				 errhint("Rebuild or drop the index before registering or refreshing the table.")));
+	if (heap_attisnull(tup, Anum_pg_index_indexprs, NULL) &&
+		heap_attisnull(tup, Anum_pg_index_indpred, NULL))
+	{
+		ReleaseSysCache(tup);
+		return false;
+	}
 	if (catalog_expr_has_local_oid(INDEXRELID, tup, Anum_pg_index_indexprs) ||
 		catalog_expr_has_local_oid(INDEXRELID, tup, Anum_pg_index_indpred))
 		ereport(ERROR,
@@ -1012,12 +1118,13 @@ check_published_index(Oid idxoid, const char *schema, const char *table)
 						get_rel_name(idxoid), schema, table),
 				 errhint("Use a stable key or compare object references for equality.")));
 	ReleaseSysCache(tup);
+	return true;
 }
 
 static void
-check_local_oid(Relation rel, Form_pg_attribute att, Node *expr)
+check_local_oid(Relation rel, Form_pg_attribute att, Node *expr, bool deparse)
 {
-	if (contains_local_oid(expr, NULL) &&
+	if (contains_local_oid(expr, &deparse) &&
 		(att->attgenerated == ATTRIBUTE_GENERATED_STORED || !relation_is_empty(rel)))
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -1026,9 +1133,60 @@ check_local_oid(Relation rel, Form_pg_attribute att, Node *expr)
 				 errhint("Use a stable key instead of tableoid or the numeric value of an object reference.")));
 }
 
+static void
+check_index_reference(List *pending, Oid indexid)
+{
+	if (list_member_oid(pending, indexid))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("column expression references index \"%s\" before it is available on the subscriber",
+						get_rel_name(indexid)),
+				 errhint("Define the expression in a separate ALTER TABLE after the index is in place.")));
+}
+
+/*
+ * Check the expression actually deparsed before these indexes are ready.
+ * pg_depend omits array elements, and a temporary domain default does not
+ * have a pg_attrdef row for the new column.
+ */
+static bool
+check_early_index_refs(Node *node, void *context)
+{
+	List	   *pending = context;
+
+	if (!node || !pending)
+		return false;
+	if (IsA(node, Const))
+	{
+		Const	   *c = castNode(Const, node);
+		Oid			type;
+		Oid			element;
+
+		if (c->constisnull)
+			return false;
+		type = getBaseType(c->consttype);
+		element = get_element_type(type);
+		if (type == REGCLASSOID)
+			check_index_reference(pending, DatumGetObjectId(c->constvalue));
+		else if (OidIsValid(element) && getBaseType(element) == REGCLASSOID)
+		{
+			ArrayIterator iter = array_create_iterator(DatumGetArrayTypeP(c->constvalue), 0, NULL);
+			Datum		value;
+			bool		isnull;
+
+			while (array_iterate(iter, &value, &isnull))
+				if (!isnull)
+					check_index_reference(pending, DatumGetObjectId(value));
+			array_free_iterator(iter);
+		}
+		return false;
+	}
+	return expression_tree_walker(node, check_early_index_refs, context);
+}
+
 /* Resolve local OIDs to SQL names before comparing expressions across nodes. */
 static char *
-generation_expression(Relation rel, AttrNumber attnum)
+generation_expression(Relation rel, AttrNumber attnum, List *pending_indexes)
 {
 	Form_pg_attribute att = TupleDescAttr(RelationGetDescr(rel), attnum - 1);
 	Node	   *expr = TupleDescGetDefault(RelationGetDescr(rel), attnum);
@@ -1036,7 +1194,8 @@ generation_expression(Relation rel, AttrNumber attnum)
 	if (expr == NULL)
 		elog(ERROR, "missing generation expression for attribute %d", attnum);
 	if (att->attgenerated == ATTRIBUTE_GENERATED_STORED)
-		check_local_oid(rel, att, expr);
+		check_local_oid(rel, att, expr, true);
+	check_early_index_refs(expr, pending_indexes);
 	return deparse_catalog_expr(expr, rel);
 }
 
@@ -1109,7 +1268,8 @@ format_default_change(const char *schema, const char *table,
 }
 
 static void
-format_column_def(Relation rel, Form_pg_attribute att, StringInfo buf)
+format_column_def(Relation rel, Form_pg_attribute att, StringInfo buf,
+				  List *pending_indexes)
 {
 	appendStringInfo(buf, "%s %s",
 					 quote_identifier(NameStr(att->attname)),
@@ -1119,12 +1279,13 @@ format_column_def(Relation rel, Form_pg_attribute att, StringInfo buf)
 		append_identity_clause(buf, rel, att, NIL);
 	else if (att->attgenerated != '\0')
 		appendStringInfo(buf, " GENERATED ALWAYS AS (%s) %s",
-						 generation_expression(rel, att->attnum),
+						 generation_expression(rel, att->attnum, pending_indexes),
 						 att->attgenerated == ATTRIBUTE_GENERATED_STORED ? "STORED" : "VIRTUAL");
 	else if (att->atthasdef)
 	{
 		Node	   *expr = TupleDescGetDefault(RelationGetDescr(rel), att->attnum);
 
+		check_early_index_refs(expr, pending_indexes);
 		appendStringInfo(buf, " DEFAULT %s", deparse_catalog_expr(expr, NULL));
 	}
 }
@@ -1146,7 +1307,7 @@ queue_column_types(List *types, TupleDesc desc)
 	return types;
 }
 
-/* Follow direct type references and function results, not function bodies. */
+/* Follow direct types and function or operator results in pg_depend. */
 static List *
 queue_expression_types(List *types, Oid classid, Oid objid)
 {
@@ -1189,26 +1350,11 @@ compare_enum_types(const ListCell *a, const ListCell *b)
 				  ((EnumType *) lfirst(b))->sortkey);
 }
 
-/* Keep the type traversal in sync with tools/schema.sql. */
+/* Expand only new roots, retaining the visited types across both passes. */
 static List *
-column_enums(Relation rel)
+expand_enum_types(List *types, int start, List **enums)
 {
-	TupleDesc	desc = RelationGetDescr(rel);
-	List	   *types = queue_column_types(NIL, desc);
-	List	   *enums = NIL;
-
-	/* A boolean result can depend on enums absent from the column layout. */
-	if (desc->constr)
-	{
-		for (int i = 0; i < desc->constr->num_defval; i++)
-		{
-			AttrNumber	attnum = desc->constr->defval[i].adnum;
-			Oid			def = GetAttrDefaultOid(RelationGetRelid(rel), attnum);
-
-			types = queue_expression_types(types, AttrDefaultRelationId, def);
-		}
-	}
-	for (int i = 0; i < list_length(types); i++)
+	for (int i = start; i < list_length(types); i++)
 	{
 		Oid			oid = list_nth_oid(types, i);
 		HeapTuple	tup = SearchSysCache1(TYPEOID, ObjectIdGetDatum(oid));
@@ -1244,13 +1390,59 @@ column_enums(Relation rel)
 			EnumType   *item = palloc_object(EnumType);
 
 			item->oid = oid;
-			item->name = psprintf("E%d:%s%d:%s", pg_mbstrlen(schema), schema,
-								  pg_mbstrlen(name), name);
+			/* A local check or index cannot supply a missing column dependency. */
+			item->name = psprintf("%c%d:%s%d:%s", start ? 'R' : 'E',
+								  pg_mbstrlen(schema), schema, pg_mbstrlen(name), name);
 			item->sortkey = pg_server_to_any(item->name, strlen(item->name), PG_UTF8);
-			enums = lappend(enums, item);
+			*enums = lappend(*enums, item);
 		}
 		ReleaseSysCache(tup);
 	}
+	return types;
+}
+
+/* Keep the type traversal in sync with tools/schema.sql. */
+static List *
+table_enums(Relation rel)
+{
+	TupleDesc	desc = RelationGetDescr(rel);
+	List	   *types = queue_column_types(NIL, desc);
+	List	   *enums = NIL;
+	int			ncolumn_types;
+
+	/* A boolean result can depend on enums absent from the column layout. */
+	if (desc->constr)
+	{
+		for (int i = 0; i < desc->constr->num_defval; i++)
+		{
+			AttrNumber	attnum = desc->constr->defval[i].adnum;
+			Oid			def = GetAttrDefaultOid(RelationGetRelid(rel), attnum);
+
+			types = queue_expression_types(types, AttrDefaultRelationId, def);
+		}
+	}
+
+	/*
+	 * Column dependencies must match exactly. Checks and indexes on an existing
+	 * subscriber may introduce extra enums of their own. Visit these last
+	 * so a shared type always keeps its column dependency.
+	 */
+	types = expand_enum_types(types, 0, &enums);
+	ncolumn_types = list_length(types);
+
+	if (desc->constr)
+	{
+		for (int i = 0; i < desc->constr->num_check; i++)
+		{
+			const char *name = desc->constr->check[i].ccname;
+			Oid			con = get_relation_constraint_oid(RelationGetRelid(rel), name, false);
+
+			types = queue_expression_types(types, ConstraintRelationId, con);
+		}
+	}
+	foreach_oid(idxoid, RelationGetIndexList(rel))
+		types = queue_expression_types(types, RelationRelationId, idxoid);
+	types = expand_enum_types(types, ncolumn_types, &enums);
 	list_free(types);
 
 	/* pg_depend scan order, local OIDs and server encodings can all differ. */
@@ -1258,12 +1450,13 @@ column_enums(Relation rel)
 	return enums;
 }
 
-/* Compare the same signature at registration and after a column change. */
+/* Use the same signature at registration and after changes to expressions. */
 static void
 append_enum_signature(StringInfo sig, Relation rel, const char *expected)
 {
 	int			start = sig->len;
-	List	   *enums = column_enums(rel);
+	int			expected_len = expected ? strlen(expected) : 0;
+	List	   *enums = table_enums(rel);
 
 	if (enums)
 	{
@@ -1275,7 +1468,16 @@ append_enum_signature(StringInfo sig, Relation rel, const char *expected)
 			ScanKeyData key;
 			SysScanDesc scan;
 			HeapTuple	row;
+			int			offset = sig->len - start;
 
+			/*
+			 * Skip subscriber-only dependencies. The next length-prefixed name in
+			 * the sorted publisher signature must still match in full.
+			 */
+			if (expected && item->name[0] == 'R' &&
+				(offset >= expected_len ||
+				 strncmp(expected + offset, item->name, strlen(item->name)) != 0))
+				continue;
 			appendStringInfoString(sig, item->name);
 			ScanKeyInit(&key, Anum_pg_enum_enumtypid, BTEqualStrategyNumber,
 						F_OIDEQ, ObjectIdGetDatum(item->oid));
@@ -1298,7 +1500,7 @@ append_enum_signature(StringInfo sig, Relation rel, const char *expected)
 				 errmsg("subscriber table \"%s.%s\" enum definitions do not match publisher",
 						get_namespace_name(RelationGetNamespace(rel)),
 						RelationGetRelationName(rel)),
-				 errhint("Compare enum dependencies, labels and their order, including defaults and generated expressions. Use matching pg_ddlsync builds.")));
+				 errhint("Compare enum labels and their order in columns, defaults, generated expressions, checks and indexes.")));
 }
 
 /*
@@ -1308,7 +1510,7 @@ append_enum_signature(StringInfo sig, Relation rel, const char *expected)
  * differing formula. The local lengths suffice for each comparison.
  */
 static char *
-build_column_signature(Relation rel, const char *expected, bool byte_lengths)
+build_column_signature(Relation rel, const char *expected)
 {
 	TupleDesc	desc = RelationGetDescr(rel);
 	StringInfoData sig;
@@ -1339,17 +1541,8 @@ build_column_signature(Relation rel, const char *expected, bool byte_lengths)
 
 		if (att->attisdropped || att->attgenerated == '\0')
 			continue;
-		/* Older publishers only included the layout in their signatures. */
-		if (expected && expected[start] == '\0')
-			ereport(ERROR,
-					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					 errmsg("registration for table \"%s.%s\" lacks the generated expression for column \"%s\"",
-							get_namespace_name(RelationGetNamespace(rel)),
-							RelationGetRelationName(rel), NameStr(att->attname)),
-					 errhint("Check the pg_ddlsync versions on the publisher and subscriber.")));
-		expr = generation_expression(rel, att->attnum);
-		appendStringInfo(&sig, "%d:%s",
-						 byte_lengths ? (int) strlen(expr) : pg_mbstrlen(expr), expr);
+		expr = generation_expression(rel, att->attnum, NIL);
+		appendStringInfo(&sig, "%d:%s", pg_mbstrlen(expr), expr);
 		if (expected && strncmp(expected + start, sig.data + start, sig.len - start) != 0)
 			ereport(ERROR,
 					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
@@ -1430,40 +1623,6 @@ append_owned_sequences(Oid relid, const char *schema, const char *table,
 	}
 }
 
-/*
- * CREATE TABLE and ADD COLUMN need the final names used by deparsed
- * expressions before a later command can create or rename an index.
- * During ALTER only expressions emitted before USING INDEX are at risk.
- */
-static void
-check_early_index_refs(Relation rel, Oid indexid, Bitmapset *columns)
-{
-	TupleConstr *constr = RelationGetDescr(rel)->constr;
-	SysScanDesc scan;
-	HeapTuple	tup;
-
-	if (!constr || !constr->num_defval)
-		return;
-	scan = begin_column_dependencies(indexid, 0);
-	while (HeapTupleIsValid(tup = systable_getnext(scan)))
-	{
-		Form_pg_depend dep = (Form_pg_depend) GETSTRUCT(tup);
-		ObjectAddress col;
-
-		if (dep->classid != AttrDefaultRelationId)
-			continue;
-		col = GetAttrDefaultColumnAddress(dep->objid);
-		if (col.objectId == RelationGetRelid(rel) &&
-			(!columns || bms_is_member(col.objectSubId, columns)))
-			ereport(ERROR,
-					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					 errmsg("column expression references index \"%s\" before it is available on the subscriber",
-							get_rel_name(indexid)),
-					 errhint("Define the expression in a separate ALTER TABLE after the index is in place.")));
-	}
-	end_catalog_scan(scan);
-}
-
 static char *
 build_bootstrap_sql(Relation rel, const char *schema, const char *table)
 {
@@ -1472,6 +1631,7 @@ build_bootstrap_sql(Relation rel, const char *schema, const char *table)
 	SysScanDesc scan;
 	HeapTuple	tup;
 	List	   *con_indexes = NIL;
+	List	   *indexes = RelationGetIndexList(rel);
 	ListCell   *lc;
 	char	   *cmt;
 	StringInfoData ddl;
@@ -1497,7 +1657,7 @@ build_bootstrap_sql(Relation rel, const char *schema, const char *table)
 		if (!first_col)
 			appendStringInfoString(&ddl, ", ");
 		first_col = false;
-		format_column_def(rel, att, &ddl);
+		format_column_def(rel, att, &ddl, indexes);
 	}
 
 	/*
@@ -1534,11 +1694,10 @@ build_bootstrap_sql(Relation rel, const char *schema, const char *table)
 	appendStringInfoChar(&ddl, ')');
 	appendStringInfoString(&ddl, post.data);
 	/* Constraints create their own indexes, but comments are independent. */
-	foreach(lc, RelationGetIndexList(rel))
+	foreach(lc, indexes)
 	{
 		Oid			idxoid = lfirst_oid(lc);
 
-		check_early_index_refs(rel, idxoid, NULL);
 		if (!list_member_oid(con_indexes, idxoid))
 			appendStringInfo(&ddl, "; %s", deparse_indexdef_safe(idxoid));
 		cmt = GetComment(idxoid, RelationRelationId, 0);
@@ -1588,30 +1747,26 @@ static char *
 build_register_payload(Relation rel, const char *schema, const char *table)
 {
 	bool		empty = relation_is_empty(rel);
-	char	   *sig = build_column_signature(rel, NULL, false);
+	char	   *sig = build_column_signature(rel, NULL);
 
-	/* pgoutput may transcode the text before replay. Keep ASCII unchanged. */
-	return psprintf("EMPTY=%d;%s=%d;%s%s", empty ? 1 : 0,
-					pg_is_ascii(sig) ? "SIGLEN" : "SIGCHR", pg_mbstrlen(sig), sig,
+	/* pgoutput may transcode the payload before replay. Count characters. */
+	return psprintf("EMPTY=%d;SIGCHR=%d;%s%s", empty ? 1 : 0, pg_mbstrlen(sig), sig,
 					empty ? build_bootstrap_sql(rel, schema, table) : "");
 }
 
 /* Return the bootstrap SQL after the length-delimited column signature. */
 static const char *
-parse_register_payload(const char *p, bool *empty, bool *byte_lengths, char **sig)
+parse_register_payload(const char *p, bool *empty, char **sig)
 {
 	char	   *end;
 	long		len;
-	size_t		remaining;
+	int			remaining;
+	int			bytes;
 
-	if (strncmp(p, "EMPTY=", 6) != 0 || (p[6] != '0' && p[6] != '1'))
+	if (strncmp(p, "EMPTY=", 6) != 0 || (p[6] != '0' && p[6] != '1') ||
+		strncmp(p + 7, ";SIGCHR=", 8) != 0)
 		goto malformed;
 	*empty = p[6] == '1';
-
-	/* Old SIGLEN events used byte lengths for both levels of framing. */
-	*byte_lengths = strncmp(p + 7, ";SIGLEN=", 8) == 0;
-	if (!*byte_lengths && strncmp(p + 7, ";SIGCHR=", 8) != 0)
-		goto malformed;
 	p += 15;
 	len = strtol(p, &end, 10);
 	if (end == p || *end != ';' || len < 0)
@@ -1619,19 +1774,13 @@ parse_register_payload(const char *p, bool *empty, bool *byte_lengths, char **si
 
 	p = end + 1;
 	remaining = strlen(p);
-	if ((size_t) len > remaining)
+	if (len > remaining)
 		goto malformed;
-	if (!*byte_lengths)
-	{
-		int			bytes = pg_mbcharcliplen(p, remaining, len);
-
-		if (pg_mbstrlen_with_len(p, bytes) != len)
-			goto malformed;
-		len = bytes;
-	}
-
-	*sig = pnstrdup(p, len);
-	return p + len;
+	bytes = pg_mbcharcliplen(p, remaining, len);
+	if (pg_mbstrlen_with_len(p, bytes) != len)
+		goto malformed;
+	*sig = pnstrdup(p, bytes);
+	return p + bytes;
 
 malformed:
 	ereport(ERROR,
@@ -2193,7 +2342,6 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 
 	if (event->op == DDL_REGISTER_TABLE)
 	{
-		bool		byte_lengths;
 		bool		pub_is_empty;
 		char	   *col_sig;
 		const char *bootstrap_sql;
@@ -2201,8 +2349,7 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 		Oid			relid;
 		bool		needs_mapping = false;
 
-		bootstrap_sql = parse_register_payload(event->sql, &pub_is_empty,
-											  &byte_lengths, &col_sig);
+		bootstrap_sql = parse_register_payload(event->sql, &pub_is_empty, &col_sig);
 
 		nspoid = get_namespace_oid(event->schema, true);
 		relid = OidIsValid(nspoid)
@@ -2236,7 +2383,7 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 			{
 				Relation	created = table_open(relid, AccessShareLock);
 
-				(void) build_column_signature(created, col_sig, byte_lengths);
+				(void) build_column_signature(created, col_sig);
 				table_close(created, NoLock);
 			}
 			needs_mapping = true;
@@ -2250,7 +2397,7 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 			LockRelationOid(relid, AccessShareLock);
 			subrel = table_open(relid, NoLock);
 			validate_managed_table(subrel);
-			(void) build_column_signature(subrel, col_sig, byte_lengths);
+			(void) build_column_signature(subrel, col_sig);
 
 			srstate = GetSubscriptionRelState(MySubscription->oid, relid, &lsn);
 			if (srstate == SUBREL_STATE_UNKNOWN && pub_is_empty &&
@@ -3653,7 +3800,7 @@ check_column_rewrite(Relation rel, TupleDesc old_desc, Form_pg_attribute att)
 
 	/* An existing stored column can itself be converted to a numeric type. */
 	if (!att->attgenerated || att->attnum <= old_desc->natts)
-		check_local_oid(rel, att, expr);
+		check_local_oid(rel, att, expr, false);
 	if (expr != NULL && contain_mutable_functions_after_planning((Expr *) expr) &&
 		!relation_is_empty(rel))
 		ereport(ERROR,
@@ -3664,6 +3811,58 @@ check_column_rewrite(Relation rel, TupleDesc old_desc, Form_pg_attribute att)
 }
 
 static void emit_command(DDLCommand *cmd, DDLOperation op, const char *sql);
+
+static void
+emit_enum_check(DDLCommand *command, Relation rel)
+{
+	StringInfoData sig;
+
+	if (!command->pubnames)
+		return;
+	initStringInfo(&sig);
+	append_enum_signature(&sig, rel, NULL);
+	if (sig.len)
+		emit_command(command, DDL_CHECK_ENUMS, sig.data);
+}
+
+/*
+ * pg_get_constraintdef loses USING INDEX. Keep attachment order because
+ * one rename can free the name for the next. Resolve the final index OIDs
+ * before formatting any expressions, regardless of subcommand order.
+ */
+static List *
+collect_index_attachments(Relation rel, List *cmds, List **attached, List **remaining)
+{
+	List	   *renamed = NIL;
+	ListCell   *lc;
+
+	foreach(lc, cmds)
+	{
+		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
+		Constraint *spec;
+		char	   *name;
+		char	   *sql;
+
+		if (cmd->subtype != AT_AddConstraint)
+			continue;
+		spec = castNode(Constraint, cmd->def);
+		if (!spec->indexname)
+			continue;
+		name = spec->conname ? spec->conname : spec->indexname;
+		sql = psprintf("ALTER TABLE ONLY %s ADD CONSTRAINT %s %s USING INDEX %s",
+					   quote_qualified_identifier(get_namespace_name(RelationGetNamespace(rel)),
+												  RelationGetRelationName(rel)),
+					   quote_identifier(name),
+					   spec->contype == CONSTR_PRIMARY ? "PRIMARY KEY" : "UNIQUE",
+					   quote_identifier(spec->indexname));
+
+		if (strcmp(name, spec->indexname) != 0)
+			renamed = lappend_oid(renamed, get_relname_relid(name, RelationGetNamespace(rel)));
+		*attached = lappend(*attached, name);
+		*remaining = lappend(*remaining, sql);
+	}
+	return renamed;
+}
 
 static void
 finish_alter_table(DDLCommand *command)
@@ -3678,8 +3877,7 @@ finish_alter_table(DDLCommand *command)
 	List	   *dropped_cons = pre->implicit_drops;
 	List	   *dropped_defaults = NIL;
 	List	   *attached_cons = NIL;
-	List	   *renamed_indexes = NIL;
-	Bitmapset  *early_columns = NULL;
+	List	   *renamed_indexes;
 	List	   *remaining = NIL;
 	List	   *checks = NIL;
 	StringInfoData type_sql = {0};
@@ -3709,6 +3907,8 @@ finish_alter_table(DDLCommand *command)
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("zero-column tables are not supported by pg_ddlsync")));
 
+	renamed_indexes = collect_index_attachments(rel, alter->cmds, &attached_cons, &remaining);
+
 	/*
 	 * Keep core's AT_PASS_DROP order, including DROP IDENTITY before
 	 * dropping a named NOT NULL. Collect later actions in the same pass.
@@ -3717,32 +3917,7 @@ finish_alter_table(DDLCommand *command)
 	{
 		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
 
-		if (cmd->subtype == AT_AddConstraint)
-		{
-			Constraint *spec = castNode(Constraint, cmd->def);
-
-			/*
-			 * pg_get_constraintdef loses USING INDEX.  Keep the original
-			 * index name and command order, since one attachment can rename
-			 * an index to free the name for the next one.
-			 */
-			if (spec->indexname)
-			{
-				char	   *name = spec->conname ? spec->conname : spec->indexname;
-				char	   *sql = psprintf("ALTER TABLE ONLY %s.%s ADD CONSTRAINT %s %s USING INDEX %s",
-										   quote_identifier(schema),
-										   quote_identifier(table),
-										   quote_identifier(name),
-										   spec->contype == CONSTR_PRIMARY ? "PRIMARY KEY" : "UNIQUE",
-										   quote_identifier(spec->indexname));
-
-				if (strcmp(name, spec->indexname) != 0)
-					renamed_indexes = lappend(renamed_indexes, name);
-				attached_cons = lappend(attached_cons, name);
-				remaining = lappend(remaining, sql);
-			}
-		}
-		else if (cmd->subtype == AT_ReplicaIdentity)
+		if (cmd->subtype == AT_ReplicaIdentity)
 			has_ri = true;
 		else if (cmd->subtype == AT_DropConstraint)
 		{
@@ -3824,10 +3999,8 @@ finish_alter_table(DDLCommand *command)
 			if (cmd->subtype == AT_AlterColumnType)
 				appendStringInfo(sql, "TYPE %s", format_column_type(TupleDescAttr(desc, attnum - 1)));
 			else
-			{
-				early_columns = bms_add_member(early_columns, attnum);
-				appendStringInfo(sql, "SET EXPRESSION AS (%s)", generation_expression(rel, attnum));
-			}
+				appendStringInfo(sql, "SET EXPRESSION AS (%s)",
+								 generation_expression(rel, attnum, renamed_indexes));
 		}
 	}
 
@@ -3862,9 +4035,7 @@ finish_alter_table(DDLCommand *command)
 			appendStringInfo(&sql, "ALTER TABLE ONLY %s.%s ADD COLUMN ",
 							 quote_identifier(schema),
 							 quote_identifier(table));
-			if (renamed_indexes && att->atthasdef)
-				early_columns = bms_add_member(early_columns, attnum);
-			format_column_def(rel, att, &sql);
+			format_column_def(rel, att, &sql, renamed_indexes);
 
 			/*
 			 * Use the publisher's inherited default (including NULL) for
@@ -3876,6 +4047,7 @@ finish_alter_table(DDLCommand *command)
 			{
 				Node	   *expr = get_typdefault(att->atttypid);
 
+				check_early_index_refs(expr, renamed_indexes);
 				appendStringInfo(&sql, " DEFAULT %s",
 								 expr ? deparse_catalog_expr(expr, NULL) : "NULL");
 			}
@@ -3907,8 +4079,6 @@ finish_alter_table(DDLCommand *command)
 		const char *name = NameStr(con->conname);
 		char	   *sql;
 
-		if (early_columns && str_list_member(renamed_indexes, name))
-			check_early_index_refs(rel, con->conindid, early_columns);
 		if (str_list_member(attached_cons, name))
 			continue;
 		if (!str_list_member(pre->connames, name) ||
@@ -3925,7 +4095,10 @@ finish_alter_table(DDLCommand *command)
 		if (con->contype == CONSTRAINT_NOTNULL)
 			emit_command(command, DDL_EXEC, sql);
 		else if (con->contype == CONSTRAINT_CHECK)
+		{
+			check_enums = true;
 			checks = lappend(checks, sql);
+		}
 		else
 			remaining = lappend(remaining, sql);
 	}
@@ -3981,17 +4154,9 @@ finish_alter_table(DDLCommand *command)
 		emit_command(command, DDL_EXEC, sql);
 	}
 
-	/* One check against the final layout, in the same transaction as all
-	 * subcommands. An incompatible target rolls back the entire rewrite. */
-	if (command->pubnames && (check_enums || type_sql.data))
-	{
-		StringInfoData sig;
-
-		initStringInfo(&sig);
-		append_enum_signature(&sig, rel, NULL);
-		if (sig.len)
-			emit_command(command, DDL_CHECK_ENUMS, sig.data);
-	}
+	/* One check against the final layout, in the same transaction. */
+	if (check_enums || type_sql.data)
+		emit_enum_check(command, rel);
 	table_close(rel, AccessShareLock);
 }
 
@@ -4424,8 +4589,8 @@ finish_index(DDLCommand *cmd)
 	Relation	rel = table_open(cmd->relid, AccessShareLock);
 	List	   *new_idxs = list_difference_oid(RelationGetIndexList(rel), cmd->indexes);
 	ListCell   *lc;
+	bool		check_enums = false;
 
-	table_close(rel, AccessShareLock);
 	/* ShareLock permits another index build to commit in between. */
 	foreach(lc, new_idxs)
 	{
@@ -4439,10 +4604,13 @@ finish_index(DDLCommand *cmd)
 		ReleaseSysCache(tuple);
 		if (ours)
 		{
-			check_published_index(idxoid, cmd->schema, cmd->table);
+			check_enums |= check_published_index(idxoid, cmd->schema, cmd->table);
 			emit_command(cmd, DDL_EXEC, deparse_indexdef_safe(idxoid));
 		}
 	}
+	if (check_enums)
+		emit_enum_check(cmd, rel);
+	table_close(rel, AccessShareLock);
 }
 
 static void

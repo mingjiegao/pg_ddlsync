@@ -127,6 +127,13 @@ for my $case (
 	['backfill', q{ALTER TABLE refs ADD COLUMN qty int, ADD COLUMN n bigint DEFAULT 'refs'::regclass::bigint}],
 	['numeric', q{ALTER TABLE refs ADD COLUMN n oid DEFAULT 'refs'::regclass}],
 	['nested', q{ALTER TABLE refs ADD COLUMN n int DEFAULT 1 + 'refs'::regclass::int}],
+	['least', 'ALTER TABLE refs ADD COLUMN n regclass GENERATED ALWAYS AS (least(src,ref)) STORED'],
+	['arrays', 'ALTER TABLE refs ADD COLUMN n bool GENERATED ALWAYS AS (ARRAY[src] < ARRAY[ref]) STORED'],
+	['sort', 'ALTER TABLE refs ADD COLUMN ordered regclass[] GENERATED ALWAYS AS (array_sort(ARRAY[src,ref])) STORED'],
+	['compare', 'ALTER TABLE refs ADD COLUMN cmp int GENERATED ALWAYS AS (btarraycmp(ARRAY[src],ARRAY[ref])) STORED'],
+	['nullif-oid', 'ALTER TABLE refs ADD COLUMN n oid GENERATED ALWAYS AS (NULLIF(src,ref)) STORED'],
+	['mixed', q{ALTER TABLE refs ADD COLUMN n bool GENERATED ALWAYS AS
+	    (src IN ('refs'::regclass, 42::oid)) STORED}],
 	['distinct-oid', q{ALTER TABLE refs ADD COLUMN is_local bool GENERATED ALWAYS AS
 	    (src::oid IS DISTINCT FROM 42::oid) STORED}],
 	['domain', q{ALTER TABLE refs ADD COLUMN n local_number DEFAULT 'refs'::regclass}],
@@ -173,11 +180,15 @@ my $ordered = q{SELECT 'alpha'::regclass::oid < 'beta'::regclass::oid};
 isnt($pub->safe_psql('postgres', $ordered), $sub->safe_psql('postgres', $ordered),
 	'the local object ordering differs');
 $pub->safe_psql('postgres', q{
-CREATE TABLE edges(id int PRIMARY KEY, a regclass, b regclass, tag int);
+CREATE TABLE edges(id int PRIMARY KEY, a regclass, b regclass, tag int,
+    allowed bool GENERATED ALWAYS AS (a IN ('alpha'::regclass,'beta'::regclass)) STORED,
+    CONSTRAINT different CHECK (NULLIF(a,b) IS NOT NULL),
+    CONSTRAINT permitted CHECK (b IN ('alpha'::regclass,'beta'::regclass)));
 CREATE UNIQUE INDEX by_tag ON edges(tag) WHERE a::oid > b::oid;
-CREATE TABLE sorted(a regclass, b regclass, CHECK (a::oid < b::oid))});
+CREATE TABLE sorted(a regclass, b regclass, CHECK (a::oid < b::oid));
+CREATE TABLE ranked(a regclass, b regclass, lo regclass GENERATED ALWAYS AS (least(a,b)) STORED)});
 $before = $pub->safe_psql('postgres', $channel_count);
-for my $case (['index', 'edges'], ['constraint', 'sorted'])
+for my $case (['index', 'edges'], ['constraint', 'sorted'], ['rank', 'ranked'])
 {
 	my ($key, $table) = @$case;
 	my ($rc, undef, $err) = $pub->psql('postgres', "SELECT ddlsync.register_table('$table')");
@@ -193,19 +204,35 @@ $before = $pub->safe_psql('postgres', $channel_count);
 for my $case (
 	['predicate', 'CREATE UNIQUE INDEX by_tag ON edges(tag) WHERE a::oid > b::oid'],
 	['expression', q{CREATE INDEX by_tag ON edges((tag + 'alpha'::regclass::bigint))}],
+	['greatest', 'CREATE INDEX by_tag ON edges((greatest(a,b)))'],
+	['arrays', 'CREATE INDEX by_tag ON edges(tag) WHERE ARRAY[a] >= ARRAY[b]'],
+	['nested', 'ALTER TABLE edges ADD CONSTRAINT ordered CHECK (a = least(a,b))'],
+	['mixed', q{CREATE INDEX by_tag ON edges(tag) WHERE a = ANY(ARRAY[42::oid, b::oid])}],
+	['numbers', q{ALTER TABLE edges ADD CHECK (a = ANY('{1,2}'::oid[])) NOT VALID}],
 	['check', 'ALTER TABLE edges ADD CONSTRAINT ordered CHECK (a::oid < b::oid)'])
 {
 	my ($rc, undef, $err) = $pub->psql('postgres', $case->[1]);
-	ok($rc && $err =~ /node-local OID/, "VALUE-02.$case->[0] rejects numeric OIDs") or diag($err);
+	ok($rc && $err =~ /node-local OID/, "VALUE-02.$case->[0] rejects node-local OIDs") or diag($err);
 }
 is($pub->safe_psql('postgres', $channel_count), $before, 'rejected rules emit no events');
 $pub->safe_psql('postgres', q{
 CREATE UNIQUE INDEX by_tag ON edges(tag) WHERE a = b;
 ALTER TABLE edges ADD CONSTRAINT ordered CHECK (a <> b);
-INSERT INTO edges VALUES (2,'alpha','beta',7)});
+CREATE INDEX allowed_edge ON edges(tag) WHERE a = ANY(ARRAY['alpha'::regclass,b]);
+SELECT ddlsync.refresh_table('edges');
+INSERT INTO edges VALUES (2,'alpha','beta',7),(3,'pg_class','beta',8)});
 $pub->wait_for_catchup('sub_rows');
 is($sub->safe_psql('postgres', 'SELECT * FROM edges ORDER BY id'),
-	"1|alpha|beta|7\n2|alpha|beta|7", 'VALUE-02.portable equality uses local references');
+	"1|alpha|beta|7|t\n2|alpha|beta|7|t\n3|pg_class|beta|8|f", 'VALUE-02.portable equality uses local references');
+is($sub->safe_psql('postgres', q{SELECT to_regclass('allowed_edge') IS NOT NULL}),
+	't', 'VALUE-02.membership IN, ANY and NULLIF null tests survive refresh');
+
+for my $case (['permitted', 'alpha', 'pg_class'], ['different', 'beta', 'beta'])
+{
+	my ($name, $a, $b) = @$case;
+	my ($rc, undef, $err) = $pub->psql('postgres', "INSERT INTO edges VALUES (4,'$a','$b',9)");
+	ok($rc && $err =~ /check constraint "$name"/, "VALUE-02.membership enforces $name") or diag($err);
+}
 
 $sub->stop;
 $pub->stop;

@@ -18,11 +18,22 @@ my $rows = 'SELECT id, advanced FROM orders ORDER BY id';
 my $registry = 'SELECT relid FROM ddlsync.managed_tables';
 my $report = q{\i tools/schema.sql};
 my ($origin, $definition, $old_bindir, $legacy);
+my $price = '12.34';
 my $bindir = q{SELECT setting FROM pg_config WHERE name='BINDIR'};
 {
 	local $ENV{PATH} = "$previous/bin$Config{path_sep}$ENV{PATH}";
 	$pub = node('pub', "$labels; CREATE PUBLICATION p_biz FOR ALL TABLES");
 	$sub = node('sub', $labels);
+	# Exercise decimal commas when available, including the old literal
+	# "$ 12,34" which a C-locale reader would interpret as 1234.00.
+	for my $locale ('es_AR.UTF-8', 'de_DE.UTF-8')
+	{
+		next if $pub->psql('postgres', "SET lc_monetary = '$locale'");
+		$_->safe_psql('postgres', "ALTER DATABASE postgres SET lc_monetary = '$locale'")
+		  for ($pub, $sub);
+		$price = '12,34';
+		last;
+	}
 	subscribe($pub, $sub, 'sales', undef, 'WITH (disable_on_error=true)');
 	$pub->safe_psql('postgres', q{
 CREATE TABLE orders (
@@ -45,7 +56,7 @@ INSERT INTO orders (history) VALUES ('{draft,done}')});
 		$pub->poll_query_until('postgres',
 			"SELECT NOT active FROM pg_replication_slots WHERE slot_name='sales'")
 		  or die 'old sender still running';
-		$pub->safe_psql('postgres', q{ALTER TABLE orders ADD COLUMN paid money DEFAULT '12.34'});
+		$pub->safe_psql('postgres', qq{ALTER TABLE orders ADD COLUMN paid money DEFAULT '$price'});
 	}
 	$sub->stop;
 	$pub->stop;
@@ -103,6 +114,14 @@ INSERT INTO orders (history) VALUES ('{done,draft}')});
 $pub->wait_for_catchup('sales');
 is($sub->safe_psql('postgres', 'SELECT id, advanced, qty FROM orders ORDER BY id'),
 	"1|t|8\n2|f|7", 'refresh, backfill, update and next identity survive upgrade');
+if ($legacy)
+{
+	for my $node ($pub, $sub)
+	{
+		is($node->safe_psql('postgres', 'SELECT paid::numeric FROM orders ORDER BY id'),
+			"12.34\n12.34", "old backfill and new write agree for $price on " . $node->name);
+	}
+}
 is($sub->safe_psql('postgres', $report), $pub->safe_psql('postgres', $report),
 	'new definitions agree');
 $sub->stop;

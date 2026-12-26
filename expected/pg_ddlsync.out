@@ -214,7 +214,7 @@ SELECT protocol_version, op_type, schema_name, table_name, pub_names, ddl_sql
 FROM ddlsync.ddl_channel
 ORDER BY ctid;
 protocol_version|op_type|schema_name|table_name|pub_names|ddl_sql
-2|register_table|app|orders|{p_biz}|EMPTY=0;SIGLEN=103;id:integer:1:-;code:text:1:-;balance:integer:0:-;note:text:0:-;created_at:timestamp with time zone:1:-;
+2|register_table|app|orders|{p_biz}|EMPTY=0;SIGCHR=103;id:integer:1:-;code:text:1:-;balance:integer:0:-;note:text:0:-;created_at:timestamp with time zone:1:-;
 2|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders ADD COLUMN amount integer DEFAULT 10
 2|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders ADD COLUMN qty integer DEFAULT 1
 2|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders ADD COLUMN status app.order_status DEFAULT 'new'::app.order_status
@@ -236,6 +236,7 @@ protocol_version|op_type|schema_name|table_name|pub_names|ddl_sql
 2|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders DROP CONSTRAINT chk_qty_valid RESTRICT
 2|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders DROP COLUMN line_total RESTRICT
 2|ddl|app|orders|{p_biz}|CREATE INDEX idx_orders_code_lower ON app.orders USING btree (lower(code)) WHERE (qty > 0)
+2|check_enums|app|orders|{p_biz}|E3:app12:order_status3:new4:paid6:closed
 2|ddl|app|orders|{p_biz}|ALTER INDEX app.idx_orders_code_lower RENAME TO idx_orders_code_norm
 2|ddl|app|orders|{p_biz}|COMMENT ON TABLE app.orders IS 'Order table'
 2|ddl|app|orders|{p_biz}|COMMENT ON COLUMN app.orders.code IS 'Unique order code'
@@ -245,10 +246,10 @@ protocol_version|op_type|schema_name|table_name|pub_names|ddl_sql
 2|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders REPLICA IDENTITY DEFAULT
 2|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders RENAME COLUMN amount TO total
 2|ddl|app|orders|{p_biz}|ALTER TABLE ONLY app.orders RENAME TO sales
-2|register_table|app|extra|{p_biz}|EMPTY=1;SIGLEN=15;id:integer:1:-;CREATE SCHEMA IF NOT EXISTS app; CREATE TABLE app.extra (id integer, CONSTRAINT extra_id_not_null NOT NULL id); ALTER TABLE ONLY app.extra ADD CONSTRAINT extra_pkey PRIMARY KEY (id)
+2|register_table|app|extra|{p_biz}|EMPTY=1;SIGCHR=15;id:integer:1:-;CREATE SCHEMA IF NOT EXISTS app; CREATE TABLE app.extra (id integer, CONSTRAINT extra_id_not_null NOT NULL id); ALTER TABLE ONLY app.extra ADD CONSTRAINT extra_pkey PRIMARY KEY (id)
 2|unregister_table|app|extra|{p_biz}|
 2|drop_table|app|sales|{p_biz}|DROP TABLE app.sales RESTRICT
-(34 rows)
+(35 rows)
 \pset format aligned
 DELETE FROM ddlsync.ddl_channel;
 SELECT count(*) FROM ddlsync.ddl_channel;

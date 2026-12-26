@@ -293,13 +293,17 @@ my $indexed = q{
 CREATE TABLE labels(id int PRIMARY KEY, src regclass);
 ALTER TABLE labels ALTER src SET DEFAULT 'labels_pkey'::regclass};
 my $generated = q{
-ALTER TABLE labels ALTER src DROP DEFAULT;
+ALTER TABLE labels DROP COLUMN refs;
 CREATE INDEX labels_src ON labels(src);
 ALTER TABLE labels ADD COLUMN valid boolean GENERATED ALWAYS AS
     ('labels_src'::regclass IS NOT NULL) STORED};
 $before = publish($events);
 publish($indexed);
 rejected('IDX-05.default', "SELECT ddlsync.register_table('labels')",
+	qr/column expression references index "labels_pkey"/);
+publish(q{
+ALTER TABLE labels ALTER src DROP DEFAULT, ADD COLUMN refs regclass[] DEFAULT '{NULL,labels_pkey}'});
+rejected('IDX-05.array', "SELECT ddlsync.register_table('labels')",
 	qr/column expression references index "labels_pkey"/);
 publish($generated);
 rejected('IDX-05.generated', "SELECT ddlsync.register_table('labels')",
@@ -330,6 +334,10 @@ is(target(q{SELECT obj_description(oid, 'pg_constraint') FROM pg_constraint
 WHERE conrelid='parcels'::regclass AND conname='a_check'}), 'kept',
 	'IDX-05.check creates the index before its dependent CHECK and comment');
 
+# The domain default is injected into ADD COLUMN only if no override is present.
+my $domain = q{CREATE DOMAIN key_ref AS regclass DEFAULT 'original_key'::regclass};
+publish($domain);
+target($domain);
 $before = publish($events);
 rejected('IDX-05.early', q{ALTER TABLE parcels
     ADD CONSTRAINT renamed UNIQUE USING INDEX original_key,
@@ -341,11 +349,23 @@ rejected('IDX-05.rewrite', q{ALTER TABLE parcels
     ALTER matched SET EXPRESSION AS (src IS NOT DISTINCT FROM 'original_key'::regclass),
     ADD CONSTRAINT renamed UNIQUE USING INDEX original_key},
 	qr/column expression references index "renamed"/);
+rejected('IDX-05.domain', q{ALTER TABLE parcels
+    ADD COLUMN ref key_ref, ADD CONSTRAINT renamed UNIQUE USING INDEX original_key},
+	qr/column expression references index "renamed"/);
+for my $type ('regclass', 'key_ref')
+{
+	rejected("IDX-05.array $type", qq{ALTER TABLE parcels
+    ADD COLUMN refs ${type}[] DEFAULT '{NULL,parcels_pkey,original_key}',
+    ADD CONSTRAINT renamed UNIQUE USING INDEX original_key},
+		qr/column expression references index "renamed"/);
+}
 is(publish($events), $before, 'failed attachments emitted no events');
 publish(q{
 ALTER TABLE parcels ADD CONSTRAINT renamed UNIQUE USING INDEX original_key,
+    ADD COLUMN override_ref key_ref DEFAULT 'parcels_pkey'::regclass,
     ALTER src SET DEFAULT 'renamed'::regclass;
 INSERT INTO parcels(id) VALUES (1);
+ALTER TABLE parcels ADD COLUMN ref key_ref, ADD COLUMN refs regclass[] DEFAULT '{NULL,renamed}';
 ALTER TABLE parcels ALTER matched SET EXPRESSION AS (src IS NOT DISTINCT FROM 'renamed'::regclass);
 ALTER TABLE parcels ADD CONSTRAINT z_key UNIQUE(id),
     ALTER src SET DEFAULT 'z_key'::regclass,
@@ -354,7 +374,9 @@ INSERT INTO parcels(id) VALUES (2)});
 $pub->wait_for_catchup('bounds');
 for my $n ($pub, $sub)
 {
-	is($n->safe_psql('postgres', 'TABLE parcels ORDER BY id'), "1|renamed|t\n2|z_key|f",
+	is($n->safe_psql('postgres', 'SELECT DISTINCT override_ref,ref,refs FROM parcels'),
+		'parcels_pkey|renamed|{NULL,renamed}', 'IDX-05.domain override and later backfill on ' . $n->name);
+	is($n->safe_psql('postgres', 'SELECT id,src,matched FROM parcels ORDER BY id'), "1|renamed|t\n2|z_key|f",
 		'IDX-05.alter resolves defaults after attachment and index creation on ' . $n->name);
 }
 
