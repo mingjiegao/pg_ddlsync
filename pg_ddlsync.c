@@ -3163,10 +3163,8 @@ find_managed_rel_in_schema(List *managed_relids, Oid nspoid)
 
 /* A standalone RESTART only changes sequence state. */
 static bool
-identity_restart_only(AlterTableCmd *cmd)
+sequence_restart_only(List *options)
 {
-	List	   *options = castNode(List, cmd->def);
-
 	return list_length(options) == 1 && find_defelem(options, "restart");
 }
 
@@ -3312,7 +3310,7 @@ validate_alter_table_cmds_pre(AlterTableStmt *alter, Oid relid)
 				break;
 
 			case AT_SetIdentity:
-				if (identity_restart_only(cmd))
+				if (sequence_restart_only(castNode(List, cmd->def)))
 					break;
 				pg_fallthrough;
 			case AT_AddIdentity:
@@ -3765,7 +3763,7 @@ finish_alter_table(DDLCommand *command)
 		}
 		else if ((cmd->subtype == AT_AddIdentity &&
 				  !str_list_member(pre->ident_colnames, cmd->name)) ||
-				 (cmd->subtype == AT_SetIdentity && !identity_restart_only(cmd)))
+				 (cmd->subtype == AT_SetIdentity && !sequence_restart_only(castNode(List, cmd->def))))
 		{
 			AttrNumber	attnum = get_attnum(relid, cmd->name);
 			Form_pg_attribute att = TupleDescAttr(desc, attnum - 1);
@@ -4344,6 +4342,52 @@ check_publication_routes(DDLCommand *cmd)
 	}
 }
 
+/*
+ * An owned sequence is part of the table definition. Independent sequence
+ * DDL would leave later defaults or name reuse pointing at different objects.
+ */
+static void
+check_sequence_table(DDLCommand *cmd, Oid relid)
+{
+	if (capture_target(cmd, relid))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot change a sequence independently of pg_ddlsync registered table \"%s.%s\"",
+						get_namespace_name(get_rel_namespace(relid)), get_rel_name(relid)),
+				 errhint("Use ALTER TABLE for identity options. Make other structural sequence changes before registration.")));
+}
+
+static void
+check_sequence_owner(DDLCommand *cmd, Oid seqid)
+{
+	Oid			owner;
+	int32		attnum;
+
+	if (OidIsValid(seqid) && get_rel_relkind(seqid) == RELKIND_SEQUENCE &&
+		(sequenceIsOwned(seqid, DEPENDENCY_AUTO, &owner, &attnum) ||
+		 sequenceIsOwned(seqid, DEPENDENCY_INTERNAL, &owner, &attnum)))
+	{
+		LockRelationOid(owner, AccessShareLock);
+		check_sequence_table(cmd, owner);
+	}
+}
+
+/* OWNED BY can also introduce a link from a previously unrelated sequence. */
+static void
+check_owned_by(DDLCommand *cmd, List *options)
+{
+	DefElem    *opt = find_defelem(options, "owned_by");
+	List	   *names = opt ? castNode(List, opt->arg) : NIL;
+
+	if (list_length(names) > 1)
+	{
+		List	   *relname = list_copy_head(names, list_length(names) - 1);
+		RangeVar   *table = makeRangeVarFromNameList(relname);
+
+		check_sequence_table(cmd, RangeVarGetRelid(table, AccessShareLock, true));
+	}
+}
+
 static void
 prepare_rename(DDLCommand *cmd, RenameStmt *r)
 {
@@ -4378,6 +4422,7 @@ prepare_rename(DDLCommand *cmd, RenameStmt *r)
 	if (r->relation == NULL)
 		return;
 	relid = lock_rename_target(r, &cmd->subname);
+	check_sequence_owner(cmd, relid);
 	if (!capture_target(cmd, relid))
 		return;
 	if (r->renameType != OBJECT_TABLE &&
@@ -4552,6 +4597,16 @@ prepare_drop(DDLCommand *cmd, DropStmt *drop)
 	if (drop->removeType == OBJECT_TABLE || drop->removeType == OBJECT_INDEX)
 	{
 		prepare_drop_relation(cmd, drop);
+		return;
+	}
+	if (drop->removeType == OBJECT_SEQUENCE)
+	{
+		foreach(lc, drop->objects)
+		{
+			RangeVar   *rv = makeRangeVarFromNameList(lfirst(lc));
+
+			check_sequence_owner(cmd, lock_ddl_target(rv, false, AccessExclusiveLock, true));
+		}
 		return;
 	}
 	if (drop->removeType == OBJECT_SCHEMA)
@@ -4819,6 +4874,31 @@ prepare_utility(DDLCommand *cmd, Node *stmt)
 		case T_TruncateStmt:
 			check_truncate(cmd, castNode(TruncateStmt, stmt));
 			break;
+		case T_CreateSeqStmt:
+			{
+				CreateSeqStmt *seq = castNode(CreateSeqStmt, stmt);
+
+				if (!seq->if_not_exists ||
+					!OidIsValid(get_relname_relid(seq->sequence->relname,
+												 RangeVarGetCreationNamespace(seq->sequence))))
+					check_owned_by(cmd, seq->options);
+				break;
+			}
+		case T_AlterSeqStmt:
+			{
+				AlterSeqStmt *seq = castNode(AlterSeqStmt, stmt);
+				Oid			seqid;
+
+				if (sequence_restart_only(seq->options))
+					break;
+				seqid = lock_ddl_target(seq->sequence, false, ShareRowExclusiveLock, false);
+				if (OidIsValid(seqid))
+				{
+					check_sequence_owner(cmd, seqid);
+					check_owned_by(cmd, seq->options);
+				}
+				break;
+			}
 		case T_CreateStmt:
 		case T_CreateForeignTableStmt:
 			cmd->inheritance_peers = ((CreateStmt *) stmt)->inhRelations;
