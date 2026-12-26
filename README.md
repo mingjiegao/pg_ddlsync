@@ -276,6 +276,8 @@ Registration copies logical definitions. Physical placement and tuning, includin
 
 Use `ADD CONSTRAINT ... UNIQUE USING INDEX` or `PRIMARY KEY USING INDEX` to attach an existing unique index on both nodes. A multi-action `ALTER TABLE` can also reuse the name of a constraint removed by `DROP COLUMN`. Related type changes replay together before new generated columns, in either input order.
 
+When a column expression names an index on its own table, create the index before setting the expression. An empty table cannot bootstrap with that reference. Register first and then set the default or add the generated column. When attaching an index under a new name, put dependent new columns and generation expressions in a later statement.
+
 Use separate statements in one transaction to drop and recreate the same column name, or to add a column and then alter its default or nullability. Combining these actions on the same column in one `ALTER TABLE` is rejected. For a single backfill, `ADD COLUMN qty integer NOT NULL DEFAULT 4` works directly.
 
 Use one pair of brackets for array columns, such as `integer[]`. PostgreSQL still accepts multidimensional values. Registration and migrations reject declarations like `integer[][]`. Arrays inferred by `LIKE` or `CREATE TABLE AS` can have zero declared dimensions and need an explicit declaration before registration. Check the [schema report](docs/operations.md#compare-definitions) and use the actual element type, for example `ALTER TABLE orders ALTER COLUMN cells TYPE integer[]`.

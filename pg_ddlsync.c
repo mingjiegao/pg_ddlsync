@@ -1429,6 +1429,40 @@ append_owned_sequences(Oid relid, const char *schema, const char *table,
 	}
 }
 
+/*
+ * CREATE TABLE and ADD COLUMN need the final names used by deparsed
+ * expressions before a later command can create or rename an index.
+ * During ALTER only expressions emitted before USING INDEX are at risk.
+ */
+static void
+check_early_index_refs(Relation rel, Oid indexid, Bitmapset *columns)
+{
+	TupleConstr *constr = RelationGetDescr(rel)->constr;
+	SysScanDesc scan;
+	HeapTuple	tup;
+
+	if (!constr || !constr->num_defval)
+		return;
+	scan = begin_column_dependencies(indexid, 0);
+	while (HeapTupleIsValid(tup = systable_getnext(scan)))
+	{
+		Form_pg_depend dep = (Form_pg_depend) GETSTRUCT(tup);
+		ObjectAddress col;
+
+		if (dep->classid != AttrDefaultRelationId)
+			continue;
+		col = GetAttrDefaultColumnAddress(dep->objid);
+		if (col.objectId == RelationGetRelid(rel) &&
+			(!columns || bms_is_member(col.objectSubId, columns)))
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("column expression references index \"%s\" before it is available on the subscriber",
+							get_rel_name(indexid)),
+					 errhint("Define the expression in a separate ALTER TABLE after the index is in place.")));
+	}
+	end_catalog_scan(scan);
+}
+
 static char *
 build_bootstrap_sql(Relation rel, const char *schema, const char *table)
 {
@@ -1441,11 +1475,13 @@ build_bootstrap_sql(Relation rel, const char *schema, const char *table)
 	char	   *cmt;
 	StringInfoData ddl;
 	StringInfoData post;
+	StringInfoData checks;
 	bool		first_col = true;
 	int			i;
 
 	initStringInfo(&ddl);
 	initStringInfo(&post);
+	initStringInfo(&checks);
 	appendStringInfo(&ddl, "CREATE SCHEMA IF NOT EXISTS %s", quote_identifier(schema));
 	append_owned_sequences(relid, schema, table, &ddl, &post);
 	appendStringInfo(&ddl, "; CREATE TABLE %s.%s (", quote_identifier(schema),
@@ -1472,20 +1508,21 @@ build_bootstrap_sql(Relation rel, const char *schema, const char *table)
 	while (HeapTupleIsValid(tup = systable_getnext(scan)))
 	{
 		Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(tup);
+		StringInfo	dest = con->contype == CONSTRAINT_CHECK ? &checks : &post;
 
 		if (con->contype == CONSTRAINT_NOTNULL && con->convalidated)
 			appendStringInfo(&ddl, ", CONSTRAINT %s %s",
 							 quote_identifier(NameStr(con->conname)),
 							 deparse_constraintdef_safe(con->oid));
 		else
-			appendStringInfo(&post, "; %s", format_add_constraint(schema, table, con));
+			appendStringInfo(dest, "; %s", format_add_constraint(schema, table, con));
 
 		if (OidIsValid(con->conindid))
 			con_indexes = lappend_oid(con_indexes, con->conindid);
 
 		cmt = GetComment(con->oid, ConstraintRelationId, 0);
 		if (cmt != NULL)
-			appendStringInfo(&post, "; COMMENT ON CONSTRAINT %s ON %s.%s IS %s",
+			appendStringInfo(dest, "; COMMENT ON CONSTRAINT %s ON %s.%s IS %s",
 							 quote_identifier(NameStr(con->conname)),
 							 quote_identifier(schema),
 							 quote_identifier(table),
@@ -1500,6 +1537,7 @@ build_bootstrap_sql(Relation rel, const char *schema, const char *table)
 	{
 		Oid			idxoid = lfirst_oid(lc);
 
+		check_early_index_refs(rel, idxoid, NULL);
 		if (!list_member_oid(con_indexes, idxoid))
 			appendStringInfo(&ddl, "; %s", deparse_indexdef_safe(idxoid));
 		cmt = GetComment(idxoid, RelationRelationId, 0);
@@ -1510,6 +1548,8 @@ build_bootstrap_sql(Relation rel, const char *schema, const char *table)
 							 quote_literal_cstr(cmt));
 	}
 
+	/* A CHECK may name an index on this table via regclass. */
+	appendStringInfoString(&ddl, checks.data);
 	if (RelationGetForm(rel)->relreplident != REPLICA_IDENTITY_DEFAULT)
 		appendStringInfo(&ddl, "; %s",
 						 build_replica_identity_sql(rel, schema, table));
@@ -3633,7 +3673,10 @@ finish_alter_table(DDLCommand *command)
 	List	   *dropped_cons = pre->implicit_drops;
 	List	   *dropped_defaults = NIL;
 	List	   *attached_cons = NIL;
-	List	   *other_constraints = NIL;
+	List	   *renamed_indexes = NIL;
+	Bitmapset  *early_columns = NULL;
+	List	   *remaining = NIL;
+	List	   *checks = NIL;
 	StringInfoData type_sql = {0};
 	StringInfoData expr_sql = {0};
 	bool		check_enums = false;
@@ -3688,8 +3731,10 @@ finish_alter_table(DDLCommand *command)
 										   spec->contype == CONSTR_PRIMARY ? "PRIMARY KEY" : "UNIQUE",
 										   quote_identifier(spec->indexname));
 
+				if (strcmp(name, spec->indexname) != 0)
+					renamed_indexes = lappend(renamed_indexes, name);
 				attached_cons = lappend(attached_cons, name);
-				other_constraints = lappend(other_constraints, sql);
+				remaining = lappend(remaining, sql);
 			}
 		}
 		else if (cmd->subtype == AT_ReplicaIdentity)
@@ -3774,7 +3819,10 @@ finish_alter_table(DDLCommand *command)
 			if (cmd->subtype == AT_AlterColumnType)
 				appendStringInfo(sql, "TYPE %s", format_column_type(TupleDescAttr(desc, attnum - 1)));
 			else
+			{
+				early_columns = bms_add_member(early_columns, attnum);
 				appendStringInfo(sql, "SET EXPRESSION AS (%s)", generation_expression(rel, attnum));
+			}
 		}
 	}
 
@@ -3809,6 +3857,8 @@ finish_alter_table(DDLCommand *command)
 			appendStringInfo(&sql, "ALTER TABLE ONLY %s.%s ADD COLUMN ",
 							 quote_identifier(schema),
 							 quote_identifier(table));
+			if (renamed_indexes && att->atthasdef)
+				early_columns = bms_add_member(early_columns, attnum);
 			format_column_def(rel, att, &sql);
 
 			/*
@@ -3852,6 +3902,8 @@ finish_alter_table(DDLCommand *command)
 		const char *name = NameStr(con->conname);
 		char	   *sql;
 
+		if (early_columns && str_list_member(renamed_indexes, name))
+			check_early_index_refs(rel, con->conindid, early_columns);
 		if (str_list_member(attached_cons, name))
 			continue;
 		if (!str_list_member(pre->connames, name) ||
@@ -3867,8 +3919,10 @@ finish_alter_table(DDLCommand *command)
 		check_constraint_expression(tup);
 		if (con->contype == CONSTRAINT_NOTNULL)
 			emit_command(command, DDL_EXEC, sql);
+		else if (con->contype == CONSTRAINT_CHECK)
+			checks = lappend(checks, sql);
 		else
-			other_constraints = lappend(other_constraints, sql);
+			remaining = lappend(remaining, sql);
 	}
 	end_catalog_scan(scan);
 
@@ -3888,7 +3942,7 @@ finish_alter_table(DDLCommand *command)
 				continue;
 			check_enums = true;
 			sql = format_default_change(schema, table, cmd->name, expr);
-			emit_command(command, DDL_EXEC, sql);
+			remaining = lappend(remaining, sql);
 		}
 		else if ((cmd->subtype == AT_AddIdentity &&
 				  !str_list_member(pre->ident_colnames, cmd->name)) ||
@@ -3910,8 +3964,8 @@ finish_alter_table(DDLCommand *command)
 		}
 	}
 
-	/* Add or validate the remaining constraints. */
-	foreach(lc, other_constraints)
+	/* SET DEFAULT and CHECK can depend on newly created or renamed indexes. */
+	foreach(lc, list_concat(remaining, checks))
 		emit_command(command, DDL_EXEC, lfirst(lc));
 
 	/* REPLICA IDENTITY */
