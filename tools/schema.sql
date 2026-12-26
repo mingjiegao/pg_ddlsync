@@ -29,9 +29,25 @@ FROM targets t
 LEFT JOIN pg_class c ON c.oid = t.relid
 LEFT JOIN ddlsync.managed_tables m ON m.relid = t.relid
 CROSS JOIN LATERAL (
-    WITH attrs AS (
+    WITH RECURSIVE attrs AS (
         SELECT * FROM pg_attribute
         WHERE attrelid = c.oid AND attnum > 0 AND NOT attisdropped
+    ), types(oid) AS (
+        -- Visit shared subtypes once per table, independently of local OIDs.
+        SELECT atttypid FROM attrs
+        UNION
+        SELECT child.oid
+        FROM types t JOIN pg_type ty ON ty.oid = t.oid
+        CROSS JOIN LATERAL (
+            SELECT ty.typelem WHERE ty.typsubscript = 'array_subscript_handler'::regproc
+            UNION ALL
+            SELECT ty.typbasetype WHERE ty.typtype = 'd'
+            UNION ALL
+            SELECT atttypid FROM pg_attribute
+            WHERE attrelid = ty.typrelid AND ty.typtype = 'c'
+                AND attnum > 0 AND NOT attisdropped
+        ) child(oid)
+        WHERE child.oid <> 0
     )
     SELECT 'table' AS object, 'registration' AS property,
            CASE WHEN c.oid IS NULL THEN 'missing table'
@@ -77,6 +93,9 @@ CROSS JOIN LATERAL (
     CROSS JOIN LATERAL (VALUES
         ('domain base', CASE WHEN ty.typtype = 'd'
              THEN format_type(ty.typbasetype, ty.typtypmod) END),
+        ('domain not null', CASE WHEN ty.typtype = 'd' THEN ty.typnotnull::text END),
+        ('domain collation', CASE WHEN ty.typtype = 'd'
+             THEN nullif(ty.typcollation, 0)::regcollation::text END),
         ('domain default', pg_get_expr(ty.typdefaultbin, 0)),
         ('domain constraints', (SELECT jsonb_agg(pg_get_constraintdef(oid)
              ORDER BY conname)::text FROM pg_constraint WHERE contypid = ty.oid)),
@@ -86,7 +105,7 @@ CROSS JOIN LATERAL (
              nullif(attcollation, 0)::regcollation::text) ORDER BY attnum)::text
              FROM pg_attribute WHERE attrelid = ty.typrelid AND attnum > 0 AND NOT attisdropped))
     ) p(key, val)
-    WHERE ty.oid IN (SELECT atttypid FROM attrs) AND ty.typtype IN ('d', 'e', 'c')
+    WHERE ty.oid IN (SELECT oid FROM types) AND ty.typtype IN ('d', 'e', 'c')
     UNION ALL
     SELECT 'collation ' || co.oid::regcollation::text, 'definition',
            jsonb_build_object('provider', coalesce(db.datlocprovider, co.collprovider),
@@ -97,7 +116,15 @@ CROSS JOIN LATERAL (
                'actual', pg_collation_actual_version(co.oid))::text
     FROM pg_collation co
     LEFT JOIN pg_database db ON co.collprovider = 'd' AND db.datname = current_database()
-    WHERE co.oid IN (SELECT attcollation FROM attrs)
+    WHERE co.oid IN (
+        SELECT attcollation FROM attrs
+        UNION ALL
+        SELECT typcollation FROM pg_type WHERE oid IN (SELECT oid FROM types) AND typtype = 'd'
+        UNION ALL
+        SELECT a.attcollation FROM pg_type ty JOIN pg_attribute a ON a.attrelid = ty.typrelid
+        WHERE ty.oid IN (SELECT oid FROM types) AND ty.typtype = 'c'
+          AND a.attnum > 0 AND NOT a.attisdropped
+    )
     UNION ALL
     -- Inspect direct function references without walking arbitrary function bodies.
     SELECT DISTINCT 'function ' || f.oid::regprocedure::text, 'definition', pg_get_functiondef(f.oid)
@@ -105,11 +132,11 @@ CROSS JOIN LATERAL (
         SELECT 'pg_attrdef'::regclass AS classid, oid FROM pg_attrdef WHERE adrelid = c.oid
         UNION ALL
         SELECT 'pg_constraint'::regclass, oid FROM pg_constraint
-        WHERE conrelid = c.oid OR contypid IN (SELECT atttypid FROM attrs)
+        WHERE conrelid = c.oid OR contypid IN (SELECT oid FROM types)
         UNION ALL
         SELECT 'pg_class'::regclass, indexrelid FROM pg_index WHERE indrelid = c.oid
         UNION ALL
-        SELECT 'pg_type'::regclass, atttypid FROM attrs
+        SELECT 'pg_type'::regclass, oid FROM types
     ) src
     JOIN pg_depend dep ON dep.classid = src.classid AND dep.objid = src.oid
     JOIN pg_proc f ON dep.refclassid = 'pg_proc'::regclass AND dep.refobjid = f.oid

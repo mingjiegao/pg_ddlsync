@@ -197,6 +197,9 @@ my @general = (
 
 my @types = (@general,
 	['array', 'integer[]', 'ARRAY[1,NULL,3]', "'{}'"],
+	['enum-array', 'stage[]', "'{draft,NULL}'", "'{done}'"],
+	['domain-array', 'price[]', "'{10.92,NULL}'", "'{122.43}'"],
+	['composite-array', 'point_pair[]', q|'{"(5,7)",NULL}'|, q|'{"(3,1)"}'|],
 	['composite', 'point_pair', 'ROW(5,7)::point_pair', 'ROW(3,1)::point_pair'],
 	['domain', 'price', '10.92', '1223.43'],
 	['enum', 'stage', "'draft'", "'done'"],

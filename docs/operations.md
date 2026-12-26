@@ -27,6 +27,54 @@ The report is read-only. It shows the incoming channel subscription, local table
 
 `unknown` means the local catalog or statistics view supplied no value.
 
+## Publisher promotion
+
+By default a publisher can queue migrations while a subscriber is paused. To require a current route before a migration, run the following as a superuser in the migration session or configure it on every potential publisher.
+
+```sql
+SET pg_ddlsync.require_ready_ddl = on;
+```
+
+With local capture enabled, the check runs before managed schema changes such as column additions, renames, index creation and table drops. Each matching stream must include `p_ddl`. Without an explicit list, all current `pgoutput` slots in the database must be ready, including unrelated ones. At least one stream must carry a publication for the table. A surviving stream can hide a destination that was already missing at statement start.
+
+For a fan-out migration, give the publisher the expected slot names. Use the slots from the deployment inventory, including any that are currently absent. The names are logical replication slot names on the publisher. Subscription names may differ.
+
+```sql
+BEGIN;
+SET LOCAL pg_ddlsync.required_ddl_slots = 'shop, archive';
+ALTER TABLE public.orders ADD COLUMN qty integer DEFAULT 5;
+COMMIT;
+```
+
+A nonempty list enables the guard independently. Every listed slot must stream the channel and a business publication covering each changed table. Choose a separate list for a table with different destinations. Unlisted inactive slots may remain offline. Active streams still undergo publication checks. This setting does not change the registration or diagnostic functions.
+
+The publisher checks the destinations again before commit. Resetting a setting does not remove checks already scheduled in the transaction. Rolling back a savepoint removes its checks. A stream can still stop after the final check. These checks do not establish WAL continuity for a recreated slot or guarantee delivery. Ordinary DML, incoming replay and intentional publication filters are unaffected.
+
+### Check a physical standby before promotion
+
+For planned publisher switches, configure native failover slots in advance. Quiesce writes, let pending commits flush and pause the target subscriptions. Wait for the original slots to be inactive. Collect these values on the old publisher for each expected slot.
+
+```sql
+SELECT ddlsync.local_node_id() AS node_id,
+       pg_current_wal_flush_lsn() AS target_lsn,
+       slot_name, confirmed_flush_lsn AS slot_lsn
+FROM pg_replication_slots
+WHERE database = current_database() AND plugin = 'pgoutput' AND failover AND NOT active;
+```
+
+Check the same database on the physical standby, substituting the recorded values.
+
+```sh
+psql -X -d "$STANDBY" -v node_id="$NODE_ID" -v target_lsn="$TARGET_LSN" \
+  -v slot="$SLOT" -v slot_lsn="$SLOT_LSN" -f tools/promotion.sql
+```
+
+The script is read-only. Inspect the result for **every** expected slot. A successful psql exit only means the query ran. Wait for `positions match` and verify the standby follows the intended timeline. A missing, invalid or unsynchronized slot, a mismatched slot position, or physical replay behind the write cutoff requires investigation. If the original writer failed before a reliable cutoff was recorded, these checks cannot establish zero data loss.
+
+Fence the old writer before promotion. Reconnect existing subscriptions to the promoted server and verify delivery and schema parity at each hop. For subscriber promotion, stop the original subscriber before resuming the same subscription on its standby. A relay needs both its incoming subscription progress and its outgoing failover slots.
+
+If a required slot is missing, pause writes and migrations. A new slot starts at a new position. Channel history cannot recover the intervening data changes. Reconcile schema and rows or provision the subscriber again before resuming.
+
 ## Existing databases
 
 Run `CREATE EXTENSION pg_ddlsync;` on both nodes. Installation automatically excludes the channel and registry from existing `FOR ALL TABLES` publications. Existing exclusions, options and sequence membership stay in place. If a publication named `p_ddl` already contains other objects, resolve the naming conflict before installation.
@@ -121,7 +169,9 @@ Each line identifies the table, object, property and value. Matching reports pro
 +["public.invoice", "column total", "generated stored", "(qty * 90)"]
 ```
 
-The report includes domain bases, defaults and constraints, enum labels in order, composite fields, collation settings and versions, and definitions of user functions referenced directly by defaults, generated expressions, indexes or constraints. Review function text before sharing a report. Compare nested dependencies, external libraries and sequence positions separately.
+The report includes domain bases, defaults and constraints, enum labels in order, composite fields, collation settings and versions, and definitions of user functions referenced directly by defaults, generated expressions, indexes or constraints. Review function text before sharing a report. The report follows array elements, domain bases and composite fields recursively. It lists directly referenced functions, including those used by nested domain constraints. Compare indirect function calls, external libraries and sequence positions separately.
+
+For example, compare the enum order before relying on a stored column computed from `history[2] > history[1]`. If the enum order previously differed, compare the stored result by primary key on both nodes. Align types and reconcile affected rows before resuming writes. Registration and refresh can detect an enum mismatch but do not rewrite old rows.
 
 Align types, functions and collations before deploying a migration. When a function changes, check stored results and dependent indexes too. Correcting a function alone leaves old generated values in place. After a failed write, reconcile the target definition and enable the subscription to retry the entire transaction.
 

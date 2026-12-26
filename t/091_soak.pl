@@ -14,11 +14,15 @@ plan skip_all => 'set PG_DDLSYNC_LOAD=1 to run the P2 workloads'
   unless $ENV{PG_DDLSYNC_LOAD};
 
 my $seconds = $ENV{PG_DDLSYNC_SOAK_SECONDS} // 6;
+my $interval = $ENV{PG_DDLSYNC_PAUSE_INTERVAL} // 0;
 my $count = $ENV{PG_DDLSYNC_SUBSCRIBERS} // 2;
 my $rate = $ENV{PG_DDLSYNC_SOAK_TPS} // 200;
 die 'Need at least 4 seconds, 2 subscribers and 10 transactions per second'
   unless $seconds =~ /^\d+$/ && $seconds >= 4 && $count =~ /^\d+$/ && $count >= 2
   && $rate =~ /^\d+$/ && $rate >= 10;
+
+die 'Pause interval must be 0 or at least 4 seconds and allow two cycles'
+  unless $interval =~ /^\d+$/ && (!$interval || ($interval >= 4 && 2 * $interval <= $seconds));
 
 sub cluster
 {
@@ -59,10 +63,14 @@ check_payment($_, $_->name, 0) for @dest;
 
 my $slow = $dest[-1];
 my $slot = $slow->name;
-$slow->safe_psql('postgres', "ALTER SUBSCRIPTION $slot DISABLE");
-$pub->poll_query_until('postgres',
-	"SELECT NOT active FROM pg_replication_slots WHERE slot_name = '$slot'")
-  or die "failed to pause $slot";
+sub pause_slow
+{
+	$slow->safe_psql('postgres', "ALTER SUBSCRIPTION $slot DISABLE");
+	$pub->poll_query_until('postgres',
+		"SELECT NOT active FROM pg_replication_slots WHERE slot_name = '$slot'")
+	  or die "failed to pause $slot";
+}
+pause_slow();
 
 # Each writer updates its own stripe. Sample about 50k transactions on long
 # runs so latency logging stays affordable.
@@ -84,7 +92,11 @@ my $writers = IPC::Run::start(\@cmd, '>', \$out, '2>', \$err,
 $pub->poll_query_until('postgres', 'SELECT bool_or(qty > 0) FROM orders')
   or die "no writer activity: $err";
 
-my ($round, $resumed) = (0, 0);
+my ($round, $cycles) = (0, 0);
+my $period = $interval || $seconds;
+my $paused_at = $start;
+my $lag = min(60, $period / 2);
+my $next_pause = $start + $period;
 my $owner = $pub->background_psql('postgres');
 $owner->set_query_timer_restart();
 my (@ddl, @locks);
@@ -106,7 +118,7 @@ COMMIT;
 SELECT :lock_us, sum(total_bytes) FROM pg_backend_memory_contexts}, verbose => 0);
 	push @ddl, int(1e6 * (time - $before));
 	push @locks, $lock;
-	my $pause = min(30, $seconds / 4, $seconds - (time - $start));
+	my $pause = min(30, $period / 4, $seconds - (time - $start));
 	sleep($pause) if $pause > 0;
 	$writers->pump_nb;
 
@@ -119,23 +131,34 @@ SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), '$lsn'),
        (SELECT sum(write_bytes) FROM pg_stat_io)
 FROM pg_replication_slots WHERE slot_type='logical'});
 	diag("round $round bytes (WAL|max backlog|max retained|database|read|written|DDL backend) $stats|$memory");
-	if (!$resumed && time - $start >= min(60, $seconds / 2))
+	if (defined $paused_at && time - $paused_at >= $lag)
 	{
-		$pub->safe_psql('postgres', 'INSERT INTO payments VALUES (1)');
-		check_payment($dest[0], $dest[0]->name, 1);
-		is($slow->safe_psql('postgres', 'SELECT count(*) FROM payments'), 1,
+		++$cycles;
+		$pub->safe_psql('postgres', "INSERT INTO payments VALUES ($cycles)");
+		check_payment($dest[0], $dest[0]->name, $cycles);
+		is($slow->safe_psql('postgres', 'SELECT count(*) FROM payments'), $cycles,
 			'paused destination is behind a live destination');
 		my $resume = time;
 		$slow->safe_psql('postgres', "ALTER SUBSCRIPTION $slot ENABLE");
-		check_payment($slow, $slot, 1);
-		diag(sprintf('%s backlog drained to marker in %.3fs', $slot, time - $resume));
-		$resumed = 1;
+		check_payment($slow, $slot, $cycles);
+		diag(sprintf('%s cycle %d paused %.3fs, backlog drained to marker in %.3fs',
+			$slot, $cycles, $resume - $paused_at, time - $resume));
+		$paused_at = undef;
+	}
+	elsif (!defined $paused_at && $interval && time >= $next_pause
+		&& time + $lag < $start + $seconds)
+	{
+		pause_slow();
+		$paused_at = time;
+		$next_pause = $paused_at + $period;
 	}
 	last unless $writers->pumpable;
 }
 $owner->quit;
 $writers->finish or die "pgbench failed: $err";
-ok($resumed && $round >= 2, 'repeated migrations and resumed the slow destination');
+ok($cycles >= ($interval ? 2 : 1) && $round >= 2,
+	'repeated migrations and resumed the slow destination');
+$slow->safe_psql('postgres', "ALTER SUBSCRIPTION $slot ENABLE") if defined $paused_at;
 like($out, qr/number of failed transactions: 0 /, 'no writer failures');
 my ($commits) = $out =~ /number of transactions actually processed: (\d+)/;
 die "missing pgbench transaction count: $out" unless $commits;
@@ -156,8 +179,10 @@ latency('table lock acquisition', @locks);
 latency('migration', @ddl);
 
 my $drain = time;
-$pub->safe_psql('postgres', 'INSERT INTO orders(id,qty) VALUES (1025,0); INSERT INTO payments VALUES (2)');
-check_payment($_, $_->name, 2) for @dest;
+my $marker = $cycles + 1;
+$pub->safe_psql('postgres',
+	"INSERT INTO orders(id,qty) VALUES (1025,0); INSERT INTO payments VALUES ($marker)");
+check_payment($_, $_->name, $marker) for @dest;
 diag(sprintf('%d commits, final all-destination catch-up %.3fs', $commits, time - $drain));
 my $rows = 'SELECT * FROM orders ORDER BY id';
 my $expected = $pub->safe_psql('postgres', $rows);

@@ -19,7 +19,7 @@ $standby->init_from_backup($pub, 'base', has_streaming => 1);
 my $conn = $pub->connstr . ' dbname=postgres';
 $standby->append_conf('postgresql.conf', qq{
 hot_standby_feedback = on
-sync_replication_slots = on
+sync_replication_slots = off
 primary_slot_name = 'physical'
 primary_conninfo = '$conn'
 });
@@ -36,6 +36,23 @@ $pub->poll_query_until('postgres',
 	"SELECT current_setting('synchronized_standby_slots') = 'physical'")
   or die 'physical slot not configured';
 subscribe($pub, $sub, 'sales', undef, 'WITH (failover = true, disable_on_error = true)');
+my $identity = publish('SELECT ddlsync.local_node_id()');
+my $confirmed = q{SELECT confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name = 'sales'};
+my $flush = 'SELECT pg_current_wal_flush_lsn()';
+sub preflight
+{
+	my ($lsn, $slot_lsn, $node) = @_;
+	return replica(qq{\\set node_id '$node'
+\\set slot sales
+\\set target_lsn '$lsn'
+\\set slot_lsn '$slot_lsn'
+\\i tools/promotion.sql});
+}
+$pub->wait_for_replay_catchup($standby);
+like(preflight(publish($flush), publish($confirmed), $identity), qr/^missing slot\|/,
+	'REC-15.unsynced physical replay alone cannot replace a missing slot');
+$standby->append_conf('postgresql.conf', 'sync_replication_slots = on');
+$standby->reload;
 my $slot = q{SELECT confirmed_flush_lsn FROM pg_replication_slots
 WHERE slot_name = 'sales' AND failover AND synced AND NOT temporary AND invalidation_reason IS NULL};
 $standby->poll_query_until('postgres', "SELECT EXISTS ($slot)")
@@ -53,24 +70,37 @@ target('ALTER SUBSCRIPTION sales DISABLE');
 $pub->poll_query_until('postgres',
 	"SELECT NOT active FROM pg_replication_slots WHERE slot_name = 'sales'")
   or die 'logical slot still active';
-my $position = publish(
-	"SELECT confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name = 'sales'");
+my $position = publish($confirmed);
 $standby->poll_query_until('postgres', $slot, $position)
   or die 'failover slot did not reach the acknowledged position';
 
+like(preflight(publish($flush), $position, 'different'), qr/^different publisher\|/,
+	'preflight checks the publisher identity');
+like(preflight(publish($flush), '0/1', $identity), qr/^slot position mismatch\|/,
+	'REC-15.position a slot name alone is insufficient');
+
+replica('SELECT pg_wal_replay_pause()');
+$standby->poll_query_until('postgres', "SELECT pg_get_wal_replay_pause_state() = 'paused'")
+  or die 'standby replay did not pause';
 # Only the standby can receive this migration before promotion.
 publish(q{
+SET synchronous_commit = on;
 BEGIN;
 ALTER TABLE orders ADD COLUMN price int DEFAULT 10;
 UPDATE orders SET qty = qty + 1 WHERE id = 1;
 INSERT INTO orders VALUES (2, 6, 20);
 COMMIT;
 INSERT INTO payments VALUES (2)});
+my $target = publish($flush);
+like(preflight($target, $position, $identity), qr/^replay behind\|/,
+	'REC-15.lag the slot is current but the migration has not replayed');
+replica('SELECT pg_wal_replay_resume()');
 $pub->wait_for_replay_catchup($standby);
+like(preflight($target, $position, $identity), qr/^positions match\|/,
+	'REC-15.ready the confirmed position and committed WAL are present');
 my $rows = 'SELECT * FROM orders ORDER BY id; SELECT * FROM payments ORDER BY id';
 is(target($rows), "1|4\n1", 'subscriber is still missing both transactions');
 is(replica($rows), "1|5|10\n2|6|20\n1\n2", 'standby replayed the full backlog');
-my $identity = publish('SELECT ddlsync.local_node_id()');
 $pub->stop('immediate');
 $standby->promote;
 is(replica($slot), $position, 'REC-11.failover promotion preserved the unconsumed slot');
