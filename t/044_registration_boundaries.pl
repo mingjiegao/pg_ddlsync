@@ -317,7 +317,8 @@ SELECT ddlsync.refresh_table('labels');
 SELECT ddlsync.unregister_table('labels');
 SELECT ddlsync.register_table('labels');
 INSERT INTO labels(id) VALUES (2);
-CREATE TABLE parcels(id int PRIMARY KEY, src regclass);
+CREATE TABLE parcels(id int PRIMARY KEY, src regclass,
+    matched boolean GENERATED ALWAYS AS (false) STORED);
 CREATE UNIQUE INDEX original_key ON parcels(id);
 ALTER TABLE parcels ADD CONSTRAINT a_check CHECK ('original_key'::regclass IS NOT NULL);
 COMMENT ON CONSTRAINT a_check ON parcels IS 'kept';
@@ -334,11 +335,18 @@ rejected('IDX-05.early', q{ALTER TABLE parcels
     ADD CONSTRAINT renamed UNIQUE USING INDEX original_key,
     ADD COLUMN ref regclass DEFAULT 'original_key'::regclass},
 	qr/column expression references index "renamed"/);
-is(publish($events), $before, 'failed attachment emitted no events');
+# A rewrite may appear before the attachment in the input list. Its
+# deparsed expression already contains the final index name.
+rejected('IDX-05.rewrite', q{ALTER TABLE parcels
+    ALTER matched SET EXPRESSION AS (src IS NOT DISTINCT FROM 'original_key'::regclass),
+    ADD CONSTRAINT renamed UNIQUE USING INDEX original_key},
+	qr/column expression references index "renamed"/);
+is(publish($events), $before, 'failed attachments emitted no events');
 publish(q{
 ALTER TABLE parcels ADD CONSTRAINT renamed UNIQUE USING INDEX original_key,
     ALTER src SET DEFAULT 'renamed'::regclass;
 INSERT INTO parcels(id) VALUES (1);
+ALTER TABLE parcels ALTER matched SET EXPRESSION AS (src IS NOT DISTINCT FROM 'renamed'::regclass);
 ALTER TABLE parcels ADD CONSTRAINT z_key UNIQUE(id),
     ALTER src SET DEFAULT 'z_key'::regclass,
     ADD CONSTRAINT b_check CHECK ('z_key'::regclass IS NOT NULL);
@@ -346,7 +354,7 @@ INSERT INTO parcels(id) VALUES (2)});
 $pub->wait_for_catchup('bounds');
 for my $n ($pub, $sub)
 {
-	is($n->safe_psql('postgres', 'TABLE parcels ORDER BY id'), "1|renamed\n2|z_key",
+	is($n->safe_psql('postgres', 'TABLE parcels ORDER BY id'), "1|renamed|t\n2|z_key|f",
 		'IDX-05.alter resolves defaults after attachment and index creation on ' . $n->name);
 }
 

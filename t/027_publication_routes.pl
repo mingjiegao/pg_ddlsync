@@ -168,12 +168,12 @@ SELECT ddl_sql LIKE '%original%', pub_names @> ARRAY['p_side'],
        'p_all' = ANY(pub_names), 'p_schema' = ANY(pub_names)
 FROM ddlsync.ddl_channel WHERE table_name='sales' AND ddl_sql LIKE '%ADD COLUMN%'
 ORDER BY 1 DESC}), "t|t|t|f\nf|t|f|t",
-	'ROUTE-16.rollback only committed events use their respective publications');
+	'ROUTE-17.rollback only committed events use their respective publications');
 $pub->wait_for_catchup($_) for qw(route_sub side_sub);
 for my $node ($sub, $side)
 {
 	is($node->safe_psql('postgres', 'SELECT * FROM app.sales WHERE id IN (0,4) ORDER BY id'),
-		"0|9|5|7\n4|42|5|7", 'ROUTE-16.switch original and new rows match on ' . $node->name);
+		"0|9|5|7\n4|42|5|7", 'ROUTE-17.switch original and new rows match on ' . $node->name);
 }
 
 $pub->safe_psql('postgres', q{SELECT ddlsync.unregister_table('app.sales')});
