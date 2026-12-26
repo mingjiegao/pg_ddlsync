@@ -83,16 +83,26 @@ INSERT INTO payments VALUES (2)});
 subtest 'LOCALE-02.collation' => sub {
 	plan skip_all => 'requires ICU' unless check_pg_config('#define USE_ICU 1');
 	my $rules = "provider=icu,locale='und-u-ks-level2',deterministic=false";
+	my $expr = "name COLLATE customer_sort = 'apple'";
 	publish("CREATE COLLATION customer_sort ($rules)");
 	target("CREATE COLLATION customer_sort (provider=libc,locale='C')");
-	publish(q{
+	publish(qq{
 CREATE TABLE labels(id int PRIMARY KEY, name text COLLATE customer_sort UNIQUE);
+CREATE TABLE choices(id int PRIMARY KEY, name text, hit boolean GENERATED ALWAYS AS ($expr) STORED);
 SELECT ddlsync.register_table('labels');
+SELECT ddlsync.register_table('choices');
 INSERT INTO labels VALUES (1,'Zebra'),(2,'apple');
+INSERT INTO choices VALUES (1,'APPLE');
 INSERT INTO payments VALUES (3)});
 	check_payment($sub, 'regional', 3);
 	my $report = "\\set table public.labels\n\\i tools/schema.sql";
 	isnt(target($report), publish($report), 'comparison reveals different collation providers');
+	# Only the generation expression references customer_sort on this table.
+	my $choices = "\\set table public.choices\n\\i tools/schema.sql";
+	my $stored = 'SELECT id,hit FROM choices ORDER BY id';
+	is(publish($stored), '1|t', 'ICU matches the case variant');
+	is(target($stored), '1|f', 'libc stores a different result');
+	isnt(target($choices), publish($choices), 'LOCALE-02.expression report exposes the expression collation mismatch');
 	my $order = "SELECT string_agg(name,',' ORDER BY name) FROM labels";
 	my $probe = q{
 BEGIN;
@@ -111,9 +121,11 @@ ROLLBACK};
 BEGIN;
 SET LOCAL pg_ddlsync.allow_subscriber_ddl = on;
 ALTER TABLE labels ALTER COLUMN name TYPE text COLLATE "C";
+ALTER TABLE choices ALTER COLUMN hit SET EXPRESSION AS (name = 'apple');
 DROP COLLATION customer_sort;
 CREATE COLLATION customer_sort ($rules,version='0');
 ALTER TABLE labels ALTER COLUMN name TYPE text COLLATE customer_sort;
+ALTER TABLE choices ALTER COLUMN hit SET EXPRESSION AS ($expr);
 COMMIT});
 	my $current = q{
 SELECT collversion=pg_collation_actual_version(oid)
@@ -123,9 +135,11 @@ FROM pg_collation WHERE oid='customer_sort'::regcollation};
 	target('REINDEX TABLE labels; ALTER COLLATION customer_sort REFRESH VERSION');
 	is(target($current), 't', 'version current after rebuilding the index');
 	is(target($report), publish($report), 'collation definitions agree after repair');
+	is(target($choices), publish($choices), 'expression collations agree after repair');
 	publish(q{
 ALTER TABLE labels ADD COLUMN active boolean DEFAULT true;
 INSERT INTO labels VALUES (3,'banana',false);
+INSERT INTO choices VALUES (2,'Apple');
 INSERT INTO payments VALUES (4)});
 	check_payment($sub, 'regional', 4);
 	for my $node ($pub, $sub)
@@ -133,6 +147,7 @@ INSERT INTO payments VALUES (4)});
 		is($node->safe_psql('postgres', 'SELECT id,name,active FROM labels ORDER BY name'),
 			"2|apple|t\n3|banana|f\n1|Zebra|t", 'matching backfill and ordering on old and new rows');
 		is($node->safe_psql('postgres', $probe), 0, 'matching uniqueness after repair');
+		is($node->safe_psql('postgres', $stored), "1|t\n2|t", 'rewritten and new stored values agree');
 	}
 };
 

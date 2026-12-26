@@ -68,6 +68,21 @@ CROSS JOIN LATERAL (
                 AND attnum > 0 AND NOT attisdropped
         ) child(oid)
         WHERE child.oid <> 0
+    ), expression_deps AS (
+        -- An expression may use a collation absent from all column declarations.
+        SELECT DISTINCT d.refclassid, d.refobjid
+        FROM (
+            SELECT 'pg_attrdef'::regclass AS classid, oid FROM pg_attrdef WHERE adrelid = c.oid
+            UNION ALL
+            SELECT 'pg_constraint'::regclass, oid FROM pg_constraint
+            WHERE conrelid = c.oid OR contypid IN (SELECT oid FROM types)
+            UNION ALL
+            SELECT 'pg_class'::regclass, indexrelid FROM pg_index WHERE indrelid = c.oid
+            UNION ALL
+            SELECT 'pg_type'::regclass, oid FROM types
+        ) src
+        JOIN pg_depend d ON d.classid = src.classid AND d.objid = src.oid
+        WHERE d.refclassid IN ('pg_proc'::regclass, 'pg_collation'::regclass)
     )
     SELECT 'table' AS object, 'registration' AS property,
            CASE WHEN c.oid IS NULL THEN 'missing table'
@@ -144,6 +159,8 @@ CROSS JOIN LATERAL (
     WHERE co.oid IN (
         SELECT attcollation FROM attrs
         UNION ALL
+        SELECT refobjid FROM expression_deps WHERE refclassid = 'pg_collation'::regclass
+        UNION ALL
         SELECT rngcollation FROM pg_range WHERE rngtypid IN (SELECT oid FROM types)
         UNION ALL
         SELECT typcollation FROM pg_type WHERE oid IN (SELECT oid FROM types) AND typtype = 'd'
@@ -153,19 +170,8 @@ CROSS JOIN LATERAL (
           AND a.attnum > 0 AND NOT a.attisdropped
     )
     UNION ALL
-    -- Inspect direct function references without walking arbitrary function bodies.
-    SELECT DISTINCT 'function ' || f.oid::regprocedure::text, 'definition', pg_get_functiondef(f.oid)
-    FROM (
-        SELECT 'pg_attrdef'::regclass AS classid, oid FROM pg_attrdef WHERE adrelid = c.oid
-        UNION ALL
-        SELECT 'pg_constraint'::regclass, oid FROM pg_constraint
-        WHERE conrelid = c.oid OR contypid IN (SELECT oid FROM types)
-        UNION ALL
-        SELECT 'pg_class'::regclass, indexrelid FROM pg_index WHERE indrelid = c.oid
-        UNION ALL
-        SELECT 'pg_type'::regclass, oid FROM types
-    ) src
-    JOIN pg_depend dep ON dep.classid = src.classid AND dep.objid = src.oid
+    SELECT 'function ' || f.oid::regprocedure::text, 'definition', pg_get_functiondef(f.oid)
+    FROM expression_deps dep
     JOIN pg_proc f ON dep.refclassid = 'pg_proc'::regclass AND dep.refobjid = f.oid
     WHERE f.prokind = 'f' AND f.pronamespace <> 'pg_catalog'::regnamespace
     UNION ALL
