@@ -1034,9 +1034,60 @@ check_local_oid(Relation rel, Form_pg_attribute att, Node *expr)
 				 errhint("Use a stable key instead of tableoid or the numeric value of an object reference.")));
 }
 
+static void
+check_index_reference(List *pending, Oid indexid)
+{
+	if (list_member_oid(pending, indexid))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("column expression references index \"%s\" before it is available on the subscriber",
+						get_rel_name(indexid)),
+				 errhint("Define the expression in a separate ALTER TABLE after the index is in place.")));
+}
+
+/*
+ * Check the expression actually deparsed before these indexes are ready.
+ * pg_depend omits array elements, and a temporary domain default does not
+ * have a pg_attrdef row for the new column.
+ */
+static bool
+check_early_index_refs(Node *node, void *context)
+{
+	List	   *pending = context;
+
+	if (!node || !pending)
+		return false;
+	if (IsA(node, Const))
+	{
+		Const	   *c = castNode(Const, node);
+		Oid			type;
+		Oid			element;
+
+		if (c->constisnull)
+			return false;
+		type = getBaseType(c->consttype);
+		element = get_element_type(type);
+		if (type == REGCLASSOID)
+			check_index_reference(pending, DatumGetObjectId(c->constvalue));
+		else if (OidIsValid(element) && getBaseType(element) == REGCLASSOID)
+		{
+			ArrayIterator iter = array_create_iterator(DatumGetArrayTypeP(c->constvalue), 0, NULL);
+			Datum		value;
+			bool		isnull;
+
+			while (array_iterate(iter, &value, &isnull))
+				if (!isnull)
+					check_index_reference(pending, DatumGetObjectId(value));
+			array_free_iterator(iter);
+		}
+		return false;
+	}
+	return expression_tree_walker(node, check_early_index_refs, context);
+}
+
 /* Resolve local OIDs to SQL names before comparing expressions across nodes. */
 static char *
-generation_expression(Relation rel, AttrNumber attnum)
+generation_expression(Relation rel, AttrNumber attnum, List *pending_indexes)
 {
 	Form_pg_attribute att = TupleDescAttr(RelationGetDescr(rel), attnum - 1);
 	Node	   *expr = TupleDescGetDefault(RelationGetDescr(rel), attnum);
@@ -1045,6 +1096,7 @@ generation_expression(Relation rel, AttrNumber attnum)
 		elog(ERROR, "missing generation expression for attribute %d", attnum);
 	if (att->attgenerated == ATTRIBUTE_GENERATED_STORED)
 		check_local_oid(rel, att, expr);
+	check_early_index_refs(expr, pending_indexes);
 	return deparse_catalog_expr(expr, rel);
 }
 
@@ -1117,7 +1169,8 @@ format_default_change(const char *schema, const char *table,
 }
 
 static void
-format_column_def(Relation rel, Form_pg_attribute att, StringInfo buf)
+format_column_def(Relation rel, Form_pg_attribute att, StringInfo buf,
+				  List *pending_indexes)
 {
 	appendStringInfo(buf, "%s %s",
 					 quote_identifier(NameStr(att->attname)),
@@ -1127,12 +1180,13 @@ format_column_def(Relation rel, Form_pg_attribute att, StringInfo buf)
 		append_identity_clause(buf, rel, att, NIL);
 	else if (att->attgenerated != '\0')
 		appendStringInfo(buf, " GENERATED ALWAYS AS (%s) %s",
-						 generation_expression(rel, att->attnum),
+						 generation_expression(rel, att->attnum, pending_indexes),
 						 att->attgenerated == ATTRIBUTE_GENERATED_STORED ? "STORED" : "VIRTUAL");
 	else if (att->atthasdef)
 	{
 		Node	   *expr = TupleDescGetDefault(RelationGetDescr(rel), att->attnum);
 
+		check_early_index_refs(expr, pending_indexes);
 		appendStringInfo(buf, " DEFAULT %s", deparse_catalog_expr(expr, NULL));
 	}
 }
@@ -1389,7 +1443,7 @@ build_column_signature(Relation rel, const char *expected)
 
 		if (att->attisdropped || att->attgenerated == '\0')
 			continue;
-		expr = generation_expression(rel, att->attnum);
+		expr = generation_expression(rel, att->attnum, NIL);
 		appendStringInfo(&sig, "%d:%s", pg_mbstrlen(expr), expr);
 		if (expected && strncmp(expected + start, sig.data + start, sig.len - start) != 0)
 			ereport(ERROR,
@@ -1471,40 +1525,6 @@ append_owned_sequences(Oid relid, const char *schema, const char *table,
 	}
 }
 
-/*
- * CREATE TABLE and ADD COLUMN need the final names used by deparsed
- * expressions before a later command can create or rename an index.
- * During ALTER only expressions emitted before USING INDEX are at risk.
- */
-static void
-check_early_index_refs(Relation rel, Oid indexid, Bitmapset *columns)
-{
-	TupleConstr *constr = RelationGetDescr(rel)->constr;
-	SysScanDesc scan;
-	HeapTuple	tup;
-
-	if (!constr || !constr->num_defval)
-		return;
-	scan = begin_column_dependencies(indexid, 0);
-	while (HeapTupleIsValid(tup = systable_getnext(scan)))
-	{
-		Form_pg_depend dep = (Form_pg_depend) GETSTRUCT(tup);
-		ObjectAddress col;
-
-		if (dep->classid != AttrDefaultRelationId)
-			continue;
-		col = GetAttrDefaultColumnAddress(dep->objid);
-		if (col.objectId == RelationGetRelid(rel) &&
-			(!columns || bms_is_member(col.objectSubId, columns)))
-			ereport(ERROR,
-					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					 errmsg("column expression references index \"%s\" before it is available on the subscriber",
-							get_rel_name(indexid)),
-					 errhint("Define the expression in a separate ALTER TABLE after the index is in place.")));
-	}
-	end_catalog_scan(scan);
-}
-
 static char *
 build_bootstrap_sql(Relation rel, const char *schema, const char *table)
 {
@@ -1513,6 +1533,7 @@ build_bootstrap_sql(Relation rel, const char *schema, const char *table)
 	SysScanDesc scan;
 	HeapTuple	tup;
 	List	   *con_indexes = NIL;
+	List	   *indexes = RelationGetIndexList(rel);
 	ListCell   *lc;
 	char	   *cmt;
 	StringInfoData ddl;
@@ -1538,7 +1559,7 @@ build_bootstrap_sql(Relation rel, const char *schema, const char *table)
 		if (!first_col)
 			appendStringInfoString(&ddl, ", ");
 		first_col = false;
-		format_column_def(rel, att, &ddl);
+		format_column_def(rel, att, &ddl, indexes);
 	}
 
 	/*
@@ -1575,11 +1596,10 @@ build_bootstrap_sql(Relation rel, const char *schema, const char *table)
 	appendStringInfoChar(&ddl, ')');
 	appendStringInfoString(&ddl, post.data);
 	/* Constraints create their own indexes, but comments are independent. */
-	foreach(lc, RelationGetIndexList(rel))
+	foreach(lc, indexes)
 	{
 		Oid			idxoid = lfirst_oid(lc);
 
-		check_early_index_refs(rel, idxoid, NULL);
 		if (!list_member_oid(con_indexes, idxoid))
 			appendStringInfo(&ddl, "; %s", deparse_indexdef_safe(idxoid));
 		cmt = GetComment(idxoid, RelationRelationId, 0);
@@ -3707,6 +3727,45 @@ emit_enum_check(DDLCommand *command, Relation rel)
 		emit_command(command, DDL_CHECK_ENUMS, sig.data);
 }
 
+/*
+ * pg_get_constraintdef loses USING INDEX. Keep attachment order because
+ * one rename can free the name for the next. Resolve the final index OIDs
+ * before formatting any expressions, regardless of subcommand order.
+ */
+static List *
+collect_index_attachments(Relation rel, List *cmds, List **attached, List **remaining)
+{
+	List	   *renamed = NIL;
+	ListCell   *lc;
+
+	foreach(lc, cmds)
+	{
+		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
+		Constraint *spec;
+		char	   *name;
+		char	   *sql;
+
+		if (cmd->subtype != AT_AddConstraint)
+			continue;
+		spec = castNode(Constraint, cmd->def);
+		if (!spec->indexname)
+			continue;
+		name = spec->conname ? spec->conname : spec->indexname;
+		sql = psprintf("ALTER TABLE ONLY %s ADD CONSTRAINT %s %s USING INDEX %s",
+					   quote_qualified_identifier(get_namespace_name(RelationGetNamespace(rel)),
+												  RelationGetRelationName(rel)),
+					   quote_identifier(name),
+					   spec->contype == CONSTR_PRIMARY ? "PRIMARY KEY" : "UNIQUE",
+					   quote_identifier(spec->indexname));
+
+		if (strcmp(name, spec->indexname) != 0)
+			renamed = lappend_oid(renamed, get_relname_relid(name, RelationGetNamespace(rel)));
+		*attached = lappend(*attached, name);
+		*remaining = lappend(*remaining, sql);
+	}
+	return renamed;
+}
+
 static void
 finish_alter_table(DDLCommand *command)
 {
@@ -3720,8 +3779,7 @@ finish_alter_table(DDLCommand *command)
 	List	   *dropped_cons = pre->implicit_drops;
 	List	   *dropped_defaults = NIL;
 	List	   *attached_cons = NIL;
-	List	   *renamed_indexes = NIL;
-	Bitmapset  *early_columns = NULL;
+	List	   *renamed_indexes;
 	List	   *remaining = NIL;
 	List	   *checks = NIL;
 	StringInfoData type_sql = {0};
@@ -3751,6 +3809,8 @@ finish_alter_table(DDLCommand *command)
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("zero-column tables are not supported by pg_ddlsync")));
 
+	renamed_indexes = collect_index_attachments(rel, alter->cmds, &attached_cons, &remaining);
+
 	/*
 	 * Keep core's AT_PASS_DROP order, including DROP IDENTITY before
 	 * dropping a named NOT NULL. Collect later actions in the same pass.
@@ -3759,32 +3819,7 @@ finish_alter_table(DDLCommand *command)
 	{
 		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
 
-		if (cmd->subtype == AT_AddConstraint)
-		{
-			Constraint *spec = castNode(Constraint, cmd->def);
-
-			/*
-			 * pg_get_constraintdef loses USING INDEX.  Keep the original
-			 * index name and command order, since one attachment can rename
-			 * an index to free the name for the next one.
-			 */
-			if (spec->indexname)
-			{
-				char	   *name = spec->conname ? spec->conname : spec->indexname;
-				char	   *sql = psprintf("ALTER TABLE ONLY %s.%s ADD CONSTRAINT %s %s USING INDEX %s",
-										   quote_identifier(schema),
-										   quote_identifier(table),
-										   quote_identifier(name),
-										   spec->contype == CONSTR_PRIMARY ? "PRIMARY KEY" : "UNIQUE",
-										   quote_identifier(spec->indexname));
-
-				if (strcmp(name, spec->indexname) != 0)
-					renamed_indexes = lappend(renamed_indexes, name);
-				attached_cons = lappend(attached_cons, name);
-				remaining = lappend(remaining, sql);
-			}
-		}
-		else if (cmd->subtype == AT_ReplicaIdentity)
+		if (cmd->subtype == AT_ReplicaIdentity)
 			has_ri = true;
 		else if (cmd->subtype == AT_DropConstraint)
 		{
@@ -3866,10 +3901,8 @@ finish_alter_table(DDLCommand *command)
 			if (cmd->subtype == AT_AlterColumnType)
 				appendStringInfo(sql, "TYPE %s", format_column_type(TupleDescAttr(desc, attnum - 1)));
 			else
-			{
-				early_columns = bms_add_member(early_columns, attnum);
-				appendStringInfo(sql, "SET EXPRESSION AS (%s)", generation_expression(rel, attnum));
-			}
+				appendStringInfo(sql, "SET EXPRESSION AS (%s)",
+								 generation_expression(rel, attnum, renamed_indexes));
 		}
 	}
 
@@ -3904,9 +3937,7 @@ finish_alter_table(DDLCommand *command)
 			appendStringInfo(&sql, "ALTER TABLE ONLY %s.%s ADD COLUMN ",
 							 quote_identifier(schema),
 							 quote_identifier(table));
-			if (renamed_indexes && att->atthasdef)
-				early_columns = bms_add_member(early_columns, attnum);
-			format_column_def(rel, att, &sql);
+			format_column_def(rel, att, &sql, renamed_indexes);
 
 			/*
 			 * Use the publisher's inherited default (including NULL) for
@@ -3918,6 +3949,7 @@ finish_alter_table(DDLCommand *command)
 			{
 				Node	   *expr = get_typdefault(att->atttypid);
 
+				check_early_index_refs(expr, renamed_indexes);
 				appendStringInfo(&sql, " DEFAULT %s",
 								 expr ? deparse_catalog_expr(expr, NULL) : "NULL");
 			}
@@ -3949,8 +3981,6 @@ finish_alter_table(DDLCommand *command)
 		const char *name = NameStr(con->conname);
 		char	   *sql;
 
-		if (early_columns && str_list_member(renamed_indexes, name))
-			check_early_index_refs(rel, con->conindid, early_columns);
 		if (str_list_member(attached_cons, name))
 			continue;
 		if (!str_list_member(pre->connames, name) ||
