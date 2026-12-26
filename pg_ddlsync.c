@@ -3395,6 +3395,12 @@ validate_alter_table_cmds_pre(AlterTableStmt *alter, Oid relid)
 				pg_fallthrough;
 			case AT_AddIdentity:
 			case AT_DropIdentity:
+				if (cmd->subtype == AT_AddIdentity &&
+					find_defelem(castNode(Constraint, cmd->def)->options, "unlogged"))
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("adding an identity with an unlogged sequence is not supported by pg_ddlsync"),
+							 errhint("Omit UNLOGGED or specify LOGGED.")));
 				if (cmd->name == NULL ||
 					(cmd->subtype == AT_DropIdentity && cmd->behavior != DROP_RESTRICT) ||
 					str_list_member(ident_cols, cmd->name))
