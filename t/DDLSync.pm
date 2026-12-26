@@ -8,7 +8,7 @@ use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More ();
 
-our @EXPORT_OK = qw(node subscribe wait_ready check_payment);
+our @EXPORT_OK = qw(node subscribe wait_ready check_payment failover_standby);
 
 sub node
 {
@@ -21,6 +21,36 @@ sub node
 	$node->safe_psql('postgres', 'CREATE EXTENSION pg_ddlsync');
 	$node->safe_psql('postgres', $sql) if defined $sql;
 	return $node;
+}
+
+# Build the physical link before starting logical writers. Some tests
+# deliberately delay slot synchronization until after enrollment.
+sub failover_standby
+{
+	my ($pub, $sync) = @_;
+	my $standby = PostgreSQL::Test::Cluster->new('standby');
+	$pub->backup('base');
+	$standby->init_from_backup($pub, 'base', has_streaming => 1);
+	my $conn = $pub->connstr . ' dbname=postgres';
+	$standby->append_conf('postgresql.conf', qq{
+hot_standby_feedback = on
+sync_replication_slots = $sync
+primary_slot_name = 'physical'
+primary_conninfo = '$conn'
+});
+	$pub->safe_psql('postgres', "SELECT pg_create_physical_replication_slot('physical')");
+	$standby->start;
+	# Keep the standby ahead of the logical subscriber. Suppress unrelated
+	# transaction IDs while synchronizing the first slot snapshot.
+	$pub->append_conf('postgresql.conf', q{
+synchronized_standby_slots = 'physical'
+autovacuum = off
+});
+	$pub->reload;
+	$pub->poll_query_until('postgres',
+		"SELECT current_setting('synchronized_standby_slots') = 'physical'")
+	  or die 'physical slot not configured';
+	return $standby;
 }
 
 sub subscribe

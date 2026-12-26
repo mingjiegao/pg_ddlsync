@@ -27,6 +27,12 @@ JOIN pg_subscription s ON o.external_id = 'pg_' || s.oid::text
 WHERE s.subname = 'sales'};
 my $position = $sub->safe_psql('postgres', $origin);
 isnt($position, '', 'original subscriber recorded the remote position');
+my ($node, $subid, $slot, $cutoff) = split /\|/, $sub->safe_psql('postgres', q{
+SELECT ddlsync.local_node_id(), s.oid, s.subslotname, pg_current_wal_insert_lsn()
+FROM pg_subscription s
+WHERE s.subdbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+  AND s.subname = 'sales' AND NOT s.subenabled
+  AND NOT EXISTS (SELECT FROM pg_stat_subscription WHERE subid = s.oid AND pid IS NOT NULL)});
 $pub->safe_psql('postgres', q{
 BEGIN;
 ALTER TABLE orders ADD COLUMN qty int DEFAULT 5;
@@ -42,6 +48,19 @@ is(target(q{SELECT srrelid::regclass, srsubstate FROM pg_subscription_rel
 ORDER BY srrelid::regclass::text}), "ddlsync.ddl_channel|r\norders|r",
 	'channel and table remain READY');
 is(target('SELECT * FROM orders'), '1', 'pending migration has not yet run');
+my $check = qq{\\set node_id '$node'
+\\set subid $subid
+\\set slot $slot
+\\set target_lsn '$cutoff'
+\\set origin_lsn '$position'
+\\i tools/subscriber_resume.sql};
+my $wrong_slot = $check;
+$wrong_slot =~ s/set slot sales/set slot other/;
+my ($rc, undef, $err) = $standby->psql('postgres', $wrong_slot);
+isnt($rc, 0, 'positions for a different slot cannot authorize resumption');
+like($err, qr/different subscription or slot/, 'slot mismatch is identified');
+like(target($check), qr/subscriber positions and mappings match/,
+	'REC-17.ready the promoted subscriber can resume its original stream');
 target('ALTER SUBSCRIPTION sales ENABLE');
 $pub->wait_for_catchup('sales');
 is(target('SELECT * FROM orders ORDER BY id'), "1|5\n2|42", 'queued transaction arrived once');
