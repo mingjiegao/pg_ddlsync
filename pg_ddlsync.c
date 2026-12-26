@@ -903,6 +903,14 @@ build_replica_identity_sql(Relation rel, const char *schema, const char *table)
 	return NULL;
 }
 
+/* Built-in reg* types have an implicit binary cast to oid. */
+static bool
+is_oid_alias(Oid type)
+{
+	type = getBaseType(type);
+	return type != INT4OID && type != OIDOID && IsBinaryCoercible(type, OIDOID);
+}
+
 /*
  * Logical apply does not supply tableoid while computing stored columns.
  * OID aliases such as regclass resolve by name on each node. Materializing
@@ -917,23 +925,34 @@ contains_local_oid(Node *node, void *context)
 		return false;
 	if (IsA(node, Var))
 		return castNode(Var, node)->varattno == TableOidAttributeNumber;
-	if (IsA(node, RelabelType))
+	if (IsA(node, OpExpr))
 	{
-		RelabelType *cast = castNode(RelabelType, node);
+		OpExpr    *op = castNode(OpExpr, node);
 
-		if (cast->resulttype == INT4OID || cast->resulttype == OIDOID)
-			arg = (Node *) cast->arg;
+		/* Reference equality uses implicit oid casts on both sides. */
+		if (op->opfuncid == F_OIDEQ || op->opfuncid == F_OIDNE)
+		{
+			Node	   *left = strip_implicit_coercions(linitial(op->args));
+			Node	   *right = strip_implicit_coercions(lsecond(op->args));
+
+			if (exprType(left) == exprType(right) && is_oid_alias(exprType(left)))
+				return contains_local_oid(left, context) || contains_local_oid(right, context);
+		}
+	}
+	else if (IsA(node, CoerceToDomain) || IsA(node, RelabelType))
+	{
+		Oid			base = getBaseType(exprType(node));
+
+		if (base == INT4OID || base == OIDOID)
+			arg = IsA(node, CoerceToDomain)
+				? (Node *) castNode(CoerceToDomain, node)->arg
+				: (Node *) castNode(RelabelType, node)->arg;
 	}
 	else if (IsA(node, FuncExpr) && castNode(FuncExpr, node)->funcid == F_INT8_OID)
 		arg = linitial(castNode(FuncExpr, node)->args);
 
-	if (arg)
-	{
-		Oid			type = getBaseType(exprType(arg));
-
-		if (type != INT4OID && type != OIDOID && IsBinaryCoercible(type, OIDOID))
-			return true;
-	}
+	if (arg && is_oid_alias(exprType(arg)))
+		return true;
 	return expression_tree_walker(node, contains_local_oid, context);
 }
 
@@ -3529,7 +3548,8 @@ check_column_rewrite(Relation rel, TupleDesc old_desc, Form_pg_attribute att)
 		assign_expr_collations(NULL, expr);
 	}
 
-	if (!att->attgenerated)
+	/* An existing stored column can itself be converted to a numeric type. */
+	if (!att->attgenerated || att->attnum <= old_desc->natts)
 		check_local_oid(rel, att, expr);
 	if (expr != NULL && contain_mutable_functions_after_planning((Expr *) expr) &&
 		!relation_is_empty(rel))
