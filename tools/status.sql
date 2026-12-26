@@ -48,6 +48,17 @@ LEFT JOIN pg_subscription_rel r ON r.srsubid = :ddlsync_subid AND r.srrelid = t.
 GROUP BY t.relid, t.registered_at, c.oid, r.srrelid, r.srsubstate
 ORDER BY t.registered_at NULLS FIRST, t.relid::regclass::text;
 
+-- Binary regclass values carry publisher OIDs even when local names differ.
+SELECT s.subname AS subscription, a.attrelid::regclass AS relation, a.attname AS column_name,
+       'binary regclass uses publisher OIDs. Check references and consider binary=false' AS warning
+FROM pg_subscription s
+JOIN pg_subscription_rel r ON r.srsubid = s.oid
+JOIN pg_attribute a ON a.attrelid = r.srrelid
+WHERE s.oid = :ddlsync_subid AND s.subbinary
+  AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = ''
+  AND a.atttypid IN ('regclass'::regtype, 'regclass[]'::regtype)
+ORDER BY 2, 3;
+
 SELECT slot_name, active, state, confirmed_flush_lsn, replay_lsn, wal_status
 FROM pg_replication_slots
 LEFT JOIN pg_stat_replication ON pid = active_pid

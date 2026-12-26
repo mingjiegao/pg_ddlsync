@@ -125,6 +125,8 @@ for my $case (
 	['KEY-07.unique', 'ADD COLUMN code text UNIQUE DEFERRABLE INITIALLY DEFERRED', $deferred],
 	['KEY-07.primary', 'DROP CONSTRAINT grid_pkey, ADD COLUMN code int DEFAULT 7 PRIMARY KEY DEFERRABLE', $deferred],
 	['KEY-07.deferred', 'ADD COLUMN code int UNIQUE INITIALLY DEFERRED', $deferred],
+	['MIX-19.rekey', 'DROP COLUMN id, ADD COLUMN id int, ADD PRIMARY KEY (id)',
+	 qr/column "id".*separate ALTER TABLE statements/s],
 	['MIX-15.replace', 'DROP COLUMN note, ADD COLUMN note integer DEFAULT 10', $split],
 	['MIX-15.default', 'ADD COLUMN price int, ALTER COLUMN price SET DEFAULT 9',
 	 qr/column "price".*separate ALTER TABLE statements/s],

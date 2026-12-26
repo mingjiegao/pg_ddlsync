@@ -1,6 +1,6 @@
 # Copyright (c) 2026, PostgreSQL Global Development Group
 
-# A dependency name can match while the two databases interpret values differently.
+# Check how locale and input settings affect replay and subsequent writes.
 use strict;
 use warnings FATAL => 'all';
 use Test::More;
@@ -13,9 +13,45 @@ my $sub = node('sub', '', @init);
 sub publish { $pub->safe_psql('postgres', shift); }
 sub target { $sub->safe_psql('postgres', shift); }
 
+# A worker can commit disable_on_error before releasing the publisher slot.
+sub resume_apply
+{
+	$sub->poll_query_until('postgres', q{SELECT NOT EXISTS (
+SELECT FROM pg_stat_subscription WHERE subname='regional' AND pid IS NOT NULL)})
+	  or die 'apply worker did not stop';
+	$pub->poll_query_until('postgres',
+		"SELECT NOT active FROM pg_replication_slots WHERE slot_name='regional'")
+	  or die 'old sender did not stop';
+	target('ALTER SUBSCRIPTION regional ENABLE');
+}
+
+sub blocked
+{
+	my ($id, $sql, $error) = @_;
+	my $offset = -s $sub->logfile;
+	publish("$sql; INSERT INTO payments VALUES ($id)");
+	$sub->poll_query_until('postgres', qq{
+SELECT NOT subenabled OR EXISTS (SELECT FROM payments WHERE id=$id)
+FROM pg_subscription WHERE subname='regional'})
+	  or die "timed out waiting for payment $id";
+	is(target('SELECT subenabled FROM pg_subscription'), 'f', 'subscription disabled');
+	ok($sub->log_contains($error, $offset), 'apply identifies the invalid input');
+	is(target("SELECT count(*) FROM payments WHERE id=$id"), 0, 'payment is queued');
+}
+
 my $us = "ALTER DATABASE postgres SET lc_monetary = 'en_US.UTF-8'";
 my $de = "ALTER DATABASE postgres SET lc_monetary = 'de_DE.UTF-8'";
 my $money = !$pub->psql('postgres', $us) && !$sub->psql('postgres', $de);
+publish("ALTER DATABASE postgres SET IntervalStyle = 'sql_standard'");
+target("ALTER DATABASE postgres SET IntervalStyle = 'iso_8601'");
+my $xml = check_pg_config('#define USE_LIBXML 1');
+if ($xml)
+{
+	# Leave this table unregistered to isolate native text replication.
+	$_->safe_psql('postgres', 'CREATE TABLE native_xml(id int PRIMARY KEY, v xml)')
+	  for ($pub, $sub);
+	publish('ALTER DATABASE postgres SET xmloption = content');
+}
 subscribe($pub, $sub, 'regional', undef, 'WITH (disable_on_error = true)');
 publish(q{
 CREATE TABLE payments(id int PRIMARY KEY);
@@ -26,21 +62,13 @@ check_payment($sub, 'regional', 0);
 subtest 'LOCALE-01.money' => sub {
 	plan skip_all => 'requires en_US.UTF-8 and de_DE.UTF-8' unless $money;
 	isnt(target('SHOW lc_monetary'), publish('SHOW lc_monetary'), 'different monetary formats');
-	publish(q{
+	blocked(1, q{
 CREATE TABLE prices(id int PRIMARY KEY, amount money);
 SELECT ddlsync.register_table('prices');
-INSERT INTO prices VALUES (1,1234.56::money);
-INSERT INTO payments VALUES (1)});
-	$sub->poll_query_until('postgres', q{
-SELECT NOT subenabled OR EXISTS (SELECT FROM payments WHERE id=1)
-FROM pg_subscription WHERE subname='regional'})
-	  or die 'timed out waiting for monetary value';
-	is(target('SELECT subenabled FROM pg_subscription'), 'f', 'money text blocked apply');
-	ok($sub->log_contains(qr/invalid input syntax for type money/), 'apply identifies the invalid money text');
+INSERT INTO prices VALUES (1,1234.56::money)}, qr/invalid input syntax for type money/);
 	is(target('SELECT count(*) FROM prices'), 0, 'no misinterpreted amount was committed');
-	is(target('SELECT count(*) FROM payments'), 1, 'payment is queued');
 	target($us);
-	target('ALTER SUBSCRIPTION regional ENABLE');
+	resume_apply();
 	check_payment($sub, 'regional', 1);
 	publish(q{
 ALTER TABLE prices ADD COLUMN fee money DEFAULT '$0.25';
@@ -105,6 +133,103 @@ INSERT INTO payments VALUES (4)});
 		is($node->safe_psql('postgres', 'SELECT id,name,active FROM labels ORDER BY name'),
 			"2|apple|t\n3|banana|f\n1|Zebra|t", 'matching backfill and ordering on old and new rows');
 		is($node->safe_psql('postgres', $probe), 0, 'matching uniqueness after repair');
+	}
+};
+
+subtest 'LOCALE-03.range' => sub {
+	plan skip_all => 'requires ICU' unless check_pg_config('#define USE_ICU 1');
+	publish("CREATE COLLATION band_sort (provider=icu,locale='und-u-ks-level2',deterministic=false)");
+	target("CREATE COLLATION band_sort (provider=libc,locale='C')");
+	for my $node ($pub, $sub)
+	{
+		$node->safe_psql('postgres', q{
+CREATE TYPE band AS RANGE (subtype=text, collation=band_sort, multirange_type_name=bands);
+CREATE TYPE exact_band AS RANGE (subtype=text, collation="C")});
+	}
+	publish(q{
+CREATE TABLE intervals(id int PRIMARY KEY, v band,
+    hit boolean GENERATED ALWAYS AS (v @> 'B'::text) STORED);
+CREATE TABLE grouped(id int PRIMARY KEY, v bands[]);
+CREATE TABLE aligned(id int PRIMARY KEY, v exact_band);
+SELECT ddlsync.register_table('intervals');
+SELECT ddlsync.register_table('grouped');
+SELECT ddlsync.register_table('aligned');
+INSERT INTO intervals VALUES (1, '[a,z]');
+INSERT INTO payments VALUES (5)});
+	check_payment($sub, 'regional', 5);
+	for my $table (qw(intervals grouped aligned))
+	{
+		my $report = "\\set table public.$table\n\\i tools/schema.sql";
+		my ($a, $b) = (publish($report), target($report));
+		if ($table eq 'aligned')
+		{
+			is($a, $b, 'matching range collations agree');
+			next;
+		}
+		like($a, qr/"range collation", "public\.band_sort"/, "$table names the range collation");
+		like($a, qr/collation public\.band_sort.*provider\\": \\"i\\".*recorded/, "$table includes ICU and version");
+		isnt($a, $b, "$table exposes the provider mismatch");
+	}
+	my $value = 'SELECT hit FROM intervals';
+	is(publish($value), 't', 'ICU includes B in the range');
+	is(target($value), 'f', 'byte ordering excludes B from the same range');
+};
+
+subtest 'LOCALE-04.interval' => sub {
+	is(target('SHOW IntervalStyle'), 'iso_8601', 'subscriber uses ISO intervals');
+	publish(q{
+CREATE TABLE periods(id int PRIMARY KEY);
+SELECT ddlsync.register_table('periods');
+INSERT INTO periods VALUES (1)});
+	my $add = q{ALTER TABLE periods
+  ADD COLUMN v interval day to second(2) DEFAULT '+1 -23:59:59.9999',
+  ADD COLUMN y interval year to month DEFAULT '-1-2',
+  ADD COLUMN u interval DEFAULT 'infinity'};
+	is(publish("BEGIN; $add; SHOW IntervalStyle; ROLLBACK; SHOW IntervalStyle"),
+		"sql_standard\nsql_standard", 'source style survives DDL and rollback');
+	is(publish("$add; SHOW IntervalStyle"), 'sql_standard', 'source style survives commit');
+	publish(q{
+INSERT INTO periods(id) VALUES (2);
+ALTER TABLE periods ALTER v SET DEFAULT '-2 +01:02:03.4567', ALTER u SET DEFAULT '-infinity';
+INSERT INTO periods(id) VALUES (3);
+INSERT INTO periods VALUES (4,'-2 +23:59:59.995','+3-5','1 day');
+INSERT INTO payments VALUES (6)});
+	check_payment($sub, 'regional', 6);
+	my $values = q{SELECT id, interval_send(v), interval_send(y), interval_send(u)
+FROM periods ORDER BY id};
+	is(target($values), publish($values), 'mixed signs, rounding and infinities match byte for byte');
+	my $defs = q{SET IntervalStyle = 'postgres';
+SELECT attname, format_type(atttypid, atttypmod), pg_get_expr(adbin, adrelid)
+FROM pg_attrdef JOIN pg_attribute ON attrelid=adrelid AND attnum=adnum
+WHERE adrelid='periods'::regclass ORDER BY attnum};
+	is(target($defs), publish($defs), 'interval field ranges, precision and defaults match');
+};
+
+subtest 'LOCALE-05.xml' => sub {
+	plan skip_all => 'XML requires libxml' unless $xml;
+	publish(q{
+CREATE TABLE fragments(id int PRIMARY KEY);
+SELECT ddlsync.register_table('fragments');
+INSERT INTO fragments VALUES (1);
+INSERT INTO payments VALUES (7)});
+	check_payment($sub, 'regional', 7);
+	for my $case (
+		[8, 'native_xml', q{INSERT INTO native_xml VALUES (1,'<a/><b/>')},
+		 'SELECT count(*) FROM native_xml'],
+		[9, 'fragments', q{ALTER TABLE fragments ADD COLUMN v xml DEFAULT '<a/><b/>'},
+		 q{SELECT count(*) FROM pg_attribute WHERE attrelid='fragments'::regclass AND attname='v'}])
+	{
+		my ($id, $table, $sql, $count) = @$case;
+		# Start a fresh worker with the incompatible setting for each path.
+		target('ALTER SUBSCRIPTION regional DISABLE');
+		target('ALTER DATABASE postgres SET xmloption = document');
+		resume_apply();
+		blocked($id, $sql, qr/invalid XML document/);
+		is(target($count), 0, "$table change rolled back");
+		target('ALTER DATABASE postgres SET xmloption = content');
+		resume_apply();
+		check_payment($sub, 'regional', $id);
+		is(target("SELECT id,v::text FROM $table"), '1|<a/><b/>', "$table fragment after retry");
 	}
 };
 

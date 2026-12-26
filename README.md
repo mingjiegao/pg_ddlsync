@@ -84,6 +84,8 @@ CREATE EXTENSION pg_ddlsync;
 CREATE PUBLICATION p_biz FOR ALL TABLES;
 ```
 
+Keep the default text mode when replicating `regclass` references. Binary replication sends local object IDs that can identify a different object on another node. [Check the referenced objects](./docs/operations.md#object-references) before enabling binary mode.
+
 **On the subscriber**, replace the connection details and subscribe to both publications in one command. Run this outside a transaction. The extension sets `streaming = off` automatically.
 
 ```sql
@@ -127,10 +129,23 @@ ALTER TABLE app.orders RENAME TO vip_orders;
 
 ### 3. Verify the subscriber
 
-After replay, query the renamed table on the subscriber. The first row picks up the new default and the second row keeps its explicit value.
+Run this on the **subscriber** in a new session. A streaming sender can still be ahead of replay. Wait up to 30 seconds for the final name, registration and both orders, then compare the prices and discounts.
 
 ```sql
+BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY;
+SET LOCAL statement_timeout = '30s';
+DO $$
+BEGIN
+    LOOP
+        IF EXISTS (SELECT FROM ddlsync.managed_tables
+                   WHERE relid = to_regclass('app.vip_orders')) THEN
+            EXIT WHEN (SELECT count(*) = 2 FROM app.vip_orders);
+        END IF;
+        PERFORM pg_sleep(0.2);
+    END LOOP;
+END $$;
 SELECT * FROM app.vip_orders ORDER BY id;
+COMMIT;
 ```
 
 ```text
@@ -140,6 +155,8 @@ SELECT * FROM app.vip_orders ORDER BY id;
   2 | monitor  |   300 |       50
 (2 rows)
 ```
+
+On timeout, roll back any open transaction. [Check both nodes](./docs/operations.md#check-one-node) and look for the first error for `sub_demo` in the subscriber log before retrying the check.
 
 For day-to-day checks, [inspect replication](./tools/status.sql), [compare schemas](./tools/schema.sql) or [preview channel cleanup](./tools/cleanup.sql). The [operations guide](./docs/operations.md) covers usage and recovery.
 
@@ -224,6 +241,8 @@ After accidental data loss, check `confl_update_missing` in `pg_stat_subscriptio
 
 - **Multi-Hop Cascading (`A -> B -> C`)**: Create a downstream publication on transit node `B` (e.g. `CREATE PUBLICATION p_down FOR ALL TABLES;`) and subscribe `C` to `PUBLICATION p_ddl, p_down`. Node `B` forwards matching DDL events to `C` automatically.
 - **Attaching to a Running Native Subscription Online**:
+  [Check compatibility first](./docs/operations.md#check-an-existing-subscription). Each database supports one incoming `p_ddl` subscription, including disabled subscriptions. Two-phase replication must be off. For a compatible, enabled subscription, run these statements separately on the subscriber. Skip the first if streaming is already off.
+
   ```sql
   ALTER SUBSCRIPTION existing_sub SET (streaming = off);
   ALTER SUBSCRIPTION existing_sub ADD PUBLICATION p_ddl;
