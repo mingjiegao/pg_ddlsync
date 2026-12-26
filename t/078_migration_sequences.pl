@@ -12,6 +12,8 @@ my $sub = node('sub');
 subscribe($pub, $sub, 'sales', undef, 'WITH (disable_on_error = true)');
 my $a = $pub->background_psql('postgres');
 my $b = $sub->background_psql('postgres');
+# Apply the timeout to individual queries across long batches of cases.
+$_->set_query_timer_restart() for ($a, $b);
 $a->query_safe(q{CREATE TABLE payments(id int PRIMARY KEY);
 SELECT ddlsync.register_table('payments')}, verbose => 0);
 # Only this session uses the native table, which shadows public.<name>.

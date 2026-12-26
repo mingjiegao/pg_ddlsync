@@ -17,6 +17,8 @@ my $sub = node('sub', $types);
 subscribe($pub, $sub, 'types', undef, 'WITH (disable_on_error = true)');
 my $a = $pub->background_psql('postgres');
 my $b = $sub->background_psql('postgres');
+# Apply the timeout to individual queries across long batches of cases.
+$_->set_query_timer_restart() for ($a, $b);
 my $marker = 0;
 
 $a->query_safe(q{
