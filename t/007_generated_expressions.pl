@@ -40,7 +40,7 @@ CREATE TABLE invoice (
 }
 my $fn_oid = q{SELECT 'public.bump(int)'::regprocedure::oid};
 isnt($sub->safe_psql('postgres', $fn_oid), $pub->safe_psql('postgres', $fn_oid),
-	'the matching generated expression uses different function OIDs');
+	'JOIN-14.formula@oids the matching generated expression uses different function OIDs');
 
 $pub->safe_psql('postgres', 'CREATE PUBLICATION p_biz FOR TABLE invoice');
 $sub->safe_psql(
@@ -72,16 +72,16 @@ $sub->poll_query_until('postgres',
 	"SELECT ($disabled) OR EXISTS (SELECT FROM ddlsync.managed_tables)")
   or die 'registration did not reach the subscriber';
 my $stopped = $sub->safe_psql('postgres', $disabled);
-is($stopped, 't', 'a different generation formula stops registration replay');
+is($stopped, 't', 'JOIN-14.formula@stopped a different generation formula stops registration replay');
 like(slurp_file($sub->logfile, $offset),
 	qr/ERROR:.*invoice.*generated expression for column "total"/,
-	'the diagnostic identifies the table and mismatched column');
+	'JOIN-14.formula@error the diagnostic identifies the table and mismatched column');
 my $counts = q{
 SELECT (SELECT count(*) FROM ddlsync.managed_tables),
        (SELECT count(*) FROM ddlsync.ddl_channel WHERE op_type = 'register_table'),
        (SELECT count(*) FROM invoice)};
 is($sub->safe_psql('postgres', $counts), '0|0|0',
-	'no registration, forwarded registration or data before repair');
+	'JOIN-14.formula@unchanged no registration, forwarded registration or data before repair');
 
 # Fix the unmanaged table and retry the original transaction without skipping.
 if ($stopped eq 't')
@@ -98,11 +98,18 @@ if ($stopped eq 't')
 }
 $pub->wait_for_catchup('sub_invoice');
 is($sub->safe_psql('postgres', $counts), '1|1|1',
-	'matching formulas allow one registration and one forwarded event');
+	'JOIN-14.formula@retry matching formulas allow one registration and one forwarded event');
 is($sub->safe_psql('postgres',
 	q{SELECT id, qty, bumped, early, encode(marker, 'hex'), total, label, note FROM invoice}),
 	'1|3|4|t|01ff|300|x:;|queued',
-	'queued DDL and DML replay with matching generated values');
+	'JOIN-14.formula@rows queued DDL and DML replay with matching generated values');
+
+$pub->safe_psql('postgres',
+	q{UPDATE invoice SET qty = 0, placed = '2025-03-01 12:00:00+00' WHERE id = 1});
+$pub->wait_for_catchup('sub_invoice');
+is($sub->safe_psql('postgres',
+	q{SELECT qty, bumped, early, total, label FROM invoice}),
+	'0|1|f|0|y', 'JOIN-14.formula@update stored and virtual values after retry');
 
 $sub->stop;
 $pub->stop;

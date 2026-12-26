@@ -572,11 +572,11 @@ $node_a->safe_psql('postgres',
 	"COMMENT ON TABLE app.sales_orders IS '$long_comment'");
 wait_for_cascade();
 
-is( $node_c->safe_psql(
-		'postgres',
-		"SELECT length(obj_description('app.sales_orders'::regclass, 'pg_class'))"),
-	length($long_comment),
-	'>10KB TOASTed DDL event replicated across A -> B -> C');
+my $read_comment = q{SELECT obj_description('app.sales_orders'::regclass, 'pg_class')};
+is($node_b->safe_psql('postgres', $read_comment), $long_comment,
+	'ROUTE-18.comment@relay full comment on the relay');
+is($node_c->safe_psql('postgres', $read_comment), $long_comment,
+	'ROUTE-18.comment@terminal full comment at the end of the cascade');
 
 # Zero-touch greenfield table lifecycle across A -> B -> C:
 # Exercises the complete initial bootstrap synthesis matrix in a single table
