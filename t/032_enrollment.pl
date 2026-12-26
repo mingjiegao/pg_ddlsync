@@ -63,7 +63,7 @@ INSERT INTO payments VALUES ($marker)});
 	my $state = qq{
 SELECT (SELECT count(*) FROM ddlsync.managed_tables WHERE relid = to_regclass('$table')),
        (SELECT count(*) FROM payments WHERE id = $marker)};
-	is($sub->safe_psql('postgres', $state), '0|0', "$id registration and payment are blocked");
+	is($sub->safe_psql('postgres', $state), '0|0', "$id\@blocked registration and payment are blocked");
 
 	if ($populated)
 	{
@@ -78,12 +78,12 @@ SELECT (SELECT count(*) FROM ddlsync.managed_tables WHERE relid = to_regclass('$
 		$sub->safe_psql('postgres', "ALTER TABLE $table $fix");
 	}
 	$pub->wait_for_catchup('enroll');
-	is($sub->safe_psql('postgres', $state), '1|1', "$id registration and payment resume once");
+	is($sub->safe_psql('postgres', $state), '1|1', "$id\@resume registration and payment resume once");
 	$pub->safe_psql('postgres', "INSERT INTO $table VALUES (2, $probe)");
 	$pub->wait_for_catchup('enroll');
 	my $rows = "SELECT id, qty FROM $table ORDER BY id";
 	is($sub->safe_psql('postgres', $rows), $pub->safe_psql('postgres', $rows),
-		"$id old and new rows match after repair");
+		"$id\@rows old and new rows match after repair");
 }
 
 my $quantity = 'qty int NOT NULL DEFAULT 4';

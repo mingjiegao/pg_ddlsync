@@ -44,7 +44,7 @@ while (<$matrix>)
 		my $id = "$row.$key";
 		die "Duplicate case $id\n" if exists $priority{$id};
 		$priority{$id} = $level;
-		if ($has_checks)
+		if ($has_checks && $cells[1] ne '—')
 		{
 			die "Missing checks for $row\n" unless length $cells[1];
 			for my $check (split /,\s*/, $cells[1])

@@ -36,18 +36,18 @@ sub progress
 
 sub rejected
 {
-	my ($sql, $state) = @_;
+	my ($sql, $state, $case) = @_;
 	my ($rc, undef, $err) = $pub->psql('postgres',
 		"\\set VERBOSITY verbose\nSET ROLE merchant; $sql");
 	isnt($rc, 0, 'migration rejected');
-	like($err, qr/ERROR:\s+$state:/, "expected SQLSTATE $state");
+	like($err, qr/ERROR:\s+$state:/, "$case\@error expected SQLSTATE $state");
 }
 
 # Cast expected literals independently on each node. Compare canonical text
 # because types such as json, xml and point lack a regular equality operator.
 sub check_values
 {
-	my ($table, $type, @values) = @_;
+	my ($label, $table, $type, @values) = @_;
 	my $cases = join(' ', map {
 		"WHEN $_ THEN (($values[$_ - 1])::$type)::text"
 	} 1 .. @values);
@@ -56,8 +56,8 @@ SELECT id, pg_typeof(v) = pg_typeof(NULL::$type)
        AND v::text IS NOT DISTINCT FROM CASE id $cases END
 FROM $table ORDER BY id};
 	my $expected = join("\n", map { "$_|t" } 1 .. @values);
-	is($a->query_safe($sql), $expected, "publisher $type values");
-	is($b->query_safe($sql), $expected, "subscriber $type values");
+	is($a->query_safe($sql), $expected, "$label-pub $type values");
+	is($b->query_safe($sql), $expected, "$label-sub $type values");
 }
 
 sub register_table
@@ -79,6 +79,7 @@ sub exercise
 	my ($path, $key, $type, $first, $other, %cast) = @_;
 	plan skip_all => 'XML requires libxml'
 	  if $type eq 'xml' && !check_pg_config('#define USE_LIBXML 1');
+	my $case = "$path.$key";
 	my $column = "v $type DEFAULT $first";
 	my $add = $path eq 'TYPE-02' || $path eq 'TYPE-05';
 	my $table = register_table($path, $key, $add ? '' : ", $column");
@@ -102,53 +103,63 @@ WHERE attrelid = '$table'::regclass AND attname = 'v'};
 	}
 	elsif ($cast{target})
 	{
-		check_values($table, $type, @old);
+		check_values("$case\@original", $table, $type, @old);
 		my $before = $a->query_safe($definition);
 		my $alter = "ALTER TABLE $table ALTER COLUMN v TYPE $cast{target}";
 		my $changed;
 		if ($cast{state})
 		{
-			rejected($alter, $cast{state});
+			rejected($alter, $cast{state}, $case);
 		}
 		else
 		{
 			$a->query_safe("BEGIN; $alter");
 			$changed = $a->query_safe($definition);
-			isnt($changed, $before, 'definition changed before rollback');
+			isnt($changed, $before, "$case\@trial definition changed before rollback");
 			$a->query_safe('ROLLBACK');
 		}
 		progress();
-		is($_->query_safe($definition), $before, 'rollback preserved the original declaration')
-		  for ($a, $b);
+		is($a->query_safe($definition), $before, "$case\@undo-pub original declaration");
+		is($b->query_safe($definition), $before, "$case\@undo-sub original declaration");
 		if (!$cast{state})
 		{
-			check_values($table, $type, @old);
+			check_values("$case\@restored", $table, $type, @old);
 			$a->query_safe($alter);
 			progress();
-			is($a->query_safe($definition), $changed, 'commit retained the new declaration');
+			is($a->query_safe($definition), $changed, "$case\@commit new declaration");
 			$type = $cast{target};
 			$old[0] = $first = $cast{converted};
 		}
 	}
 	my $decl = $a->query_safe($definition);
 	isnt($decl, '', 'column has a default');
-	is($b->query_safe($definition), $decl, 'type, modifiers, collation and default match');
-	check_values($table, $type, @old);
+	is($b->query_safe($definition), $decl, "$case\@definition type, modifiers, collation and default match");
+	check_values("$case\@history", $table, $type, @old);
 	my $id = 1 + @old;
 	$a->query_safe("INSERT INTO $table VALUES ($id, DEFAULT), ($id+1, $other), ($id+2, NULL)");
 	progress();
-	check_values($table, $type, @old, $first, $other, 'NULL');
+	my @values = (@old, $first, $other, 'NULL');
+	check_values("$case\@write", $table, $type, @values);
 	if ($add)
 	{
 		$a->query_safe("ALTER TABLE $table ALTER COLUMN v SET DEFAULT $other");
 		progress();
 		my $changed = $a->query_safe($definition);
 		isnt($changed, $decl, 'the default changed');
-		is($b->query_safe($definition), $changed, 'new default reached the subscriber');
+		is($b->query_safe($definition), $changed, "$case\@replacement new default reached the subscriber");
 		$a->query_safe("INSERT INTO $table (id) VALUES (5)");
 		progress();
-		check_values($table, $type, $first, $first, $other, 'NULL', $other);
+		push @values, $other;
+		check_values("$case\@changed", $table, $type, @values);
 	}
+
+	# Use the original key after the migration, then delete the newest key.
+	my $last = scalar @values;
+	$values[0] = $first eq $other ? 'NULL' : $other;
+	pop @values;
+	$a->query_safe("UPDATE $table SET v = $values[0] WHERE id=1; DELETE FROM $table WHERE id=$last");
+	progress();
+	check_values("$case\@dml", $table, $type, @values);
 }
 
 # Each ordinary type uses both registration and ADD COLUMN with historical rows.
@@ -272,7 +283,7 @@ SELECT ddlsync.register_table('app.tickets');
 SET ROLE merchant;
 INSERT INTO app.tickets (label) VALUES ('old')});
 	progress();
-	rejected('ALTER TABLE app.tickets ADD COLUMN token uuid DEFAULT uuidv7()', '0A000');
+	rejected('ALTER TABLE app.tickets ADD COLUMN token uuid DEFAULT uuidv7()', '0A000', 'TYPE-06.uuidv7');
 	$a->query_safe(q{
 ALTER TABLE app.tickets ADD COLUMN token uuid;
 ALTER TABLE app.tickets ALTER COLUMN token SET DEFAULT uuidv7();
@@ -283,11 +294,11 @@ UPDATE app.tickets SET label = 'updated' WHERE label = 'old'});
 	my $versions = q{
 SELECT label, uuid_extract_version(id), CASE WHEN token IS NULL THEN 0 ELSE uuid_extract_version(token) END
 FROM app.tickets ORDER BY label};
-	is($a->query_safe($versions), "new|7|7\nupdated|7|0", 'old row retains a NULL token');
-	is($b->query_safe($rows), $a->query_safe($rows), 'identical generated keys and tokens');
+	is($a->query_safe($versions), "new|7|7\nupdated|7|0", 'TYPE-06.uuidv7@history old row retains a NULL token');
+	is($b->query_safe($rows), $a->query_safe($rows), 'TYPE-06.uuidv7@rows identical generated keys and tokens');
 	$a->query_safe("DELETE FROM app.tickets WHERE label = 'updated'");
 	progress();
-	is($b->query_safe($versions), 'new|7|7', 'delete found the original UUID key');
+	is($b->query_safe($versions), 'new|7|7', 'TYPE-06.uuidv7@delete delete found the original UUID key');
 };
 
 # Serial declarations generate a sequence and NOT NULL rather than a constant.
@@ -298,8 +309,8 @@ for my $spec (['smallserial', 'smallint', 32767], ['serial', 'integer', 50000],
 	subtest "TYPE-04.$key" => sub {
 		my $table = register_table('TYPE-04', $key, ", v $key");
 		progress();
-		check_values($table, $type, 1);
-		rejected("ALTER TABLE $table ADD COLUMN extra $key", '0A000');
+		check_values("TYPE-04.$key\@history", $table, $type, 1);
+		rejected("ALTER TABLE $table ADD COLUMN extra $key", '0A000', "TYPE-04.$key");
 		$a->query_safe("INSERT INTO $table VALUES (2, DEFAULT), (3, $explicit)");
 		progress();
 		my $extra = $table . '_extra_seq';
@@ -310,7 +321,7 @@ FROM pg_attribute WHERE attrelid='$table'::regclass AND attnum > 1 AND NOT attis
 		is($_->query_safe($query), "$type|t|" . $table . "_v_seq|t",
 			'sequence belongs to the original column, no extra column or sequence')
 		  for ($a, $b);
-		check_values($table, $type, 1, 2, $explicit);
+		check_values("TYPE-04.$key\@write", $table, $type, 1, 2, $explicit);
 	};
 }
 
