@@ -25,6 +25,7 @@ SELECT ddlsync.register_table('payments');
 SET ROLE merchant;
 CREATE TABLE parent_order (id int PRIMARY KEY);
 CREATE TABLE parent_note (note text);
+CREATE TABLE parent_code (code int);
 CREATE INDEX parent_idx ON parent_order (id);
 CREATE TABLE orders (id int PRIMARY KEY, qty int CONSTRAINT required NOT NULL,
                      note text, doc jsonb, pt point, code int,
@@ -75,6 +76,11 @@ local_steps('AMEND-01.options', $col,
 local_steps('AMEND-01.storage', $col, "SELECT attstorage $attr",
 	['SET STORAGE PLAIN', 'p'], ['SET STORAGE EXTENDED', 'x'],
 	['SET STORAGE MAIN', 'm'], ['SET STORAGE EXTERNAL', 'e'], ['SET STORAGE DEFAULT', 'x']);
+local_steps('AMEND-01.storage-pair', $table,
+	q{SELECT string_agg(attstorage, '' ORDER BY attnum) FROM pg_attribute
+	  WHERE attrelid='orders'::regclass AND attname IN ('note','doc')},
+	['ALTER note SET STORAGE MAIN, ALTER doc SET STORAGE EXTERNAL', 'me'],
+	['ALTER note SET STORAGE DEFAULT, ALTER doc SET STORAGE DEFAULT', 'xx']);
 local_steps('AMEND-01.statistics', $col, "SELECT attstattarget $attr",
 	['SET STATISTICS 150', '150'], ['SET STATISTICS DEFAULT', '']);
 local_steps('AMEND-01.compression', $col, "SELECT attcompression $attr",
@@ -169,7 +175,7 @@ for my $spec (
 	['MIX-19.persistence', "$table SET UNLOGGED, ALTER qty ADD GENERATED ALWAYS AS IDENTITY"],
 	['MIX-19.expression', "$table ADD COLUMN total int GENERATED ALWAYS AS (qty*2) STORED, ALTER total SET EXPRESSION AS (qty*3)",
 	 qr/column "total".*separate ALTER TABLE statements/s],
-	['MIX-19.inherit', "$table INHERIT parent_order, INHERIT parent_note"],
+	['MIX-19.inherit', "$table INHERIT parent_order, INHERIT parent_note, INHERIT parent_code"],
 	['MIX-19.method', "$table SET ACCESS METHOD heap, SET ACCESS METHOD DEFAULT"],
 	['MIX-19.constraint', "$table ALTER CONSTRAINT required NO INHERIT, ALTER CONSTRAINT required INHERIT"],
 	['AMEND-02.heap', "$table SET ACCESS METHOD heap"],
