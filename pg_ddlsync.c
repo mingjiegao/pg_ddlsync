@@ -203,6 +203,8 @@ typedef struct DDLCommand
 	const char *schema;
 	const char *table;
 	List	   *pubnames;
+	List	   *slots;			/* checked targets, pending the first event */
+	bool		explicit_slots;
 	const char *subname;		/* index before rename/drop, or comment target */
 	AlterTablePreInfo *alter;
 	List	   *indexes;
@@ -3451,12 +3453,17 @@ check_column_rewrite(Relation rel, TupleDesc old_desc, Form_pg_attribute att)
 				 errdetail("The publisher and subscriber could compute different values for existing rows.")));
 }
 
+static void emit_command(DDLCommand *cmd, DDLOperation op, const char *sql);
+
 static void
-emit_alter_table_events(Oid channel, AlterTableStmt *alter,
-						AlterTablePreInfo *pre, Relation rel,
-						const char *schema, const char *table, List *pubnames)
+finish_alter_table(DDLCommand *command)
 {
-	Oid			relid = RelationGetRelid(rel);
+	AlterTableStmt *alter = castNode(AlterTableStmt, command->stmt);
+	AlterTablePreInfo *pre = command->alter;
+	const char *schema = command->schema;
+	const char *table = command->table;
+	Oid			relid = command->relid;
+	Relation	rel = table_open(relid, AccessShareLock);
 	TupleDesc	desc = RelationGetDescr(rel);
 	List	   *dropped_cons = pre->implicit_drops;
 	List	   *dropped_defaults = NIL;
@@ -3503,7 +3510,7 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 										   quote_identifier(table),
 										   quote_identifier(cmd->name));
 
-				emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+				emit_command(command, DDL_EXEC, sql);
 			}
 		}
 		else if (cmd->subtype == AT_AddConstraint)
@@ -3546,7 +3553,7 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 									   quote_identifier(table),
 									   quote_identifier(cmd->name));
 
-			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+			emit_command(command, DDL_EXEC, sql);
 		}
 		else if (cmd->subtype == AT_DropExpression &&
 				 str_list_member(pre->gen_colnames, cmd->name))
@@ -3556,7 +3563,7 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 									   quote_identifier(table),
 									   quote_identifier(cmd->name));
 
-			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+			emit_command(command, DDL_EXEC, sql);
 		}
 		else if (cmd->subtype == AT_DropIdentity &&
 				 str_list_member(pre->ident_colnames, cmd->name))
@@ -3566,14 +3573,14 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 									   quote_identifier(table),
 									   quote_identifier(cmd->name));
 
-			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+			emit_command(command, DDL_EXEC, sql);
 		}
 		else if (cmd->subtype == AT_ColumnDefault && cmd->def == NULL)
 		{
 			char	   *sql = format_default_change(schema, table, cmd->name, NULL);
 
 			dropped_defaults = lappend(dropped_defaults, cmd->name);
-			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+			emit_command(command, DDL_EXEC, sql);
 		}
 		else if (cmd->subtype == AT_DropNotNull)
 		{
@@ -3582,7 +3589,7 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 									   quote_identifier(table),
 									   quote_identifier(cmd->name));
 
-			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+			emit_command(command, DDL_EXEC, sql);
 		}
 		else if (cmd->subtype == AT_AlterColumnType)
 		{
@@ -3612,7 +3619,7 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 	 * and resolves new generated columns against the resulting types.
 	 */
 	if (type_sql)
-		emit_event(channel, DDL_EXEC, schema, table, pubnames, type_sql->data);
+		emit_command(command, DDL_EXEC, type_sql->data);
 
 	foreach(lc, alter->cmds)
 	{
@@ -3654,9 +3661,9 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 								 expr ? deparse_catalog_expr(expr, NULL) : "NULL");
 			}
 			check_enums = true;
-			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql.data);
+			emit_command(command, DDL_EXEC, sql.data);
 			if (inherited)
-				emit_event(channel, DDL_EXEC, schema, table, pubnames,
+				emit_command(command, DDL_EXEC,
 						   format_default_change(schema, table, cname, NULL));
 		}
 	}
@@ -3678,7 +3685,7 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 						   quote_identifier(table),
 						   quote_identifier(cmd->name),
 						   exprstr);
-			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+			emit_command(command, DDL_EXEC, sql);
 		}
 	}
 
@@ -3708,7 +3715,7 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 			continue;
 
 		if (con->contype == CONSTRAINT_NOTNULL)
-			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+			emit_command(command, DDL_EXEC, sql);
 		else
 			other_constraints = lappend(other_constraints, sql);
 	}
@@ -3730,7 +3737,7 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 				continue;
 			check_enums = true;
 			sql = format_default_change(schema, table, cmd->name, expr);
-			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+			emit_command(command, DDL_EXEC, sql);
 		}
 		else if ((cmd->subtype == AT_AddIdentity &&
 				  !str_list_member(pre->ident_colnames, cmd->name)) ||
@@ -3748,33 +3755,34 @@ emit_alter_table_events(Oid channel, AlterTableStmt *alter,
 				appendStringInfoString(&sql, " ADD");
 			append_identity_clause(&sql, rel, att, cmd->subtype == AT_AddIdentity
 								   ? NIL : castNode(List, cmd->def));
-			emit_event(channel, DDL_EXEC, schema, table, pubnames, sql.data);
+			emit_command(command, DDL_EXEC, sql.data);
 		}
 	}
 
 	/* Phase 5: Add or validate the remaining constraints. */
 	foreach(lc, other_constraints)
-		emit_event(channel, DDL_EXEC, schema, table, pubnames, lfirst(lc));
+		emit_command(command, DDL_EXEC, lfirst(lc));
 
 	/* Phase 6: REPLICA IDENTITY */
 	if (has_ri)
 	{
 		char	   *sql = build_replica_identity_sql(rel, schema, table);
 
-		emit_event(channel, DDL_EXEC, schema, table, pubnames, sql);
+		emit_command(command, DDL_EXEC, sql);
 	}
 
 	/* One check against the final layout, in the same transaction as all
 	 * subcommands. An incompatible target rolls back the entire rewrite. */
-	if (pubnames && (check_enums || type_sql))
+	if (command->pubnames && (check_enums || type_sql))
 	{
 		StringInfoData sig;
 
 		initStringInfo(&sig);
 		append_enum_signature(&sig, rel, NULL);
 		if (sig.len)
-			emit_event(channel, DDL_CHECK_ENUMS, schema, table, pubnames, sig.data);
+			emit_command(command, DDL_CHECK_ENUMS, sig.data);
 	}
+	table_close(rel, AccessShareLock);
 }
 
 /*
@@ -4061,49 +4069,37 @@ migration_xact(XactEvent event, void *arg)
 		pending_routes = NULL;	/* freed with TopTransactionContext */
 }
 
-/* Check once per local command, even for multi-action ALTER TABLE. */
-static List *
-migration_publications(Oid relid)
-{
-	List	   *pubs = relation_pubnames(relid, false);
-
-	if (ddlsync_require_ready_ddl || ddlsync_required_ddl_slots[0])
-	{
-		List	   *required;
-		List	   *observed;
-
-		if (!SplitGUCList(pstrdup(ddlsync_required_ddl_slots), ',', &required))
-			elog(ERROR, "invalid pg_ddlsync.required_ddl_slots");
-		check_replication_streams(pubs, true, required, &observed);
-		remember_route(pubs, observed, required != NIL);
-	}
-	return pubs;
-}
-
+/* Resolve the route before executing the statement, even for a multi-action ALTER. */
 static void
 save_target(DDLCommand *cmd, Oid relid)
 {
 	cmd->relid = relid;
 	cmd->schema = get_namespace_name(get_rel_namespace(relid));
 	cmd->table = get_rel_name(relid);
-	cmd->pubnames = migration_publications(relid);
+	cmd->pubnames = relation_pubnames(relid, false);
+
+	if (ddlsync_require_ready_ddl || ddlsync_required_ddl_slots[0])
+	{
+		List	   *required;
+
+		if (!SplitGUCList(pstrdup(ddlsync_required_ddl_slots), ',', &required))
+			elog(ERROR, "invalid pg_ddlsync.required_ddl_slots");
+		check_replication_streams(cmd->pubnames, true, required, &cmd->slots);
+		cmd->explicit_slots = required != NIL;
+	}
 }
 
 static void
 emit_command(DDLCommand *cmd, DDLOperation op, const char *sql)
 {
 	emit_event(cmd->channel, op, cmd->schema, cmd->table, cmd->pubnames, sql);
-}
 
-static void
-finish_alter_table(DDLCommand *cmd)
-{
-	Relation	rel = table_open(cmd->relid, AccessShareLock);
-
-	emit_alter_table_events(cmd->channel, castNode(AlterTableStmt, cmd->stmt),
-							cmd->alter, rel, get_namespace_name(RelationGetNamespace(rel)),
-							RelationGetRelationName(rel), cmd->pubnames);
-	table_close(rel, AccessShareLock);
+	/* IF [NOT] EXISTS may have produced no event at all. */
+	if (cmd->slots)
+	{
+		remember_route(cmd->pubnames, cmd->slots, cmd->explicit_slots);
+		cmd->slots = NIL;
+	}
 }
 
 /*
@@ -4153,9 +4149,8 @@ prepare_alter_table(DDLCommand *cmd, AlterTableStmt *alter)
 	}
 	if (!validate_alter_table_cmds_pre(alter, relid))
 		return;
-	cmd->relid = relid;
 	cmd->alter = capture_alter_pre_info(relid, alter->cmds);
-	cmd->pubnames = migration_publications(relid);
+	save_target(cmd, relid);
 	cmd->after = finish_alter_table;
 }
 
@@ -4277,6 +4272,7 @@ check_publication_routes(DDLCommand *cmd)
 		PublicationRoute *route = lfirst(lc);
 		List	   *names = relation_pubnames(route->relid, false);
 		List	   *retained = NIL;
+		List	   *slots = NIL;
 		const char *removed = NULL;
 		ListCell   *pc;
 		int			i;
@@ -4300,7 +4296,10 @@ check_publication_routes(DDLCommand *cmd)
 		{
 			const char *previous = common_publication(streams[i].pubs, route->names);
 
-			if (previous && !common_publication(streams[i].pubs, retained))
+			if (!previous)
+				continue;
+			slots = lappend(slots, NameStr(streams[i].slot));
+			if (!common_publication(streams[i].pubs, retained))
 			{
 				removed = previous;
 				break;
@@ -4314,6 +4313,10 @@ check_publication_routes(DDLCommand *cmd)
 							get_rel_name(route->relid)),
 					 i < count ? errdetail("Logical replication slot \"%s\" would lose coverage.", NameStr(streams[i].slot)) : 0,
 					 errhint("Keep a publication covering this table in each subscription, or call ddlsync.unregister_table() and wait for replay first.")));
+
+		/* A subscriber can drop the surviving publication before we commit. */
+		if (slots)
+			remember_route(retained, slots, false);
 	}
 }
 

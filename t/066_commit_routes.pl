@@ -66,6 +66,55 @@ $pub->wait_for_catchup('sales');
 is($shop->safe_psql('postgres', 'TABLE orders ORDER BY id'), "1\n2\n3",
 	'ROUTE-15.dml DML can be prepared before and after a cancelled migration');
 
+# A skipped command produces no migration to recheck at COMMIT PREPARED.
+$pub->safe_psql('postgres', qq{
+BEGIN;
+$sales
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS id int,
+    DROP COLUMN IF EXISTS missing, DROP CONSTRAINT IF EXISTS absent;
+CREATE INDEX IF NOT EXISTS orders_pkey ON orders(id);
+INSERT INTO orders VALUES(4);
+PREPARE TRANSACTION 'noop'});
+$pub->safe_psql('postgres', q{COMMIT PREPARED 'noop'});
+$pub->wait_for_catchup('sales');
+is($shop->safe_psql('postgres', 'TABLE orders ORDER BY id'), "1\n2\n3\n4",
+	'ROUTE-15.noop skipped ALTER and index creation leave preparable DML');
+
+# Each removal sees a second route until the other node commits its change.
+$pub->safe_psql('postgres', 'CREATE PUBLICATION p_extra FOR TABLE orders');
+$shop->safe_psql('postgres', 'ALTER SUBSCRIPTION sales ADD PUBLICATION p_extra WITH (copy_data=false)');
+sub wait_sales_route
+{
+	my ($extra) = @_;
+	$pub->poll_query_until('postgres', qq{
+SELECT EXISTS (SELECT FROM pg_stat_replication r JOIN pg_stat_activity a USING (pid)
+ WHERE r.application_name='sales' AND r.state='streaming' AND a.query LIKE '%p_biz%'
+   AND (a.query LIKE '%p_extra%') = $extra)})
+	  or die 'sales sender did not adopt the new publication list';
+}
+wait_sales_route('true');
+my $change = $pub->background_psql('postgres', on_error_stop => 0);
+$change->query_safe(qq{
+BEGIN;
+$sales
+COMMENT ON TABLE orders IS 'pending';
+ALTER PUBLICATION p_biz DROP TABLE orders});
+$shop->safe_psql('postgres', 'ALTER SUBSCRIPTION sales DROP PUBLICATION p_extra WITH (copy_data=false)');
+wait_sales_route('false');
+my ($result) = $change->query("COMMIT;\n\\echo :SQLSTATE");
+$change->quit;
+is($result, '55000', 'ROUTE-15.concurrent commit must preserve a route to the changed table');
+$pub->safe_psql('postgres', 'INSERT INTO orders VALUES (5)');
+$pub->wait_for_catchup('sales');
+for my $node ($pub, $shop)
+{
+	is($node->safe_psql('postgres', q{
+SELECT obj_description('orders'::regclass), count(*) FROM orders WHERE id=5}),
+		'|1', 'no comment and one fresh row on ' . $node->name);
+}
+BAIL_OUT('lost the sales route') if $result ne '55000';
+$pub->safe_psql('postgres', 'DROP PUBLICATION p_extra');
+
 # Unguarded DDL keeps its original two-phase behavior.
 $pub->safe_psql('postgres', q{
 BEGIN;
@@ -97,7 +146,11 @@ SAVEPOINT trial;
 RESET pg_ddlsync.required_ddl_slots;
 $all
 ALTER TABLE items ADD COLUMN discarded int;
-ROLLBACK TO trial});
+ROLLBACK TO trial;
+RESET pg_ddlsync.required_ddl_slots;
+$all
+SET LOCAL client_min_messages = warning;
+CREATE INDEX IF NOT EXISTS items_pkey ON items(id)});
 
 # Rolling back the inner scope must leave the outer payments requirement.
 my $outer = $pub->background_psql('postgres', on_error_stop => 0);
@@ -130,7 +183,7 @@ $scoped->quit;
 $pub->wait_for_catchup('sales');
 is($shop->safe_psql('postgres', q{
 SELECT attname FROM pg_attribute WHERE attrelid='items'::regclass AND attnum>0 ORDER BY attnum}),
-	"id\noriginal\ncost", 'ROUTE-15.scoped rollback removed the broader requirement');
+	"id\noriginal\ncost", 'ROUTE-15.scoped rollback and skipped index leave no broader requirement');
 
 # The current set of slots is now ready, but a matching stream seen by
 # the original ALTER disappeared entirely.
