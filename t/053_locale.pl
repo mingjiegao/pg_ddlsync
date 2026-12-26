@@ -13,6 +13,18 @@ my $sub = node('sub', '', @init);
 sub publish { $pub->safe_psql('postgres', shift); }
 sub target { $sub->safe_psql('postgres', shift); }
 
+# A worker can commit disable_on_error before releasing the publisher slot.
+sub resume_apply
+{
+	$sub->poll_query_until('postgres', q{SELECT NOT EXISTS (
+SELECT FROM pg_stat_subscription WHERE subname='regional' AND pid IS NOT NULL)})
+	  or die 'apply worker did not stop';
+	$pub->poll_query_until('postgres',
+		"SELECT NOT active FROM pg_replication_slots WHERE slot_name='regional'")
+	  or die 'old sender did not stop';
+	target('ALTER SUBSCRIPTION regional ENABLE');
+}
+
 sub blocked
 {
 	my ($id, $sql, $error) = @_;
@@ -56,7 +68,7 @@ SELECT ddlsync.register_table('prices');
 INSERT INTO prices VALUES (1,1234.56::money)}, qr/invalid input syntax for type money/);
 	is(target('SELECT count(*) FROM prices'), 0, 'no misinterpreted amount was committed');
 	target($us);
-	target('ALTER SUBSCRIPTION regional ENABLE');
+	resume_apply();
 	check_payment($sub, 'regional', 1);
 	publish(q{
 ALTER TABLE prices ADD COLUMN fee money DEFAULT '$0.25';
@@ -210,15 +222,12 @@ INSERT INTO payments VALUES (7)});
 		my ($id, $table, $sql, $count) = @$case;
 		# Start a fresh worker with the incompatible setting for each path.
 		target('ALTER SUBSCRIPTION regional DISABLE');
-		$sub->poll_query_until('postgres', q{SELECT NOT EXISTS (
-SELECT FROM pg_stat_subscription WHERE subname='regional' AND pid IS NOT NULL)})
-		  or die 'apply worker did not stop';
 		target('ALTER DATABASE postgres SET xmloption = document');
-		target('ALTER SUBSCRIPTION regional ENABLE');
+		resume_apply();
 		blocked($id, $sql, qr/invalid XML document/);
 		is(target($count), 0, "$table change rolled back");
 		target('ALTER DATABASE postgres SET xmloption = content');
-		target('ALTER SUBSCRIPTION regional ENABLE');
+		resume_apply();
 		check_payment($sub, 'regional', $id);
 		is(target("SELECT id,v::text FROM $table"), '1|<a/><b/>', "$table fragment after retry");
 	}
