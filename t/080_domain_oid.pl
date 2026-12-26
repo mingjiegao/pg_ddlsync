@@ -87,53 +87,77 @@ is(target(q{SELECT count(*) FROM pg_constraint
 WHERE conrelid='existing'::regclass AND conname='local_ref'}), '1',
 	'DEP-06.retry@rules retains the extra table CHECK');
 
-# The first unsafe domain can arrive in an ordinary ALTER without an enum
-# check event. Only the subscriber has the extra rule on the target type.
+# A subscriber-only domain CHECK may first be reached by a new type or
+# only by an expression. No enum event follows any of these commands.
 my $marker = 1;
 for my $case (
-	['add', 'ADD COLUMN extra drift_add', "'alpha', 'alpha'"],
-	['convert', 'ALTER ref TYPE drift_convert', "'alpha'"],
-	['nested', 'ADD COLUMN extra boxes[]',
-		q{'alpha', ARRAY[ROW(ARRAY['alpha'::drift_nested])::boxes]}])
+	['DEP-07.add', 'ADD COLUMN extra drift_add', "'alpha', 'alpha'"],
+	['DEP-07.convert', 'ALTER ref TYPE drift_convert'],
+	['DEP-07.nested', 'ADD COLUMN extra boxes[]',
+		q{'alpha', ARRAY[ROW(ARRAY['alpha'::drift_nested])::boxes]}],
+	['DEP-08.check', q{ADD CONSTRAINT valid CHECK (id = 1 OR (ref::drift_check) IS NOT NULL)}],
+	['DEP-08.validate', 'VALIDATE CONSTRAINT valid'],
+	['DEP-08.index', 'CREATE INDEX by_ref ON refs_index ((ref::drift_index))'],
+	['DEP-08.partial', q{CREATE INDEX selected ON refs_partial (id) WHERE (ref::drift_partial) IS NOT NULL}],
+	['DEP-08.default', q{ALTER ref SET DEFAULT ('alpha'::regclass::drift_default)}, 'DEFAULT'],
+	['DEP-08.generated', q{ADD hit bool GENERATED ALWAYS AS ((ref::drift_generated) IS NOT NULL) STORED}],
+	['DEP-08.replace', q{ALTER hit SET EXPRESSION AS ((ref::drift_replace) IS NOT NULL)}])
 {
-	my ($key, $ddl, $values) = @$case;
-	my $label = "DEP-07.$key";
+	my ($label, $ddl, $values) = @$case;
+	my ($group, $key) = split /\./, $label;
 	my $table = "refs_$key";
+	$ddl = "ALTER TABLE $table $ddl" unless $ddl =~ /^CREATE INDEX/;
+	$values //= "'alpha'";
+	my $hit = $key eq 'replace' ? ', hit bool GENERATED ALWAYS AS (true) STORED' : '';
 	my $domain = "drift_$key";
 	my $setup = "CREATE DOMAIN $domain AS regclass";
 	$setup .= '; CREATE TYPE boxes AS (refs drift_nested[])' if $key eq 'nested';
-	target("$setup; ALTER DOMAIN $domain ADD $order");
+	target($setup);
 	source(qq{
 $setup;
-CREATE TABLE $table(id int PRIMARY KEY, ref regclass);
+CREATE TABLE $table(id int PRIMARY KEY, ref regclass$hit);
 SELECT ddlsync.register_table('$table');
 INSERT INTO $table VALUES (1, NULL)});
 	$a->wait_for_catchup('sales');
 
-	my $columns = qq{SELECT attname, atttypid::regtype FROM pg_attribute
-WHERE attrelid='$table'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum};
-	my $original = source($columns);
+	my $schema = "\\set table public.$table\n\\i tools/schema.sql";
+	if ($key eq 'validate')
+	{
+		source("ALTER TABLE $table ADD CONSTRAINT valid CHECK ((ref::$domain) IS NULL OR id > 0) NOT VALID");
+		$a->wait_for_catchup('sales');
+	}
+	target("ALTER DOMAIN $domain ADD $order");
+	my $original = target($schema);
 	my $start = -s $b->logfile;
 	++$marker;
-	source("BEGIN; INSERT INTO payments VALUES ($marker); ALTER TABLE $table $ddl; COMMIT");
+	source("BEGIN; INSERT INTO payments VALUES ($marker); $ddl; COMMIT");
 	my $paid = "SELECT count(*) FROM payments WHERE id=$marker";
 	$b->poll_query_until('postgres', qq{
 SELECT NOT subenabled OR ($paid) > 0 FROM pg_subscription WHERE subname='sales'})
 	  or die "no outcome for $key";
 	like(slurp_file($b->logfile, $start), qr/check constraint "earlier" depends on a node-local OID/,
 		"$label\@error");
-	is(target("$columns; $paid"), "$original\n0", "$label\@unchanged")
+	is_deeply([target($schema), target($paid)], [$original, '0'], "$label\@unchanged")
 	  or BAIL_OUT("subscriber accepted $ddl");
 	is(source("$events WHERE table_name='$table' AND op_type='check_enums'"), '0', "$label\@events");
 
 	target("ALTER DOMAIN $domain DROP CONSTRAINT earlier");
 	target('ALTER SUBSCRIPTION sales ENABLE');
 	check_payment($b, 'sales', $marker, "$label\@retry");
-	is(target($columns), source($columns), "$label\@types");
+	my $applied = source($schema);
+	my $object = $group eq 'DEP-07' ? 'types' : 'object';
+	is(target($schema), $applied, "$label\@$object");
+	like($applied, qr/"type public\.$domain"/, "$label\@dependency") if $group eq 'DEP-08';
 	source("INSERT INTO $table VALUES (2, $values)");
 	$a->wait_for_catchup('sales');
 	my $rows = "TABLE $table ORDER BY id";
 	is(target($rows), source($rows), "$label\@rows");
+	if ($key eq 'default')
+	{
+		# A replicated INSERT sends the publisher's value. Exercise B's own default too.
+		is(target("BEGIN; INSERT INTO $table(id) VALUES (3) RETURNING ref; ROLLBACK"),
+			'alpha', "$label\@local default evaluated on subscriber");
+	}
 }
 
 $b->stop;
